@@ -16,6 +16,8 @@ from robot import TABLE_LEVELS, TOOLS
 # Kalibrierknopf: welche Kamera wo steckt; pi0/pi1 = Flachbandkabel, 0/1/… = USB (/dev/videoN)
 FRONT_CAM = os.environ.get("CLANKI_FRONT_CAM", "pi0")
 TABLE_CAM = os.environ.get("CLANKI_TABLE_CAM", "pi1")
+# Kalibrierknopf: waagerechtes Sichtfeld der Vorderkamera in Grad; 120°-Weitwinkel (diagonal) ≈ 110° waagerecht
+FRONT_HFOV = float(os.environ.get("CLANKI_FRONT_HFOV", 110 if FRONT_CAM.startswith("pi") else 70))
 PERSON_STALE = 0.5   # s; ältere Personenerkennung zählt nicht
 FUSE_WIDTH = math.radians(10)  # Kalibrierknopf: LiDAR-Sektor um die Kamera-Richtung, aus dem der Abstand kommt
 
@@ -73,6 +75,7 @@ class RealRobot:
     def _watch_front(self):
         try:
             import vision
+            vision.CAM_HFOV = math.radians(FRONT_HFOV)
             v, grab = vision.Vision(("front",)), vision.open_source(["--cam", FRONT_CAM])
         except Exception as e:
             log(f"Vorderkamera nicht verfügbar, sehe keine Personen: {e}")

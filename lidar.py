@@ -46,32 +46,79 @@ def find_port():
     return ports[0]
 
 
+STOP, SCAN, GET_INFO, GET_HEALTH = b"\xa5\x25", b"\xa5\x20", b"\xa5\x50", b"\xa5\x52"
+DESCRIPTOR = b"\xa5\x5a"
+
+
+def parse(buf):
+    """Standard-Scan-Bytes -> ([(neue_runde, qualität, grad, mm)], unverbrauchter Rest).
+    Je Messpunkt 5 Byte; passt ein Byte nicht (Prüfbits), wird um eins weitergerückt, bis es wieder passt."""
+    out, i = [], 0
+    while len(buf) - i >= 5:
+        b0, b1, b2, b3, b4 = buf[i:i + 5]
+        new = b0 & 1
+        if new == (b0 >> 1) & 1 or not b1 & 1:
+            i += 1
+            continue
+        out.append((bool(new), b0 >> 2, ((b1 >> 1) | (b2 << 7)) / 64, (b3 | (b4 << 8)) / 4))
+        i += 5
+    return out, buf[i:]
+
+
+def request(s, cmd, size):
+    """Befehl schicken, Antwort (Deskriptor + size Byte Daten) lesen; None, wenn nichts Passendes kommt."""
+    s.write(STOP)
+    time.sleep(0.05)
+    s.reset_input_buffer()
+    s.write(cmd)
+    r = s.read(7 + size)
+    return r[7:] if len(r) == 7 + size and r[:2] == DESCRIPTOR else None
+
+
 class Lidar:
     def __init__(self, port=None):
-        from rplidar import RPLidar
+        import serial
         port = port or find_port()
         for baud in BAUDS:
-            dev = RPLidar(port, baudrate=baud, timeout=1)
-            try:
-                dev.clean_input()
-                info = dev.get_info()
-                if isinstance(info, dict):
-                    break
-            except Exception:
-                pass
-            dev.disconnect()
+            s = serial.Serial(port, baud, timeout=1)
+            s.dtr = False  # A1: DTR low = Motor an; C1 ignoriert es
+            info = request(s, GET_INFO, 20)
+            if info:
+                break
+            s.close()
         else:
             sys.exit(f"LiDAR an {port} antwortet auf keiner Baudrate {BAUDS}")
-        self.dev, self.baud, self.info = dev, baud, info
-        self.health = dev.get_health()
-        self.latest, self.stamp, self.count = None, 0.0, 0
+        # ponytail: A2/A3 brauchen zusätzlich einen PWM-Befehl für den Motor; nur C1 (+A1) getestet
+        self.s, self.baud = s, baud
+        self.info = {"model": info[0], "firmware": (info[2], info[1]), "hardware": info[3]}
+        health = request(s, GET_HEALTH, 3)
+        self.health = ("Good", "Warning", "Error")[health[0]] if health else "?"
+        self.latest, self.stamp, self.count, self.errors = None, 0.0, 0, 0
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
-        self.dev.start_motor()
-        for measures in self.dev.iter_scans(max_buf_meas=5000):
-            self.latest, self.stamp = to_bins(measures), time.monotonic()
-            self.count += 1
+        while True:  # Lesefehler nicht sterben lassen: Scan neu starten
+            try:
+                self.s.timeout = 3  # Motor braucht nach dem Scan-Befehl ~2 s Anlauf
+                if request(self.s, SCAN, 0) is None:
+                    raise IOError("kein Scan-Deskriptor")
+                buf, measures = b"", []
+                while True:
+                    chunk = self.s.read(1000)
+                    if not chunk:
+                        raise IOError("keine Daten")
+                    nodes, buf = parse(buf + chunk)
+                    for new, q, deg, mm in nodes:
+                        if new and len(measures) > 5:
+                            self.latest, self.stamp = to_bins(measures), time.monotonic()
+                            self.count += 1
+                            measures = []
+                        if mm > 0:
+                            measures.append((q, deg, mm))
+            except Exception as e:
+                self.errors += 1
+                print(f"LiDAR-Lesefehler, starte neu: {e}", file=sys.stderr, flush=True)
+                time.sleep(0.2)
 
     def scan(self):
         if self.latest is None or time.monotonic() - self.stamp > STALE:
@@ -79,9 +126,8 @@ class Lidar:
         return self.latest
 
     def close(self):
-        self.dev.stop()
-        self.dev.stop_motor()
-        self.dev.disconnect()
+        self.s.write(STOP)
+        self.s.close()
 
 
 def sector(scan, center_deg, width_deg=30):
@@ -96,6 +142,13 @@ def selftest():
     assert sector(s, 180, 10) == MAX_RANGE             # 10 cm = eigener Rahmen, ignoriert
     s = to_bins([(15, 0.0, 1000)], offset=math.radians(90))
     assert abs(sector(s, 90, 10) - 1.0) < 1e-9         # Einbau um 90° gedreht
+    # Parser: zwei Messpunkte (0° 1000 mm neue Runde, 90° 2000 mm), davor ein Störbyte, danach ein halber Punkt
+    def node(new, deg, mm):
+        q6, q2 = int(deg * 64), int(mm * 4)
+        return bytes([(15 << 2) | (0 if new else 2) | new, ((q6 & 0x7F) << 1) | 1, q6 >> 7, q2 & 0xFF, q2 >> 8])
+    nodes, rest = parse(b"\x07" + node(1, 0, 1000) + node(0, 90, 2000) + b"\x3e\x01")
+    assert nodes == [(True, 15, 0.0, 1000.0), (False, 15, 90.0, 2000.0)], nodes
+    assert rest == b"\x3e\x01"
     print("ok")
 
 

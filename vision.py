@@ -1,0 +1,240 @@
+"""Vision: Vorderkamera = Person (YOLOE), Tischkamera = Werkzeuge (table.py: OpenCV + DINOv2).
+
+  uv run vision.py [--cam N | --image bild.jpg]   Live-Ansicht mit Overlay
+  uv run vision.py calib [--cam N]                Tisch kalibrieren (4 Marken anklicken)
+  uv run vision.py teach bild1.jpg bild2.jpg …    Werkzeuge anlernen (ins Werkzeug klicken)
+  uv run vision.py test                           Selbsttest der Geometrie
+"""
+import contextlib
+import json
+import math
+import os
+import sys
+import threading
+import time
+
+import cv2
+import numpy as np
+
+from robot import TOOLS
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CALIB = os.path.join(HERE, "calib.json")
+PERSON_PROMPT, PERSON_CONF = "person", 0.3  # Vorderkamera: YOLOE mit Text-Prompt
+CAM_HFOV = math.radians(70)  # Kalibrierknopf: horizontales Sichtfeld der Vorderkamera
+PERSON_K = 1.0  # Kalibrierknopf: Personen-Boxhöhe (Anteil Bildhöhe) × Abstand in m; grob, LiDAR ist genauer
+
+# Arm-Koordinaten (m) der 4 Marken auf dem Tisch, gemessen ab Arm-Basis, x nach vorn, y nach links.
+# Reihenfolge beim Anklicken: vorne-links, vorne-rechts, hinten-rechts, hinten-links (vom Arm aus gesehen).
+TABLE_MARKS = [(0.35, 0.15), (0.35, -0.15), (0.12, -0.15), (0.12, 0.15)]
+
+
+def load_person_model():
+    from ultralytics import YOLOE
+    path = os.path.join(HERE, "models/clanki-front.pt")
+    model = YOLOE(path) if os.path.exists(path) else None
+    if model is None or list(model.names.values()) != [PERSON_PROMPT]:
+        # Prompt einbacken: lädt Basismodell + Textencoder (~270 MB) einmalig nach models/
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with contextlib.chdir(os.path.dirname(path)):
+            model = YOLOE("yoloe-26s-seg.pt")
+            model.set_classes([PERSON_PROMPT], model.get_text_pe([PERSON_PROMPT]))
+            model.save(path)
+    return model
+
+
+class Vision:
+    def __init__(self, cameras=("front", "table")):
+        """Am Roboter je Kamera eine Instanz; beide zusammen nur zum Testen an einer Webcam."""
+        self.H, self.roi = load_calib()
+        self.person_model = load_person_model() if "front" in cameras else None
+        if "table" in cameras:
+            from table import ToolFinder
+            self.tool_finder = ToolFinder()
+        else:
+            self.tool_finder = None
+
+    def detect(self, frame):
+        """-> [{name, conf, box, center, angle, poly}] in Pixeln. angle = Längsachse in rad."""
+        out = []
+        if self.person_model:
+            r = self.person_model.predict(frame, conf=PERSON_CONF, verbose=False)[0]
+            out += [{"name": "person", "conf": float(c), "box": b, "center": ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2),
+                     "angle": 0.0, "poly": p} for c, b, p in
+                    zip(r.boxes.conf, r.boxes.xyxy.tolist(), r.masks.xy if r.masks is not None else [None] * len(r.boxes))]
+        if self.tool_finder:
+            out += self.tool_finder.detect(frame, self.roi)
+        return out
+
+    def tools(self, dets):
+        """Tischkamera: name -> (x, y) in Arm-Koordinaten (bestes Exemplar je Werkzeug)."""
+        best = {}
+        for d in sorted(dets, key=lambda d: d["conf"]):
+            if d["name"] not in ("person", "unknown"):
+                best[d["name"]] = d["center"]
+        if self.H is None:
+            return {}
+        return {n: to_table(self.H, c) for n, c in best.items()}
+
+    @staticmethod
+    def person(dets, shape):
+        """Vorderkamera: (winkel, distanz) der größten Person oder None."""
+        people = [d for d in dets if d["name"] == "person"]
+        if not people:
+            return None
+        h, w = shape[:2]
+        x1, y1, x2, y2 = max(people, key=lambda d: d["box"][3] - d["box"][1])["box"]
+        return bearing((x1 + x2) / 2, w), PERSON_K / max((y2 - y1) / h, 1e-3)
+
+
+# --- Geometrie (ohne Modell testbar) ---
+def grasp(poly):
+    """Greifpunkt = Mitte des kleinsten umschließenden Rechtecks, Winkel = dessen Längsachse."""
+    (cx, cy), (w, h), a = cv2.minAreaRect(np.asarray(poly, dtype=np.float32))
+    if w < h:
+        a += 90
+    return (cx, cy), math.radians(a) % math.pi
+
+
+def bearing(px, width):
+    return -(px - width / 2) / (width / 2) * CAM_HFOV / 2  # links positiv, wie im Robot-Vertrag
+
+
+def to_table(H, px):
+    x, y = cv2.perspectiveTransform(np.array([[px]], dtype=np.float32), H)[0, 0]
+    return float(x), float(y)
+
+
+def make_calib(pixels):
+    H, _ = cv2.findHomography(np.array(pixels, dtype=np.float32), np.array(TABLE_MARKS, dtype=np.float32))
+    return H
+
+
+def load_calib():
+    """-> (Homographie, Tischzone in Pixeln) oder (None, None)."""
+    if not os.path.exists(CALIB):
+        return None, None
+    c = json.load(open(CALIB))
+    return np.array(c["H"], dtype=np.float64), c["pixels"]
+
+
+# --- Kommandozeile ---
+def open_source(args):
+    if "--image" in args:
+        img = cv2.imread(args[args.index("--image") + 1])
+        return lambda: img.copy()
+    src = args[args.index("--cam") + 1] if "--cam" in args else "0"
+    if src.isdigit():
+        cap = cv2.VideoCapture(int(src))
+    else:  # Stream-URL: nicht puffern, geduldig warten, bis der Sender läuft
+        os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "fflags;nobuffer|flags;low_delay")
+        wait = [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 30 * 60_000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 30 * 60_000]
+        cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG, wait)
+    if not cap.isOpened():
+        sys.exit("Kamera nicht gefunden (--cam N probieren)")
+    # Eigener Lese-Thread hält nur das neueste Bild: ist die Erkennung langsamer als die Kamera,
+    # werden alte Bilder verworfen statt sich zu stauen (sonst wächst die Verzögerung immer weiter).
+    latest, fresh = [None], threading.Event()
+
+    def reader():
+        while True:
+            ok, frame = cap.read()
+            if ok:
+                latest[0] = frame
+                fresh.set()
+
+    threading.Thread(target=reader, daemon=True).start()
+
+    def grab():
+        fresh.wait()
+        fresh.clear()
+        return latest[0]
+    return grab
+
+
+def draw(frame, dets, vision):
+    for d in dets:
+        color = (60, 200, 255) if d["name"] == "person" else (80, 220, 80)
+        if d["poly"] is not None and len(d["poly"]):
+            cv2.polylines(frame, [np.int32(d["poly"])], True, color, 2)
+        cx, cy = map(int, d["center"])
+        dx, dy = 40 * math.cos(d["angle"]), 40 * math.sin(d["angle"])
+        cv2.line(frame, (int(cx - dx), int(cy - dy)), (int(cx + dx), int(cy + dy)), color, 2)
+        cv2.circle(frame, (cx, cy), 5, (0, 0, 255), -1)
+        label = f"{d['name']} {d['conf']:.2f}"
+        if vision.H is not None and d["name"] != "person":
+            x, y = to_table(vision.H, d["center"])
+            label += f" ({x:.2f},{y:.2f}) m"
+        cv2.putText(frame, label, (int(d["box"][0]), int(d["box"][1]) - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+    p = vision.person(dets, frame.shape)
+    if p:
+        cv2.putText(frame, f"Person: {math.degrees(p[0]):+.0f} Grad, ~{p[1]:.1f} m", (10, 25),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (60, 200, 255), 2)
+
+
+def live(args):
+    vision, grab = Vision(), open_source(args)
+    os.makedirs(os.path.join(HERE, "snaps"), exist_ok=True)
+    while True:
+        frame = grab()
+        if frame is None:
+            break
+        raw = frame.copy()
+        t = time.perf_counter()
+        dets = vision.detect(frame)
+        draw(frame, dets, vision)
+        cv2.putText(frame, f"{(time.perf_counter() - t) * 1000:.0f} ms", (10, frame.shape[0] - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 2)
+        cv2.imshow("Clanki Vision (s = Bild speichern, q = Ende)", frame)
+        key = cv2.waitKey(0 if "--image" in args else 1) & 0xFF
+        if key == ord("q"):
+            break
+        if key == ord("s"):  # Rohbild speichern, um Prompts/Schwellwerte offline zu testen
+            path = os.path.join(HERE, "snaps", f"{time.strftime('%H%M%S')}.jpg")
+            cv2.imwrite(path, raw)
+            print("gespeichert:", path, flush=True)
+
+
+def calib(args):
+    frame = open_source(args)()
+    clicks = []
+    names = ["vorne-links", "vorne-rechts", "hinten-rechts", "hinten-links"]
+    cv2.namedWindow("Kalibrierung")
+    cv2.setMouseCallback("Kalibrierung", lambda e, x, y, *_: e == cv2.EVENT_LBUTTONDOWN and clicks.append((x, y)))
+    while len(clicks) < 4:
+        img = frame.copy()
+        for c in clicks:
+            cv2.circle(img, c, 6, (0, 0, 255), -1)
+        cv2.putText(img, f"Klick Marke {names[len(clicks)]} {TABLE_MARKS[len(clicks)]}", (10, 25),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+        cv2.imshow("Kalibrierung", img)
+        if cv2.waitKey(30) & 0xFF == ord("q"):
+            return
+    json.dump({"H": make_calib(clicks).tolist(), "pixels": clicks}, open(CALIB, "w"), indent=1)
+    print(f"gespeichert: {CALIB}")
+
+
+def teach(args):
+    from table import teach
+    names = args[args.index("--names") + 1].split(",") if "--names" in args else TOOLS
+    teach([a for a in args[1:] if a.endswith((".jpg", ".png"))], names)
+
+
+def selftest():
+    # Homographie: Pixel-Quadrat -> Tischmarken, Mittelpunkt landet in der Mitte
+    H = make_calib([(100, 100), (300, 100), (300, 300), (100, 300)])
+    x, y = to_table(H, (200, 200))
+    assert abs(x - 0.235) < 1e-3 and abs(y) < 1e-3, (x, y)
+    # Greifpunkt/Winkel: waagerechter Balken -> Winkel 0, senkrechter -> 90°
+    (cx, cy), a = grasp([(0, 0), (100, 0), (100, 10), (0, 10)])
+    assert (round(cx), round(cy)) == (50, 5) and min(a, math.pi - a) < 0.01, a
+    _, a = grasp([(0, 0), (10, 0), (10, 100), (0, 100)])
+    assert abs(a - math.pi / 2) < 0.01, a
+    # Personenrichtung: links im Bild = positiver Winkel
+    assert bearing(0, 640) > 0 > bearing(640, 640) and bearing(320, 640) == 0
+    print("ok")
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    {"calib": calib, "teach": teach, "test": lambda a: selftest()}.get(args[0] if args else "", live)(args)

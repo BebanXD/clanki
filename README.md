@@ -1,0 +1,64 @@
+# Clanki
+
+Fahrender Werkstatt-Companion, gebaut in einem 47-h-Robotik-Hackathon: *„Hey Clanki, bring mir die Ratsche“* → Clanki greift das Werkzeug vom Tisch, fährt zu dir, hebt den Tisch und reicht es dir.
+
+Sprache → Ablaufsteuerung → Roboter. Bis die Hardware da ist, läuft alles gegen `FakeRobot` in einer 2D-Simulation.
+Hardware: Raspberry Pi 5 + AI HAT+ (Hailo-8), 2 × 120°-Kamera, LiDAR, Waveshare RoArm-M2. Warum was so ist: [`docs/entscheidungen.md`](docs/entscheidungen.md).
+
+## Loslegen
+
+```
+# uv installieren: https://docs.astral.sh/uv/  (Linux zusätzlich: portaudio für PyAudio)
+uv run brain.py            # Selbsttest Ablaufsteuerung
+uv run sim.py              # Simulation, Steuerung per Tastatur
+```
+
+| Datei | Inhalt |
+|---|---|
+| `robot.py` | `Robot`-Schnittstelle (Vertrag fürs Team) + `FakeRobot` |
+| `brain.py` | Zustandsautomat; `uv run brain.py` = Selbsttest |
+| `sim.py` | 2D-Fenster; `uv run sim.py` (Tastatur), `--voice`, `--cam SRC` (echte Tischerkennung) |
+| `voice.py` | Wake-Word + ElevenLabs-Agent mit Client-Tools; `uv run voice.py` = Selbsttest ohne ElevenLabs |
+| `setup_agent.py` | legt den ElevenLabs-Agenten per API an |
+| `vision.py` | Person (YOLOE), Live-Ansicht, Tisch-Kalibrierung; `uv run vision.py test` |
+| `table.py` | Werkzeuge: OpenCV trennt sie vom hellen Tisch, DINOv2 erkennt sie an angelernten Vorlagen |
+
+Wer Fahrbasis/Tisch/Arm baut, implementiert nur die Methoden aus `Robot` in `robot.py`.
+
+## ElevenLabs-Agent einrichten
+
+API-Key (Rechte: Agents/Conversational AI) in `.env` schreiben, dann:
+
+```
+echo ELEVENLABS_API_KEY=sk_... > .env
+uv run --env-file .env setup_agent.py      # legt Tools + Agent an, hängt ELEVENLABS_AGENT_ID an .env
+uv run --env-file .env sim.py --voice
+```
+
+Prompt und Tools stehen in `setup_agent.py`.
+
+Wake-Word ist vorerst „hey jarvis“, Leertaste geht auch. Eigenes Modell per `CLANKI_WAKEWORD=/pfad/hey_clanki.onnx`.
+
+Linux braucht für PyAudio `portaudio` (Arch: `sudo pacman -S portaudio`).
+
+## Vision
+
+```
+uv run vision.py                     # Webcam 0
+uv run vision.py --cam 2             # andere Kamera
+uv run vision.py --cam 'udp://0.0.0.0:5000?overrun_nonfatal=1&fifo_size=500000'   # Stream von woanders
+uv run vision.py --image foto.jpg
+uv run vision.py calib               # 4 Marken auf dem Tisch anklicken -> calib.json
+```
+
+Werkzeuge anlernen: Fotos mit `s` im Live-Fenster machen (Werkzeuge jedes Mal anders hinlegen), dann
+`uv run vision.py teach snaps/*.jpg` und je Werkzeug hineinklicken (`c` = nicht im Bild). Vorlagen landen in
+`models/tool-refs.npz` und werden ergänzt. Voraussetzung: heller, ruhiger Tisch, Werkzeuge berühren sich nicht
+und liegen nicht am Bildrand. Knöpfe oben in `table.py` (`DARK_DIFF`, `SAT_MIN`, `MIN_SIM` …).
+Kalibrierknöpfe Person: `PERSON_CONF`, `CAM_HFOV`, `PERSON_K`; Tisch: `TABLE_MARKS` (Lage der 4 Marken in Arm-Koordinaten, nachmessen!).
+
+Webcam eines anderen Rechners übers Netz schicken (Empfänger: `--cam 'udp://[::]:5000?overrun_nonfatal=1&fifo_size=500000'`):
+
+```
+ffmpeg -f v4l2 -video_size 1280x720 -i /dev/video0 -c:v libx264 -preset ultrafast -tune zerolatency -g 15 -f mpegts udp://<ziel>:5000
+```

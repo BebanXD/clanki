@@ -1,0 +1,50 @@
+# Entscheidungen
+
+Stand: Hackathon, 47 h. Jede Zeile: was entschieden ist und warum.
+
+## Ziel der Demo
+
+Ein durchgehender Ablauf: *„Hey Clanki, bring mir die Ratsche.“* → Clanki greift das Werkzeug vom Tisch → fährt zur Person → Tisch hoch → Arm reicht es → loslassen erst auf „hab's“/„danke“ oder Knopf. Alles, was in diesem Ablauf nicht vorkommt, ist optional.
+
+## Hardware
+
+| Teil | Wahl | Warum |
+|---|---|---|
+| Hauptrechner | Raspberry Pi 5, 8 GB + AI HAT+ 26 TOPS (Hailo-8) | kein Jetson vorhanden; Personenerkennung läuft auf dem Hailo, Rest auf der CPU |
+| Kameras | 2 × Joy-it RB-Camera-JT-V2-120 (IMX219, 120°) | vorne: weiter Blick findet die Person schneller. Tisch: braucht **Entzerrung** (Schachbrett), sonst liegt der Greifpunkt am Rand daneben |
+| Kamerakabel | Pi 5 hat 22-polige Buchsen | 15→22-Pin-Kabel pro Kamera nötig |
+| Arm | Waveshare RoArm-M2 | fertig, ESP32 mit eigener Ansteuerung; kleines Werkzeuggewicht, **kein drehbares Handgelenk** (prüfen) → Werkzeuge radial zur Arm-Basis legen |
+| Fahrbasis, Tisch | offen | Vorschlag: Differentialantrieb, Linearaktuator mit Endschaltern, 3 feste Höhen |
+| Sensoren | LiDAR + Kameras | LiDAR für Abstand/Hindernisse, Kamera für Richtung zur Person |
+
+## Software
+
+| Thema | Entscheidung | Warum / verworfen |
+|---|---|---|
+| Framework | schlankes Python, kein ROS | niemand im Team kann ROS; TF/Nav2/DDS-Debugging am echten Roboter frisst in 47 h zu viel |
+| Simulation | `FakeRobot` + pygame-Draufsicht | gleicher Vertrag wie die Hardware; Gazebo/Webots/Isaac verworfen (Aufwand) |
+| Sprache | ElevenLabs Agents Platform mit Client-Tools | Spracherkennung, LLM, Sprachausgabe und Turn-Taking in einem; eigene Whisper-Kette verworfen |
+| Wake-Word | openWakeWord lokal, „hey clanki“ (Platzhalter: „hey jarvis“), Leertaste als Notlösung | Agent würde in der lauten Halle sonst auf jedes Gespräch anspringen |
+| Stopp | „stopp/stop/halt“ im Transkript hält sofort an, ohne LLM | Latenz und Sicherheit |
+| Lange Aktionen | Tools starten nur und antworten sofort; Ergebnis kommt als `[Status vom Roboter] …` in die Session | Agent hängt nicht 20 s im Tool-Call |
+| Fahren | reaktiv ohne Karte: freier, roboterbreiter Korridor Richtung Person; Person kurz aus dem Bild → letzte Position fortschreiben | A*/Nav2 erst, wenn Räume mit Sackgassen dazukommen |
+| Tempo | 0,8 m/s frei, ab 1,5 m abbremsen, Stopp bei 0,4 m, Hardware-Not-Aus | schnell genug für die Demo, vertretbar neben Menschen |
+| Nutzer-Ortung | Kamera (Richtung) + LiDAR (Abstand) | WLAN/BLE-RSSI ist in Hallen 2–5 m ungenau und springt |
+| Person erkennen | YOLO auf dem Hailo (Klasse „person“) | am Laptop vorerst YOLOE mit Text-Prompt „person“ |
+| Werkzeuge erkennen | OpenCV trennt sie vom hellen Tisch, DINOv2 erkennt sie an angelernten Vorlagen (`table.py`) | YOLOE mit Text-Prompts verwechselte die ähnlichen Werkzeuge (rot-schwarze Griffe), YOLOE mit Bild-Prompts ebenso; DINOv2-Wiedererkennung: 20/21 richtig |
+| Werkzeuge ablegen | flach, ohne Berührung, in markierter Zone, radial zur Arm-Basis | Bin-Picking aus einer Kiste ist in 47 h unrealistisch |
+| Greifpunkt | Mitte des kleinsten umschließenden Rechtecks; Pixel → Arm-Koordinaten per Homographie aus 4 Tischmarken | einfach; Griffmitte statt Werkzeugmitte erst, wenn das Greifen daneben geht |
+
+## Gelernt
+
+- **YOLOE-26 vergibt pro Bildbereich nur eine Klasse.** Ein Werkzeug vor einer Person ging als „person“ unter → Person- und Werkzeugerkennung getrennt.
+- Text-Prompts liefern für Werkzeuge Konfidenzen von 0,05–0,5 und verwechseln Namen; für bestimmte, einzelne Werkzeuge taugt Wiedererkennung an Vorlagen deutlich besser.
+- Video übers Netz: Erkennung langsamer als die Kamera → Bilder stauen sich, Verzögerung wächst. Lösung: Lese-Thread hält nur das neueste Bild.
+
+## Offen
+
+- Personenerkennung auf den Hailo portieren (Pi 5 aufsetzen).
+- Entzerrung der Tischkamera (120°-Optik).
+- `Robot`-Implementierung für die echte Hardware (Fahrbasis, Tisch, RoArm-M2).
+- Wake-Word „hey clanki“ fertig trainieren.
+- Tischmarken nachmessen (`TABLE_MARKS`) und kalibrieren.

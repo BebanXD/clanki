@@ -1,0 +1,11 @@
+__pycache__/
+*.py[oc]
+.venv
+.env
+
+# lokale Daten
+models/*
+!models/tool-refs.npz
+calib.json
+snaps/
+wakeword/

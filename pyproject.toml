@@ -1,0 +1,24 @@
+[project]
+name = "clanki"
+version = "0.1.0"
+description = "Fahrender Werkstatt-Companion mit Sprachsteuerung (Hackathon)"
+requires-python = ">=3.12"
+dependencies = [
+    "elevenlabs[pyaudio]>=2.81.0",
+    "opencv-python>=5.1.0.95",
+    "openwakeword>=0.4.0",
+    "pygame>=2.6.1",
+    "torch>=2.15.0",
+    "torchvision>=0.29.2",
+    "ultralytics>=8.4.227",
+]
+
+# CPU-Torch für Laptop/PC-Entwicklung; auf dem Jetson kommt Torch aus JetPack
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }

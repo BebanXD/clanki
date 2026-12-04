@@ -5,7 +5,6 @@
   uv run vision.py teach bild1.jpg bild2.jpg …    Werkzeuge anlernen (ins Werkzeug klicken)
   uv run vision.py test                           Selbsttest der Geometrie
 """
-import atexit
 import contextlib
 import json
 import math
@@ -37,7 +36,6 @@ def person_detector():
     if os.path.exists(HAILO_HEF):
         from picamera2.devices import Hailo
         hailo = Hailo(HAILO_HEF)
-        atexit.register(hailo.close)  # sonst bricht der Prozess beim Beenden mit "terminate called" ab
         in_h, in_w = hailo.get_input_shape()[:2]
 
         def detect(frame):

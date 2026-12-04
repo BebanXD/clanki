@@ -65,14 +65,19 @@ def parse(buf):
     return out, buf[i:]
 
 
-def request(s, cmd, size):
-    """Befehl schicken, Antwort (Deskriptor + size Byte Daten) lesen; None, wenn nichts Passendes kommt."""
-    s.write(STOP)
-    time.sleep(0.05)
-    s.reset_input_buffer()
-    s.write(cmd)
-    r = s.read(7 + size)
-    return r[7:] if len(r) == 7 + size and r[:2] == DESCRIPTOR else None
+def request(s, cmd, size, tries=3):
+    """Befehl schicken, Antwort (Deskriptor + size Byte Daten) lesen; None, wenn nichts Passendes kommt.
+    Scannt der LiDAR noch (z. B. vom vorigen Prozess), laufen nach STOP noch Messdaten nach: darum
+    warten, Puffer leeren und notfalls wiederholen."""
+    for _ in range(tries):
+        s.write(STOP)
+        time.sleep(0.2)
+        s.reset_input_buffer()
+        s.write(cmd)
+        r = s.read(7 + size)
+        if len(r) == 7 + size and r[:2] == DESCRIPTOR:
+            return r[7:]
+    return None
 
 
 class Lidar:

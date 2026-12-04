@@ -13,10 +13,11 @@ from elevenlabs.conversational_ai.conversation import ClientTools, Conversation
 from elevenlabs.conversational_ai.default_audio_interface import DefaultAudioInterface
 from openwakeword.model import Model
 
-# ponytail: "hey jarvis" als Platzhalter, bis das eigene "hey clanki"-Modell trainiert ist
-WAKEWORD = os.environ.get("CLANKI_WAKEWORD") or os.path.join(
-    os.path.dirname(openwakeword.__file__), "resources/models/hey_jarvis_v0.1.onnx")
-THRESHOLD = 0.5  # in der lauten Halle ggf. hoch auf 0.7
+# "hey clanki" (selbst trainiert, siehe docs/entscheidungen.md); "hey jarvis" nur als Rückfall
+_OWN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models/hey_clanki.onnx")
+WAKEWORD = os.environ.get("CLANKI_WAKEWORD") or (_OWN if os.path.exists(_OWN) else os.path.join(
+    os.path.dirname(openwakeword.__file__), "resources/models/hey_jarvis_v0.1.onnx"))
+THRESHOLD = 0.5  # Kalibrierknopf: 0.3 wenn echte Stimmen überhört werden; "Hey Frankie" löst schon jetzt aus
 STOP_WORDS = ("stopp", "stop", "halt")
 ENV = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 

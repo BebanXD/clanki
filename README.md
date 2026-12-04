@@ -38,7 +38,7 @@ uv run sim.py --voice
 `voice.py` und `setup_agent.py` lesen `.env` selbst.
 Prompt und Tools stehen in `setup_agent.py`.
 
-Wake-Word ist vorerst „hey jarvis“, Leertaste geht auch. Eigenes Modell per `CLANKI_WAKEWORD=/pfad/hey_clanki.onnx`.
+Wake-Word „hey clanki“ (`models/hey_clanki.onnx`), Leertaste geht auch. Anderes Modell per `CLANKI_WAKEWORD=/pfad/modell.onnx`.
 
 Linux braucht für PyAudio `portaudio` (Arch: `sudo pacman -S portaudio`).
 

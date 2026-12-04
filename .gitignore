@@ -6,6 +6,7 @@ __pycache__/
 # lokale Daten
 models/*
 !models/tool-refs.npz
+!models/hey_clanki.onnx
 calib.json
 snaps/
 wakeword/

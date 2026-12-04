@@ -41,10 +41,11 @@ Ein durchgehender Ablauf: *„Hey Clanki, bring mir die Ratsche.“* → Clanki 
 - Text-Prompts liefern für Werkzeuge Konfidenzen von 0,05–0,5 und verwechseln Namen; für bestimmte, einzelne Werkzeuge taugt Wiedererkennung an Vorlagen deutlich besser.
 - Video übers Netz: Erkennung langsamer als die Kamera → Bilder stauen sich, Verzögerung wächst. Lösung: Lese-Thread hält nur das neueste Bild.
 
+- Wake-Word „hey clanki“: openWakeWord-Pipeline, ~25k synthetische Beispiele (englische + deutsche Piper-Stimmen, sonst sagt deutsche TTS „hai klanki“ und das Modell erkennt nichts). Auf fremden Stimmen 69 % Treffer bei 0,5; Fehlauslöser nur „Hey Frankie“. Ganze Phrase nötig, „Clanki“ allein zählt nicht.
+
 ## Offen
 
 - Personenerkennung auf den Hailo portieren (Pi 5 aufsetzen).
 - Entzerrung der Tischkamera (120°-Optik).
 - `Robot`-Implementierung für die echte Hardware (Fahrbasis, Tisch, RoArm-M2).
-- Wake-Word „hey clanki“ fertig trainieren.
 - Tischmarken nachmessen (`TABLE_MARKS`) und kalibrieren.

@@ -6,6 +6,7 @@ Werkzeuge aus der Tischkamera. Platzhalter bis die Hardware da ist: Fahrbasis, T
 """
 import math
 import os
+import socket
 import sys
 import threading
 import time
@@ -181,7 +182,10 @@ def serve(robot, port):
         def log_message(self, *args):
             pass
 
-    threading.Thread(target=ThreadingHTTPServer(("", port), Stream).serve_forever, daemon=True).start()
+    class DualStack(ThreadingHTTPServer):
+        address_family = socket.AF_INET6  # "::" nimmt unter Linux IPv6 und IPv4; NetBird-Namen lösen auch auf IPv6 auf
+
+    threading.Thread(target=DualStack(("::", port), Stream).serve_forever, daemon=True).start()
     log(f"Stream: http://<pi>:{port}/")
 
 

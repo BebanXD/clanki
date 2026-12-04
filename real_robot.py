@@ -138,7 +138,7 @@ def draw_radar(img, scan, person, size=220, rng=3.0):
     cv2.putText(img, f"{rng:.0f} m", (cx - r, cy - r + 12), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (200, 200, 200), 1)
 
 
-def live(show):
+def live(show, fullscreen=False):
     """Person (Kamera + LiDAR-Abstand) und Freiraum vorn; mit show als Fenster samt LiDAR-Radar."""
     from lidar import sector
     robot = RealRobot()
@@ -146,6 +146,8 @@ def live(show):
         import cv2
         import vision
         cv2.namedWindow("Clanki", cv2.WINDOW_NORMAL)
+        if fullscreen:
+            cv2.setWindowProperty("Clanki", cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
     last = 0.0
     while True:
         p, scan = robot.person(), robot.scan()
@@ -172,7 +174,7 @@ def live(show):
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["live"]:
-    live("--show" in sys.argv)
+    live("--show" in sys.argv or "--full" in sys.argv, fullscreen="--full" in sys.argv)
 elif __name__ == "__main__":
     # Selbsttest der Abstands-Fusion (ohne Hardware)
     from lidar import to_bins

@@ -41,6 +41,8 @@ class RealRobot:
         self._busy_until = 0.0
         self._person, self._person_stamp = None, 0.0
         self._front = self._table = None
+        self._table_lock = threading.Lock()
+        self.table_watchers = 0  # offene /table-Streams; nur dann läuft die teure Erkennung für die Anzeige
         self.front_view = None
         self.table_dets = []
         threading.Thread(target=self._watch_front, daemon=True).start()
@@ -73,9 +75,10 @@ class RealRobot:
 
     def table_source(self):
         """Tischkamera einmal öffnen (Lese-Thread hält das neueste Bild), dann gemeinsam nutzen."""
-        if self._table is None:
-            import vision
-            self._table = (vision.Vision(("table",)), vision.open_source(["--cam", TABLE_CAM]))
+        with self._table_lock:  # Stream und Erkennung greifen gleichzeitig zu; nur einmal öffnen
+            if self._table is None:
+                import vision
+                self._table = (vision.Vision(("table",)), vision.open_source(["--cam", TABLE_CAM]))
         return self._table
 
     def _watch_front(self):
@@ -215,6 +218,7 @@ def serve(robot, port):
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.end_headers()
+            robot.table_watchers += view is compose_table
             try:
                 while True:
                     jpg = cv2.imencode(".jpg", view(robot), [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
@@ -223,6 +227,8 @@ def serve(robot, port):
                     time.sleep(0.1)  # ~10 Bilder/s reichen und schonen WLAN und CPU
             except (BrokenPipeError, ConnectionResetError):
                 pass  # Browser zu
+            finally:
+                robot.table_watchers -= view is compose_table
 
         def log_message(self, *args):
             pass
@@ -234,7 +240,8 @@ def serve(robot, port):
 
     def refresh_tools():
         while True:
-            robot.tools()
+            if robot.table_watchers > 0:
+                robot.tools()
             time.sleep(TABLE_REFRESH)
     threading.Thread(target=refresh_tools, daemon=True).start()
     log(f"Stream: http://<pi>:{port}/")

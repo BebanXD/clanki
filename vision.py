@@ -1,10 +1,11 @@
-"""Vision: Vorderkamera = Person (YOLOE), Tischkamera = Werkzeuge (table.py: OpenCV + DINOv2).
+"""Vision: Vorderkamera = Person (Hailo-8 auf dem Pi, sonst YOLOE), Tischkamera = Werkzeuge (table.py: OpenCV + DINOv2).
 
-  uv run vision.py [--cam N | --image bild.jpg]   Live-Ansicht mit Overlay
+  uv run vision.py [--cam N|pi0|pi1|URL | --image bild.jpg]   Live-Ansicht mit Overlay
   uv run vision.py calib [--cam N]                Tisch kalibrieren (4 Marken anklicken)
   uv run vision.py teach bild1.jpg bild2.jpg …    Werkzeuge anlernen (ins Werkzeug klicken)
   uv run vision.py test                           Selbsttest der Geometrie
 """
+import atexit
 import contextlib
 import json
 import math
@@ -20,7 +21,9 @@ from robot import TOOLS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CALIB = os.path.join(HERE, "calib.json")
-PERSON_PROMPT, PERSON_CONF = "person", 0.3  # Vorderkamera: YOLOE mit Text-Prompt
+PERSON_CONF = 0.4  # Kalibrierknopf: Mindestkonfidenz Person
+PERSON_PROMPT = "person"  # YOLOE-Rückfall ohne Hailo (Laptop/PC)
+HAILO_HEF = "/usr/share/hailo-models/yolov8s_h8.hef"  # Pi 5 + AI HAT+ (Hailo-8), aus Paket hailo-models
 CAM_HFOV = math.radians(70)  # Kalibrierknopf: horizontales Sichtfeld der Vorderkamera
 PERSON_K = 1.0  # Kalibrierknopf: Personen-Boxhöhe (Anteil Bildhöhe) × Abstand in m; grob, LiDAR ist genauer
 
@@ -29,7 +32,21 @@ PERSON_K = 1.0  # Kalibrierknopf: Personen-Boxhöhe (Anteil Bildhöhe) × Abstan
 TABLE_MARKS = [(0.35, 0.15), (0.35, -0.15), (0.12, -0.15), (0.12, 0.15)]
 
 
-def load_person_model():
+def person_detector():
+    """-> Funktion frame -> [(konfidenz, [x1, y1, x2, y2])]. Auf dem Pi der Hailo-Chip, sonst YOLOE auf der CPU."""
+    if os.path.exists(HAILO_HEF):
+        from picamera2.devices import Hailo
+        hailo = Hailo(HAILO_HEF)
+        atexit.register(hailo.close)  # sonst bricht der Prozess beim Beenden mit "terminate called" ab
+        in_h, in_w = hailo.get_input_shape()[:2]
+
+        def detect(frame):
+            h, w = frame.shape[:2]
+            rgb = cv2.cvtColor(cv2.resize(frame, (in_w, in_h)), cv2.COLOR_BGR2RGB)
+            people = hailo.run(rgb)[0]  # Klasse 0 = person (COCO); Zeilen: y0, x0, y1, x1, score (0..1)
+            return [(float(d[4]), [d[1] * w, d[0] * h, d[3] * w, d[2] * h]) for d in people if d[4] >= PERSON_CONF]
+        return detect
+
     from ultralytics import YOLOE
     path = os.path.join(HERE, "models/clanki-front.pt")
     model = YOLOE(path) if os.path.exists(path) else None
@@ -40,14 +57,18 @@ def load_person_model():
             model = YOLOE("yoloe-26s-seg.pt")
             model.set_classes([PERSON_PROMPT], model.get_text_pe([PERSON_PROMPT]))
             model.save(path)
-    return model
+
+    def detect(frame):
+        r = model.predict(frame, conf=PERSON_CONF, verbose=False)[0]
+        return [(float(c), b) for c, b in zip(r.boxes.conf, r.boxes.xyxy.tolist())]
+    return detect
 
 
 class Vision:
     def __init__(self, cameras=("front", "table")):
         """Am Roboter je Kamera eine Instanz; beide zusammen nur zum Testen an einer Webcam."""
         self.H, self.roi = load_calib()
-        self.person_model = load_person_model() if "front" in cameras else None
+        self.person_detector = person_detector() if "front" in cameras else None
         if "table" in cameras:
             from table import ToolFinder
             self.tool_finder = ToolFinder()
@@ -57,11 +78,9 @@ class Vision:
     def detect(self, frame):
         """-> [{name, conf, box, center, angle, poly}] in Pixeln. angle = Längsachse in rad."""
         out = []
-        if self.person_model:
-            r = self.person_model.predict(frame, conf=PERSON_CONF, verbose=False)[0]
-            out += [{"name": "person", "conf": float(c), "box": b, "center": ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2),
-                     "angle": 0.0, "poly": p} for c, b, p in
-                    zip(r.boxes.conf, r.boxes.xyxy.tolist(), r.masks.xy if r.masks is not None else [None] * len(r.boxes))]
+        if self.person_detector:
+            out += [{"name": "person", "conf": c, "box": b, "center": ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2),
+                     "angle": 0.0, "poly": None} for c, b in self.person_detector(frame)]
         if self.tool_finder:
             out += self.tool_finder.detect(frame, self.roi)
         return out
@@ -84,7 +103,7 @@ class Vision:
             return None
         h, w = shape[:2]
         x1, y1, x2, y2 = max(people, key=lambda d: d["box"][3] - d["box"][1])["box"]
-        return bearing((x1 + x2) / 2, w), PERSON_K / max((y2 - y1) / h, 1e-3)
+        return float(bearing((x1 + x2) / 2, w)), float(PERSON_K / max((y2 - y1) / h, 1e-3))
 
 
 # --- Geometrie (ohne Modell testbar) ---
@@ -124,6 +143,12 @@ def open_source(args):
         img = cv2.imread(args[args.index("--image") + 1])
         return lambda: img.copy()
     src = args[args.index("--cam") + 1] if "--cam" in args else "0"
+    if src.startswith("pi"):  # Pi-Kameramodul am Flachbandkabel: pi0 / pi1
+        from picamera2 import Picamera2
+        cam = Picamera2(int(src[2:]))
+        cam.configure(cam.create_video_configuration(main={"size": (1280, 720), "format": "RGB888"}))
+        cam.start()
+        return cam.capture_array  # "RGB888" liegt als BGR im Speicher, passt direkt für OpenCV
     if src.isdigit():
         cap = cv2.VideoCapture(int(src))
     else:  # Stream-URL: nicht puffern, geduldig warten, bis der Sender läuft

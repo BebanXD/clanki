@@ -41,11 +41,24 @@ Wake-Word ist vorerst „hey jarvis“, Leertaste geht auch. Eigenes Modell per 
 
 Linux braucht für PyAudio `portaudio` (Arch: `sudo pacman -S portaudio`).
 
+## Auf dem Raspberry Pi 5 + AI HAT+
+
+Raspberry Pi OS 64-bit (Trixie), `sudo apt install hailo-all portaudio19-dev`, dann:
+
+```
+git clone https://github.com/K-Lorenz/clanki && cd clanki
+uv venv --python /usr/bin/python3 --system-site-packages   # Hailo + picamera2 kommen aus apt
+UV_PYTHON=/usr/bin/python3 uv sync
+```
+
+Die Personenerkennung nutzt dort automatisch den Hailo-8 (`yolov8s_h8.hef`, ~11 ms/Bild), die Werkzeugerkennung läuft auf der CPU (~1–2 s, nur auf Anfrage).
+
 ## Vision
 
 ```
 uv run vision.py                     # Webcam 0
 uv run vision.py --cam 2             # andere Kamera
+uv run vision.py --cam pi0           # Pi-Kameramodul (pi0/pi1)
 uv run vision.py --cam 'udp://0.0.0.0:5000?overrun_nonfatal=1&fifo_size=500000'   # Stream von woanders
 uv run vision.py --image foto.jpg
 uv run vision.py calib               # 4 Marken auf dem Tisch anklicken -> calib.json

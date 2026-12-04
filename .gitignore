@@ -9,3 +9,4 @@ models/*
 calib.json
 snaps/
 wakeword/
+hailort.log

@@ -1,6 +1,6 @@
 """Slamtec RPLidar -> Robot.scan()-Format: [(winkel, distanz)], Winkel in rad, 0 = vorn, links positiv, Meter.
 
-  uv run lidar.py          Modell/Zustand, dann laufend Abstände vorn/links/rechts/hinten
+  uv run lidar.py          Modell/Zustand, dann laufend Abstände + nächstes Objekt (0° = vorn, + = links)
   uv run lidar.py test     Selbsttest der Umrechnung (ohne Gerät)
 """
 import glob
@@ -165,7 +165,9 @@ if __name__ == "__main__":
             time.sleep(0.5)
             s = lidar.scan()
             hz = lidar.count / (time.monotonic() - t0)
+            a, d = min(s, key=lambda p: p[1])
             print(f"vorn {sector(s, 0):5.2f} m  links {sector(s, 90):5.2f}  rechts {sector(s, -90):5.2f}  "
-                  f"hinten {sector(s, 180):5.2f}   {hz:4.1f} Scans/s", flush=True)
+                  f"hinten {sector(s, 180):5.2f}   nächstes: {math.degrees(a):+4.0f}° in {d:4.2f} m"
+                  f"   {hz:4.1f} Scans/s", flush=True)
     except KeyboardInterrupt:
         lidar.close()

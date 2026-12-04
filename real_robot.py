@@ -221,7 +221,43 @@ def live(args):
     robot.stop()
 
 
-if __name__ == "__main__" and sys.argv[1:2] == ["live"]:
+def nearest_bearing(scan, lo=0.8, hi=3.0, max_angle=math.radians(70)):
+    """Winkel des nächsten Objekts vorn im Abstandsfenster (beim Messen: die Person, Umgebung frei halten)."""
+    hits = [(d, a) for a, d in scan if lo <= d <= hi and abs(a) <= max_angle]
+    return min(hits)[1] if hits else None
+
+
+def fit_hfov(samples):
+    """[(x im Bild -1..1, LiDAR-Winkel)] -> waagerechtes Sichtfeld in Grad (Median über Punkte abseits der Mitte)."""
+    ratios = sorted(2 * math.degrees(a) / x for x, a in samples if abs(x) > 0.25 and a * x > 0)
+    return ratios[len(ratios) // 2] if ratios else None
+
+
+def measure_fov(seconds=20):
+    """Person läuft in 1,5–2 m quer vor dem Roboter; Kamera-Bildposition gegen LiDAR-Winkel -> Sichtfeld."""
+    robot, samples, end = RealRobot(), [], time.monotonic() + seconds
+    print(f"{seconds} s: in 1,5–2 m Abstand langsam von ganz links nach ganz rechts gehen, sonst niemand davor.", flush=True)
+    while time.monotonic() < end:
+        time.sleep(0.15)
+        view, a = robot.front_view, nearest_bearing(robot.scan())
+        if not view or a is None:
+            continue
+        frame, dets, _ = view
+        people = [d for d in dets if d["name"] == "person"]
+        if len(people) == 1:  # bei mehreren Personen ist die Zuordnung zum LiDAR unsicher
+            w = frame.shape[1]
+            x = -(people[0]["center"][0] - w / 2) / (w / 2)  # links positiv, wie der LiDAR
+            samples.append((x, a))
+            print(f"  Bild {x:+.2f}  LiDAR {math.degrees(a):+5.1f}°", flush=True)
+    hfov = fit_hfov(samples)
+    print(f"Sichtfeld waagerecht: {hfov:.0f}° (aus {len(samples)} Messungen) -> CLANKI_FRONT_HFOV={hfov:.0f}"
+          if hfov else "Zu wenige Messungen abseits der Bildmitte, nochmal mit mehr Seitenweg.", flush=True)
+    robot.stop()
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["fov"]:
+    measure_fov()
+elif __name__ == "__main__" and sys.argv[1:2] == ["live"]:
     live(sys.argv[2:])
 elif __name__ == "__main__":
     # Selbsttest der Abstands-Fusion (ohne Hardware)
@@ -230,4 +266,8 @@ elif __name__ == "__main__":
     assert abs(fuse(0.0, 3.0, scan) - 1.2) < 1e-9          # LiDAR schlägt die grobe Kameraschätzung
     assert fuse(math.radians(45), 3.0, scan) == 3.0        # dort kein Echo -> Kameraschätzung
     assert abs(fuse(math.radians(-90), 3.0, scan) - 0.4) < 1e-9
+    # Sichtfeld-Schätzung: 110°-Kamera, Person am halben Bildrand rechts = -27,5°
+    s110 = [(x, math.radians(x * 55)) for x in (-0.9, -0.5, -0.3, 0.1, 0.4, 0.8)]
+    assert abs(fit_hfov(s110) - 110) < 1e-6
+    assert fit_hfov([(0.1, 0.05)]) is None
     print("ok")

@@ -123,7 +123,10 @@ class RealRobot:
         self.lidar.close()
 
 
-def draw_radar(img, scan, person, size=220, rng=3.0):
+RADAR_RANGE = 6.0  # m; Radar-Ausschnitt in der Live-Ansicht (der C1 misst bis ~12 m)
+
+
+def draw_radar(img, scan, person, size=220, rng=RADAR_RANGE):
     """LiDAR-Draufsicht unten rechts ins Bild: vorn = oben, links = links. Person als gelbe Linie."""
     import cv2
     h, w = img.shape[:2]
@@ -138,43 +141,81 @@ def draw_radar(img, scan, person, size=220, rng=3.0):
     cv2.putText(img, f"{rng:.0f} m", (cx - r, cy - r + 12), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (200, 200, 200), 1)
 
 
-def live(show, fullscreen=False):
-    """Person (Kamera + LiDAR-Abstand) und Freiraum vorn; mit show als Fenster samt LiDAR-Radar."""
+def compose(robot):
+    """Live-Bild: Vorderkamera mit Erkennung + Person/Abstand + LiDAR-Radar (schwarz, wenn keine Kamera)."""
+    import cv2
+    import numpy as np
+    import vision
+    p, scan = robot.person(), robot.scan()
+    if robot.front_view:
+        frame, dets, v = robot.front_view
+        img = frame.copy()
+        vision.draw(img, dets, v)
+    else:
+        img = np.zeros((480, 640, 3), np.uint8)
+    who = f"Person {math.degrees(p[0]):+4.0f} Grad in {p[1]:.2f} m" if p else "keine Person"
+    cv2.putText(img, who, (10, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 220, 255), 2)
+    draw_radar(img, scan, p)
+    return img
+
+
+def serve(robot, port):
+    """MJPEG-Stream von compose() unter http://<pi>:port/ (im Browser öffnen)."""
+    import cv2
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Stream(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.end_headers()
+            try:
+                while True:
+                    jpg = cv2.imencode(".jpg", compose(robot), [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
+                    self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg)
+                                     + jpg + b"\r\n")
+                    time.sleep(0.1)  # ~10 Bilder/s reichen und schonen WLAN und CPU
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # Browser zu
+
+        def log_message(self, *args):
+            pass
+
+    threading.Thread(target=ThreadingHTTPServer(("", port), Stream).serve_forever, daemon=True).start()
+    log(f"Stream: http://<pi>:{port}/")
+
+
+def live(args):
+    """Konsole: Person + Freiraum vorn. --show/--full: Fenster am Pi, --http [PORT]: Stream fürs Netz."""
     from lidar import sector
     robot = RealRobot()
+    if "--http" in args:
+        i = args.index("--http")
+        serve(robot, int(args[i + 1]) if i + 1 < len(args) and args[i + 1].isdigit() else 8080)
+    show = "--show" in args or "--full" in args
     if show:
         import cv2
-        import vision
         cv2.namedWindow("Clanki", cv2.WINDOW_NORMAL)
-        if fullscreen:
+        if "--full" in args:
             cv2.setWindowProperty("Clanki", cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
     last = 0.0
     while True:
-        p, scan = robot.person(), robot.scan()
-        who = f"Person {math.degrees(p[0]):+4.0f} Grad in {p[1]:.2f} m" if p else "keine Person"
         if time.monotonic() - last > 0.5:
-            print(f"{who:30s}  frei vorn {sector(scan, 0):.2f} m", flush=True)
+            p = robot.person()
+            who = f"Person {math.degrees(p[0]):+4.0f} Grad in {p[1]:.2f} m" if p else "keine Person"
+            print(f"{who:30s}  frei vorn {sector(robot.scan(), 0):.2f} m", flush=True)
             last = time.monotonic()
         if not show:
             time.sleep(0.1)
             continue
-        if robot.front_view is None:
-            if cv2.waitKey(100) & 0xFF == ord("q"):
-                break
-            continue
-        frame, dets, v = robot.front_view
-        img = frame.copy()
-        vision.draw(img, dets, v)
-        cv2.putText(img, who, (10, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 220, 255), 2)
-        draw_radar(img, scan, p)
-        cv2.imshow("Clanki", img)
+        cv2.imshow("Clanki", compose(robot))
         if cv2.waitKey(30) & 0xFF == ord("q"):
             break
     robot.stop()
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["live"]:
-    live("--show" in sys.argv or "--full" in sys.argv, fullscreen="--full" in sys.argv)
+    live(sys.argv[2:])
 elif __name__ == "__main__":
     # Selbsttest der Abstands-Fusion (ohne Hardware)
     from lidar import to_bins

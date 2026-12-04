@@ -5,13 +5,16 @@ Werkzeuge aus der Tischkamera. Platzhalter bis die Hardware da ist: Fahrbasis, T
 (protokollieren nur und tun so, als bräuchten sie Zeit, damit die Ablaufsteuerung normal läuft).
 """
 import math
+import os
 import sys
 import threading
 import time
 
 from robot import TABLE_LEVELS, TOOLS
 
-FRONT_CAM, TABLE_CAM = "pi0", "pi1"  # Kalibrierknopf: welche Kamera wo steckt
+# Kalibrierknopf: welche Kamera wo steckt; pi0/pi1 = Flachbandkabel, 0/1/… = USB (/dev/videoN)
+FRONT_CAM = os.environ.get("CLANKI_FRONT_CAM", "pi0")
+TABLE_CAM = os.environ.get("CLANKI_TABLE_CAM", "pi1")
 PERSON_STALE = 0.5   # s; ältere Personenerkennung zählt nicht
 FUSE_WIDTH = math.radians(10)  # Kalibrierknopf: LiDAR-Sektor um die Kamera-Richtung, aus dem der Abstand kommt
 
@@ -117,7 +120,16 @@ class RealRobot:
         self.lidar.close()
 
 
-if __name__ == "__main__":
+if __name__ == "__main__" and sys.argv[1:] == ["live"]:
+    # Live: Person (Kamera + LiDAR-Abstand) und Freiraum vorn, jede halbe Sekunde
+    from lidar import sector
+    robot = RealRobot()
+    while True:
+        time.sleep(0.5)
+        p = robot.person()
+        who = f"Person {math.degrees(p[0]):+4.0f}° in {p[1]:.2f} m" if p else "keine Person"
+        print(f"{who:28s}  frei vorn {sector(robot.scan(), 0):.2f} m", flush=True)
+elif __name__ == "__main__":
     # Selbsttest der Abstands-Fusion (ohne Hardware)
     from lidar import to_bins
     scan = to_bins([(15, 358.0, 1200), (15, 2.0, 1250), (15, 90.0, 400)])  # Person ~vorn in 1,2 m, Wand rechts

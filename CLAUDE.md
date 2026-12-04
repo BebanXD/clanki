@@ -17,4 +17,4 @@ Fahrender Werkstatt-Companion für einen 47-h-Hackathon: Sprache → Ablaufsteue
 - Werkzeugerkennung (`table.py`) braucht hellen Tisch, Werkzeuge ohne Berührung und nicht am Bildrand. Neue Werkzeuge per `uv run vision.py teach snaps/*.jpg` anlernen.
 - Zielrechner ist ein Raspberry Pi 5 mit Hailo-8; Torch läuft dort nur auf der CPU. Teures (DINOv2) nur auf Anfrage rechnen, nicht pro Frame.
 - Video-Streams: immer nur das neueste Bild auswerten (`vision.open_source`), sonst wächst die Verzögerung.
-- Secrets (`ELEVENLABS_API_KEY`) nur in `.env`, Start mit `uv run --env-file .env …`.
+- Secrets (`ELEVENLABS_API_KEY`) nur in `.env`; `voice.load_env()` liest sie. Das SDK liest die Variable schon beim Import, darum den Key ausdrücklich an `ElevenLabs(api_key=…)` übergeben.

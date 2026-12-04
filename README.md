@@ -27,14 +27,15 @@ Wer Fahrbasis/Tisch/Arm baut, implementiert nur die Methoden aus `Robot` in `rob
 
 ## ElevenLabs-Agent einrichten
 
-API-Key (Rechte: Agents/Conversational AI) in `.env` schreiben, dann:
+Key holen (meldet dich im Browser an und schreibt ihn nach `.env`), dann Agent anlegen:
 
 ```
-echo ELEVENLABS_API_KEY=sk_... > .env
-uv run --env-file .env setup_agent.py      # legt Tools + Agent an, hängt ELEVENLABS_AGENT_ID an .env
-uv run --env-file .env sim.py --voice
+npx -y @elevenlabs/cli@latest onboard init   # API-Key -> .env
+uv run setup_agent.py                         # legt den Agenten an, hängt ELEVENLABS_AGENT_ID an .env
+uv run sim.py --voice
 ```
 
+`voice.py` und `setup_agent.py` lesen `.env` selbst.
 Prompt und Tools stehen in `setup_agent.py`.
 
 Wake-Word ist vorerst „hey jarvis“, Leertaste geht auch. Eigenes Modell per `CLANKI_WAKEWORD=/pfad/hey_clanki.onnx`.

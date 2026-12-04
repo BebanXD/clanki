@@ -1,6 +1,6 @@
 """Wake-Word lokal (openWakeWord), danach ElevenLabs-Agent mit Client-Tools.
 
-Env: ELEVENLABS_API_KEY, ELEVENLABS_AGENT_ID, optional CLANKI_WAKEWORD (Pfad zu .onnx).
+Env (aus .env im Projektordner): ELEVENLABS_API_KEY, ELEVENLABS_AGENT_ID, optional CLANKI_WAKEWORD (Pfad zu .onnx).
 """
 import os
 import threading
@@ -18,11 +18,22 @@ WAKEWORD = os.environ.get("CLANKI_WAKEWORD") or os.path.join(
     os.path.dirname(openwakeword.__file__), "resources/models/hey_jarvis_v0.1.onnx")
 THRESHOLD = 0.5  # in der lauten Halle ggf. hoch auf 0.7
 STOP_WORDS = ("stopp", "stop", "halt")
+ENV = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+
+
+def load_env():
+    """.env in os.environ übernehmen (vorhandene Variablen gewinnen). Muss vor dem ElevenLabs-Client laufen."""
+    if os.path.exists(ENV):
+        for line in open(ENV):
+            key, sep, value = line.strip().partition("=")
+            if sep and not key.startswith("#"):
+                os.environ.setdefault(key.strip(), value.strip().strip('"\''))
 
 
 class Voice:
     def __init__(self, brain, log=print):
         self.brain, self.log = brain, log
+        load_env()
         self.client = ElevenLabs(api_key=os.environ["ELEVENLABS_API_KEY"])
         self.agent_id = os.environ["ELEVENLABS_AGENT_ID"]
         self.wakeword = Model(wakeword_model_paths=[WAKEWORD])

@@ -22,6 +22,9 @@ uv run sim.py              # Simulation, Steuerung per Tastatur
 | `setup_agent.py` | legt den ElevenLabs-Agenten per API an |
 | `vision.py` | Person (YOLOE), Live-Ansicht, Tisch-Kalibrierung; `uv run vision.py test` |
 | `table.py` | Werkzeuge: OpenCV trennt sie vom hellen Tisch, DINOv2 erkennt sie an angelernten Vorlagen |
+| `lidar.py` | RPLIDAR C1 → Robot-Scan (72 Sektoren, 0 = vorn, links +); `uv run lidar.py` = Live-Abstände |
+| `real_robot.py` | echter Roboter: LiDAR, Kameras; Fahrbasis/Tisch/Arm noch Platzhalter |
+| `run.py` | Clanki auf dem Pi: `uv run run.py` (Tippbefehle) oder `--voice` |
 
 Wer Fahrbasis/Tisch/Arm baut, implementiert nur die Methoden aus `Robot` in `robot.py`.
 

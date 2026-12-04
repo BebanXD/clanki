@@ -8,6 +8,7 @@ dependencies = [
     "opencv-python>=5.1.0.95",
     "openwakeword>=0.4.0",
     "pygame>=2.6.1",
+    "rplidar-roboticia>=0.9.5",
     "torch>=2.15.0",
     "torchvision>=0.29.2",
     "ultralytics>=8.4.227",

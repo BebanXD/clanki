@@ -42,6 +42,7 @@ class RealRobot:
         self._person, self._person_stamp = None, 0.0
         self._front = self._table = None
         self.front_view = None
+        self.table_dets = []
         threading.Thread(target=self._watch_front, daemon=True).start()
 
     # --- Wahrnehmung (echt) ---
@@ -57,12 +58,10 @@ class RealRobot:
     def tools(self):
         """Tischkamera auf Anfrage (~1–2 s auf dem Pi): name -> (x, y) in Arm-Koordinaten."""
         try:
-            if self._table is None:
-                import vision
-                self._table = (vision.Vision(("table",)), vision.open_source(["--cam", TABLE_CAM]))
-            v, grab = self._table
+            v, grab = self.table_source()
             frame = grab()
             dets = [d for d in v.detect(frame) if d["name"] in TOOLS]
+            self.table_dets = dets  # für die Live-Anzeige
         except Exception as e:  # keine Kamera, kein Problem: dann liegt eben nichts auf dem Tisch
             log(f"Tischkamera: {e}")
             return {}
@@ -71,6 +70,13 @@ class RealRobot:
         # ponytail: Platzhalter-Abbildung ohne calib.json, bis die Tischmarken eingemessen sind
         h, w = frame.shape[:2]
         return {d["name"]: (0.12 + 0.23 * (1 - d["center"][1] / h), 0.15 - 0.3 * d["center"][0] / w) for d in dets}
+
+    def table_source(self):
+        """Tischkamera einmal öffnen (Lese-Thread hält das neueste Bild), dann gemeinsam nutzen."""
+        if self._table is None:
+            import vision
+            self._table = (vision.Vision(("table",)), vision.open_source(["--cam", TABLE_CAM]))
+        return self._table
 
     def _watch_front(self):
         try:
@@ -163,6 +169,35 @@ def compose(robot):
     return img
 
 
+TABLE_REFRESH = 3.0  # s; so oft läuft die (teure) Werkzeugerkennung für die Live-Anzeige
+
+
+def compose_table(robot):
+    """Live-Bild der Tischkamera mit den zuletzt erkannten Werkzeugen (Erkennung alle TABLE_REFRESH s)."""
+    import cv2
+    import numpy as np
+    import vision
+    try:
+        v, grab = robot.table_source()
+        img = grab().copy()
+    except Exception as e:
+        img = np.zeros((480, 640, 3), np.uint8)
+        cv2.putText(img, f"Tischkamera: {e}"[:60], (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+        return img
+    vision.draw(img, robot.table_dets, v)
+    names = ", ".join(d["name"] for d in robot.table_dets) or "keine Werkzeuge"
+    cv2.putText(img, names, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (80, 220, 80), 2)
+    return img
+
+
+PAGE = b"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">
+<title>Clanki</title><body style="margin:0;background:#111;color:#ddd;font-family:sans-serif">
+<div style="display:flex;flex-wrap:wrap;gap:8px;padding:8px">
+<figure style="margin:0;flex:1 1 480px"><figcaption>Vorn</figcaption><img src="/front" style="width:100%"></figure>
+<figure style="margin:0;flex:1 1 480px"><figcaption>Tisch</figcaption><img src="/table" style="width:100%"></figure>
+</div>"""
+
+
 def serve(robot, port):
     """MJPEG-Stream von compose() unter http://<pi>:port/ (im Browser öffnen)."""
     import cv2
@@ -170,12 +205,19 @@ def serve(robot, port):
 
     class Stream(BaseHTTPRequestHandler):
         def do_GET(self):
+            view = {"/front": compose, "/table": compose_table}.get(self.path)
+            if view is None:  # Übersichtsseite mit beiden Bildern
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(PAGE)
+                return
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.end_headers()
             try:
                 while True:
-                    jpg = cv2.imencode(".jpg", compose(robot), [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
+                    jpg = cv2.imencode(".jpg", view(robot), [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
                     self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg)
                                      + jpg + b"\r\n")
                     time.sleep(0.1)  # ~10 Bilder/s reichen und schonen WLAN und CPU
@@ -189,6 +231,12 @@ def serve(robot, port):
         address_family = socket.AF_INET6  # "::" nimmt unter Linux IPv6 und IPv4; NetBird-Namen lösen auch auf IPv6 auf
 
     threading.Thread(target=DualStack(("::", port), Stream).serve_forever, daemon=True).start()
+
+    def refresh_tools():
+        while True:
+            robot.tools()
+            time.sleep(TABLE_REFRESH)
+    threading.Thread(target=refresh_tools, daemon=True).start()
     log(f"Stream: http://<pi>:{port}/")
 
 

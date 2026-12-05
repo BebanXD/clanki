@@ -74,6 +74,9 @@ class RealRobot:
         self.front_view = None
         self.table_dets = []
         threading.Thread(target=self._watch_front, daemon=True).start()
+        from slam import Slam
+        self.slam = Slam()
+        threading.Thread(target=self._map, daemon=True).start()
 
     # --- Wahrnehmung (echt) ---
     def scan(self):
@@ -111,6 +114,22 @@ class RealRobot:
                 import vision
                 self._table = (vision.Vision(("table",)), vision.open_source(["--cam", TABLE_CAM]))
         return self._table
+
+    def _map(self):
+        """Jeden neuen LiDAR-Scan in die Karte: Selbstortung (slam.py)."""
+        last = -1
+        while True:
+            if self.lidar.count != last:
+                last = self.lidar.count
+                try:
+                    self.slam.update(list(self.lidar.points))
+                except Exception as e:
+                    log(f"Karte: {e}")
+            time.sleep(0.02)
+
+    def pose(self):
+        """(x, y, theta) in der Karte; Start = (0, 0, 0)."""
+        return self.slam.pose
 
     def _watch_front(self):
         try:
@@ -236,6 +255,16 @@ def compose(robot):
 TABLE_REFRESH = 3.0  # s; so oft läuft die (teure) Werkzeugerkennung für die Live-Anzeige
 
 
+def compose_map(robot):
+    """Karte mit eigener Position, Weg und Person (aus Kamera + LiDAR)."""
+    import cv2
+    img = robot.slam.image(person=robot.person())
+    x, y, th = robot.pose()
+    cv2.putText(img, f"x {x:+.2f} m  y {y:+.2f} m  {math.degrees(th):+.0f} Grad", (8, 20),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 200), 1)
+    return img
+
+
 def compose_table(robot):
     """Live-Bild der Tischkamera mit den zuletzt erkannten Werkzeugen (Erkennung alle TABLE_REFRESH s)."""
     import cv2
@@ -305,6 +334,8 @@ PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=
 <div style="display:flex;flex-wrap:wrap;gap:8px;padding:8px">
 <figure style="margin:0;flex:1 1 480px"><figcaption>Vorn</figcaption><img src="/front" style="width:100%"></figure>
 <figure style="margin:0;flex:1 1 480px"><figcaption>Tisch</figcaption><img src="/table" style="width:100%"></figure>
+<figure style="margin:0;flex:1 1 360px"><figcaption>Karte (<a href="/map/reset" style="color:#aaa">neu anfangen</a>)</figcaption>
+<img src="/map" style="width:100%;image-rendering:pixelated"></figure>
 </div><p style="padding:0 8px"><a href="/wake" style="color:#ff8;font-size:1.3em">Clanki ansprechen</a> ·
 <a href="/calibrate" style="color:#f8f">Kalibrierung starten</a>
 (25 s in 1,5–3 m Abstand quer vor dem Roboter gehen, sonst niemand im Bild)
@@ -343,7 +374,14 @@ def serve(robot, port, wake=None):
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            view = {"/front": compose, "/table": compose_table}.get(self.path)
+            if self.path == "/map/reset":  # neue Karte, aktuelle Stelle wird (0, 0)
+                from slam import Slam
+                robot.slam = Slam()
+                self.send_response(303)
+                self.send_header("Location", "/")
+                self.end_headers()
+                return
+            view = {"/front": compose, "/table": compose_table, "/map": compose_map}.get(self.path)
             if view is None:  # Übersichtsseite mit beiden Bildern
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")

@@ -39,6 +39,12 @@ def to_bins(measures, offset=MOUNT_OFFSET):
     return [(bin_angle(i), best[i]) for i in range(BINS)]
 
 
+def to_points(measures, offset=MOUNT_OFFSET):
+    """[(qualität, grad im uhrzeigersinn, mm)] -> [(winkel rad, links +, distanz m)], ohne eigenen Rahmen.
+    Für die Kartierung (slam.py), die jeden einzelnen Messpunkt braucht."""
+    return [(wrap(-math.radians(deg) + offset), mm / 1000) for _, deg, mm in measures if mm / 1000 >= MIN_RANGE]
+
+
 def candidate_ports():
     """Alle USB-Seriell-Ports; der RoArm hängt ggf. auch dran, darum wird jeder probiert."""
     ports = glob.glob("/dev/serial/by-id/*") or glob.glob("/dev/ttyUSB*")
@@ -104,7 +110,7 @@ class Lidar:
         self.info = {"model": info[0], "firmware": (info[2], info[1]), "hardware": info[3]}
         health = request(s, GET_HEALTH, 3)
         self.health = ("Good", "Warning", "Error")[health[0]] if health else "?"
-        self.latest, self.stamp, self.count, self.errors = None, 0.0, 0, 0
+        self.latest, self.points, self.stamp, self.count, self.errors = None, [], 0.0, 0, 0
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
@@ -121,7 +127,7 @@ class Lidar:
                     nodes, buf = parse(buf + chunk)
                     for new, q, deg, mm in nodes:
                         if new and len(measures) > 5:
-                            self.latest, self.stamp = to_bins(measures), time.monotonic()
+                            self.latest, self.points, self.stamp = to_bins(measures), to_points(measures), time.monotonic()
                             self.count += 1
                             measures = []
                         if mm > 0:

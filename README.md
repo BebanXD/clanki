@@ -1,6 +1,6 @@
 # Clanki
 
-Fahrender Werkstatt-Companion, gebaut in einem 47-h-Robotik-Hackathon: *„Hey Clanki, bring mir die Ratsche“* → Clanki greift das Werkzeug vom Tisch, fährt zu dir, hebt den Tisch und reicht es dir.
+Fahrender Werkstatt-Companion, gebaut in einem 47-h-Robotik-Hackathon: *„Hey Clanki, bring mir die Ratsche“* → Clanki greift das Werkzeug vom Tisch, fährt zu dir und reicht es dir.
 
 Sprache → Ablaufsteuerung → Roboter. Bis die Hardware da ist, läuft alles gegen `FakeRobot` in einer 2D-Simulation.
 Hardware: Raspberry Pi 5 + AI HAT+ (Hailo-8), 2 × 120°-Kamera, LiDAR, Waveshare RoArm-M2. Warum was so ist: [`docs/entscheidungen.md`](docs/entscheidungen.md).
@@ -23,13 +23,13 @@ uv run sim.py              # Simulation, Steuerung per Tastatur
 | `vision.py` | Person (YOLOE), Live-Ansicht, Tisch-Kalibrierung; `uv run vision.py test` |
 | `table.py` | Werkzeuge: OpenCV trennt sie vom hellen Tisch, DINOv2 erkennt sie an angelernten Vorlagen |
 | `lidar.py` | RPLIDAR C1 → Robot-Scan (72 Sektoren, 0 = vorn, links +); `uv run lidar.py` = Live-Abstände |
-| `real_robot.py` | echter Roboter: LiDAR, Kameras; Fahrbasis/Tisch/Arm noch Platzhalter |
+| `real_robot.py` | echter Roboter: LiDAR, Kameras; Ansteuerung von Fahrbasis und Greifarm |
 | `slam.py` | Selbstortung nur mit dem LiDAR: Rasterkarte + eigene Position; `uv run slam.py test` (simulierter Raum) |
 | `base.py` | Fahrbasis: zwei STS3215-Bus-Servos als Antriebsräder (Radmodus, Notbremse ohne Befehl); `uv run base.py test` = Selbsttest |
 | `roarm.py` | Waveshare RoArm-M2 per USB (JSON, Befehle aus dem Firmware-Quelltext); `uv run roarm.py` = Arm suchen + Position |
 | `run.py` | Clanki auf dem Pi: `uv run run.py` (Tippbefehle) oder `--voice` |
 
-Wer Fahrbasis/Tisch/Arm baut, implementiert nur die Methoden aus `Robot` in `robot.py`.
+Wer Fahrbasis oder Greifarm anbinden will, implementiert nur die Methoden aus `Robot` in `robot.py`.
 
 ## Werkzeuge vor dem Greifen ausrichten
 
@@ -43,7 +43,7 @@ Ein Werkzeug liegt greifbereit, wenn seine Längsachse radial zur Arm-Basis verl
 
 Die [Animation](docs/tool-alignment.gif) zeigt eine um 90° verdrehte Ratsche. Im Modell stützt die rechte Backe ein Werkzeugende ab. Die linke Backe schwenkt auf einem Kreisbogen von links nach rechts. Nach jedem Stoß von höchstens 24° bestimmt Clanki die Lage neu. Wenn sich das Werkzeug kaum dreht oder die Kamera seine Längsachse nicht erkennt, bricht Clanki den Griff ab. Beim Sammelauftrag meldet er das betroffene Werkzeug und prüft das nächste. Die Tischkamera unterscheidet im vorhandenen Werkzeugsatz ein Exemplar pro Werkzeug-ID.
 
-Im Fenster von `uv run sim.py` holt **4** die anfangs quer liegende Ratsche. **Umschalt+1** bis **Umschalt+6** verdrehen einzelne Werkzeuge um 30°. **Umschalt+A** richtet den Tisch mit der Standardtoleranz aus. Die Simulation nimmt freien Platz und einen festen Stützkontakt an. Auf dem Pi liefert die kalibrierte Tischkamera die gemessene Lage. Die Ausrichtbewegung am echten RoArm erfordert noch eine kalibrierte Ansteuerung.
+Im Fenster von `uv run sim.py` holt **4** die anfangs quer liegende Ratsche. **Umschalt+1** bis **Umschalt+6** verdrehen einzelne Werkzeuge um 30°. **Umschalt+A** richtet die Werkzeuge mit der Standardtoleranz aus. Die Simulation nimmt freien Platz und einen festen Stützkontakt an. Auf dem Pi liefert die kalibrierte Tischkamera die gemessene Lage. Die Ausrichtbewegung am echten RoArm erfordert noch eine kalibrierte Ansteuerung.
 
 ## ElevenLabs-Agent einrichten
 

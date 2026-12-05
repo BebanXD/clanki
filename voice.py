@@ -128,7 +128,7 @@ class Voice:
         t.register("align_all", lambda p: b.align_all(p.get("tolerance_deg", DEFAULT_TOLERANCE_DEG)))
         t.register("come_here", lambda p: b.come())
         t.register("clanki_follow_person", lambda p: b.follow(p["appearance"]) if "appearance" in p else b.follow())
-        t.register("set_table", lambda p: b.set_table(p.get("level", "")))
+        t.register("set_arm_light", lambda p: b.set_arm_light(p.get("enabled")))
         t.register("release", lambda p: b.release())
         t.register("stop", lambda p: b.stop())
         t.register("what_do_you_see", lambda p: b.describe())
@@ -234,7 +234,8 @@ if __name__ == "__main__":
     call = lambda name, **p: tools[name][0](p)
     assert "hole" in call("bring_tool", tool="ratchet")
     assert "nicht auf dem Tisch" in call("bring_tool", tool="hammer")
-    assert "Unbekannte Höhe" in call("set_table", level="ganz oben")
+    assert "set_table" not in tools
+    assert "Einschaltbefehl" in call("set_arm_light", enabled=True)
     assert "ratchet" in call("what_do_you_see")
     call("clanki_follow_person")
     assert brain.q.queue[-1] == ("follow", "white_cap")

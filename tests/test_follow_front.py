@@ -95,6 +95,7 @@ class FrontCameraFollowTest(unittest.TestCase):
 
     @patch("real_robot.time.monotonic", return_value=10)
     def test_follow_uses_the_visible_head_side_when_the_body_box_is_centered(self, clock):
+        self.brain.set_follow_settings(stop_distance=0.6)  # außerhalb des Rückfahrbereichs nachführen
         frame = np.full((330, 380, 3), 38, np.uint8)
         points = np.zeros((17, 3))
         points[:5] = [(305, 62, .9), (297, 58, .9), (313, 58, .9), (289, 62, .8), (321, 62, .8)]

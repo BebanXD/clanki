@@ -18,7 +18,7 @@ class CapSearchTest(unittest.TestCase):
                                  self.robot.y + distance * math.sin(angle)]
 
     def test_right_exit_then_turn_in_place_and_reacquire(self):
-        self.person_at(-22, distance=1.0)
+        self.person_at(-22, distance=1.5)
         self.brain.follow()
         self.brain.tick(0)
         self.assertIsNotNone(self.robot.follow_person())
@@ -69,7 +69,7 @@ class CapSearchTest(unittest.TestCase):
         self.assertGreater(self.robot.w, 0)
 
     def test_edge_turn_requires_fresh_image_and_clearance_behind(self):
-        self.person_at(25, distance=1.0)
+        self.person_at(25, distance=1.5)
         self.brain.follow()
         self.brain.tick(0)
         self.assertEqual(self.robot.v, 0)
@@ -85,12 +85,12 @@ class CapSearchTest(unittest.TestCase):
         self.brain.tick(0.05)
         self.assertEqual(self.brain.cmd, (0, 0))
         del self.robot.follow_image_offset
-        self.person_at(0, distance=1.0)
+        self.person_at(0, distance=1.5)
         self.brain.tick(0.05)
-        self.assertEqual(self.brain.cmd, (0, 0))  # mittig und schon nah genug
+        self.assertEqual(self.brain.cmd, (0, 0))  # mittig am Sollabstand
 
     def test_keep_a_walking_person_in_view_at_the_standoff(self):
-        self.brain.set_follow_settings(speed=0.20)
+        self.brain.set_follow_settings(speed=0.20, stop_distance=1.1)
         self.brain.follow()
         for i in range(120):
             angle = i * 0.05 * 0.55  # Person läuft seitlich mit ca. 0,6 m/s im Abstand von 1,1 m

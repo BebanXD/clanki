@@ -4,7 +4,7 @@ Erst zur Person fahren, erst dort greifen und reichen: unterwegs hält der Arm n
 gegeben wird nur, wenn die Person wirklich da ist.
 
 `tick(dt)` läuft in der Hauptschleife. Befehle kommen aus anderen Threads
-(Voice) über die Methoden unten; die werfen nur in eine Queue.
+(Voice) über die Methoden unten. Bewegungsaufträge laufen über eine Queue.
 """
 import math
 import queue
@@ -14,7 +14,8 @@ import time
 from collections import deque
 
 from alignment import DEFAULT_TOLERANCE_DEG, axis_error, plan_nudge
-from robot import DETECTION_FPS_DEFAULT, TABLE_LEVELS, valid_scan
+from lidar import BINS, bin_angle
+from robot import DETECTION_FPS_DEFAULT, valid_scan
 
 V_MAX = 0.8        # m/s im Freien
 SLOW_FROM = 1.5    # ab hier bremsen (m, LiDAR vorn)
@@ -25,6 +26,12 @@ FOLLOW_LIMITS = {"speed": (0.05, 0.30), "detection_fps": (2, 8), "search_angle":
                  "stop_distance": (0.6, 3.0)}
 FOLLOW_BRAKE_RANGE = 0.6  # Kalibrierknopf: ab diesem Abstand vor dem Haltepunkt linear verlangsamen (m)
 FOLLOW_STOP_MARGIN = 0.02  # Kalibrierknopf: innerhalb von 2 cm vor dem Haltepunkt stehen bleiben
+FOLLOW_REVERSE_TRIGGER = 0.10  # m unter dem Sollabstand, bevor ein neuer Rückzug beginnt
+REAR_STOP = 0.60  # m vom LiDAR bis zum Mindestabstand hinter der Basis
+LIDAR_HALF_BIN = math.pi / BINS
+# Rückraum bis zu beiden Seitenkanten, einschließlich Sektoren, die 90° berühren.
+REAR_SECTORS = tuple((i, bin_angle(i)) for i in range(BINS)
+                     if abs(bin_angle(i)) >= math.pi / 2 - LIDAR_HALF_BIN - 1e-9)
 FOLLOW_W_MAX = 1.0  # rad/s, Drehgrenze der Fahrbasis
 SEARCH_COMMAND_HORIZON = 0.75  # s: 0,5 s Basis-Watchdog plus Spielraum für Prüftakt und Regellatenz
 SEARCH_ANGLE_TOL = math.radians(0.20)  # Kalibrierknopf: unter dieser Restdrehung Räder ausschalten
@@ -286,12 +293,12 @@ class Brain:
             self._follow_settings.update(updates)
             return self._follow_settings.copy()
 
-    def set_table(self, level):
-        if level not in TABLE_LEVELS:
-            self.show_confusion()
-            return f"Unbekannte Höhe. Möglich: {', '.join(TABLE_LEVELS)}."
-        self.q.put(("table", level))
-        return "Okay."
+    def set_arm_light(self, enabled):
+        try:
+            self.robot.set_arm_light(enabled)
+        except (ValueError, RuntimeError, OSError) as exc:
+            return f"Armlampe konnte nicht geschaltet werden. {exc}"
+        return "Einschaltbefehl für die Armlampe gesendet." if enabled else "Ausschaltbefehl für die Armlampe gesendet."
 
     def release(self):
         if self.state in ("FIST_WAIT", "FISTBUMP") or self.robot.arm == "blocked" or (
@@ -520,9 +527,7 @@ class Brain:
                         self._operator_message("Fistbump bereit. Der Greifer steht still. Du kannst ihn sanft antippen.")
 
         elif self.state == "PICK" and not r.busy():
-            if r.level != "grab":
-                self._move_table("grab")
-            elif r.arm != "holding":
+            if r.arm != "holding":
                 self._align_tool(self.tool, pickup=True)
             elif hasattr(r, "pick_ok") and not r.pick_ok():  # Greifer leer oder Werkzeug liegt noch da
                 r.arm_release()  # aufmachen, Arm aus dem Bild; danach neu erkennen und nochmal greifen
@@ -532,19 +537,14 @@ class Brain:
                 else:
                     self._say("retry")
             else:
-                self._move_table("handover")
                 self._to("HANDOVER")
 
         elif self.state == "ALIGN" and not r.busy():
-            if self._align_names is not None and not self._align_names:
-                self._finish_alignment()
-            elif r.level != "grab":
-                self._move_table("grab")
-            elif self._align_names is None:
+            if self._align_names is None:
                 self._align_names = deque(r.tools())
                 if not self._align_names:
                     self.say("Ich sehe keine Werkzeuge auf dem Tisch.")
-                    self._finish_alignment()
+                    self._to("IDLE")
             else:
                 self._align_tool(self._align_names[0], pickup=False)
 
@@ -575,19 +575,9 @@ class Brain:
                     else:
                         r.arm_release(require_recipient=check)
                         self._mechanism_face = "releasing"
-            elif r.level != "low":
-                self._move_table("low")
             else:
                 self._to("IDLE")
                 self._react("happy")
-
-    def _move_table(self, level):
-        previous = self.robot.level
-        self.robot.table(level)
-        if TABLE_LEVELS.index(level) < TABLE_LEVELS.index(previous):
-            self._mechanism_face = "lowering"
-        elif level != previous:
-            self._mechanism_face = f"raising_{level}"
 
     def _recipient_ready(self):
         if (self.goal != "bring" or self._stop_pending or self._vision_off()
@@ -653,12 +643,17 @@ class Brain:
         self.search_complete = False
         self._remember_follow_side(offset)
         if self.goal == "follow":
+            gap = dist - settings["stop_distance"]
+            margin = FOLLOW_STOP_MARGIN if self.cmd[0] < 0 else FOLLOW_REVERSE_TRIGGER
+            if dist < settings["stop_distance"] - margin:
+                # Erst Abstand schaffen, auch wenn die nahe Person am Bildrand steht.
+                self._back_away(-gap, speed)
+                return
             threshold = CAP_RECENTERED if self.recentering else CAP_EDGE
             self.recentering = abs(offset) >= threshold
             if self.recentering:
                 self._follow_turn(CAP_EDGE_W * turn_scale * offset, scan)
                 return
-            gap = dist - settings["stop_distance"]
             if gap <= FOLLOW_STOP_MARGIN:
                 self._drive(0, 0)
                 return
@@ -690,6 +685,28 @@ class Brain:
             self._follow_turn(w, scan)
         else:
             self._drive(v, w)
+
+    def _back_away(self, deficit, speed):
+        scan = self.robot.measured_scan()
+        if len(scan) != BINS:
+            self._drive(0, 0)
+            return
+        room = deficit
+        for i, sector in REAR_SECTORS:
+            angle, distance = scan[i]
+            if not (abs(angle - sector) <= LIDAR_HALF_BIN + 1e-9 and 0 < distance < math.inf):
+                room = 0  # keine verlässliche Sicht in diesen Teil des Rückraums
+                break
+            # Die kürzeste Messung kann irgendwo im 5°-Sektor liegen.
+            off_axis = math.pi - abs(angle)  # 0 = gerade nach hinten
+            lateral = distance * math.sin(max(0, off_axis - LIDAR_HALF_BIN))
+            if lateral <= HALF_WIDTH:
+                behind = distance * math.cos(min(math.pi / 2, off_axis + LIDAR_HALF_BIN))
+                room = min(room, behind - REAR_STOP)
+                if room <= FOLLOW_STOP_MARGIN:
+                    room = 0  # Auch vor einem Hindernis vollständig zum Stillstand kommen.
+                    break
+        self._drive(-0.5 * speed * max(0.0, min(1.0, room / FOLLOW_BRAKE_RANGE)), 0)
 
     def _stuck(self, dist, dt):
         if dist < self.best - PROGRESS:
@@ -794,12 +811,6 @@ class Brain:
         if not self._align_names:
             if self.goal == "align_all":
                 self.say(f"Tisch geprüft. Werkzeuge außerhalb der Toleranz oder ungeprüft: {self._align_failed}.")
-            self._finish_alignment()
-
-    def _finish_alignment(self):
-        if self.robot.level != self._initial_level:
-            self._move_table(self._initial_level)
-        if not self.robot.busy():
             self._to("IDLE")
 
     def _steer(self, bearing, dist, scan):
@@ -859,10 +870,8 @@ class Brain:
             if reason := self._tool_interlock():
                 self.say(reason)
                 return
-        if self.state in ("ALIGN", "PICK") and cmd in ("stop", "bring", "check_tool", "align_all", "come", "follow", "table"):
+        if self.state in ("ALIGN", "PICK") and (cmd == "stop" or cmd in VISION_COMMANDS):
             r.cancel_nudge()
-            if cmd == "table":
-                self._to("IDLE")
         if cmd == "stop":
             with self._control_lock:
                 self._drive(0, 0)
@@ -904,11 +913,9 @@ class Brain:
                 if self.goal in NAVIGATION_GOALS:
                     r.set_follow_appearance(None)
                 self.goal = cmd
-                self._initial_level, self._align_failed = r.level, 0
+                self._align_failed = 0
                 self._align_names = None if cmd == "align_all" else deque([self.tool])
                 self._to("ALIGN")
-        elif cmd == "table":
-            self._move_table(arg)
         elif cmd == "release" and self.state == "HANDOVER":
             self.release_wanted = True
         elif cmd == "release" and (r.arm == "handover" or (self.state == "IDLE" and r.arm == "holding")):
@@ -964,7 +971,7 @@ if __name__ == "__main__":
     assert brain.state == "HANDOVER" and robot.holding == "pliers", "nicht schon unterwegs loslassen"
     run(10, until=lambda: brain.state == "IDLE")
     assert any(s in LINES["handover"] for s in said), said
-    assert brain.state == "IDLE" and robot.holding is None and robot.level == "low"
+    assert brain.state == "IDLE" and robot.holding is None
 
     # Übergabe unterbrochen (Hintergrund-"komm her" vor dem Fix): "lass los" muss trotzdem loslassen
     assert "nichts loszulassen" in brain.release()
@@ -1118,7 +1125,6 @@ if __name__ == "__main__":
         brain.bring("ratchet")
         brain.tick(0)
         assert brain.state == "PICK"
-        robot.level = "grab"
         observe_tool_poses = robot.tool_poses
 
         def interrupted_tool_poses():

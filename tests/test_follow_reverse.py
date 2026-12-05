@@ -1,0 +1,198 @@
+import math
+import unittest
+from unittest.mock import patch
+
+from brain import Brain, FOLLOW_STOP_MARGIN
+from lidar import Lidar
+from real_robot import RealRobot
+from robot import FakeRobot
+
+
+class FollowReverseTest(unittest.TestCase):
+    def setUp(self):
+        self.robot = FakeRobot()
+        self.robot.x = self.robot.y = 3.0
+        self.robot.obstacles = []
+        self.brain = Brain(self.robot, say=lambda _: None)
+        self.person_ahead(0.9)
+
+    def person_ahead(self, distance):
+        self.robot.person_pos = [self.robot.x + distance, self.robot.y]
+
+    def test_all_target_filters_reverse_only_for_a_matching_person(self):
+        for target, appearance in (("person", "plain"), ("white_cap", "white_cap"), ("red_hair", "red_hair")):
+            with self.subTest(target=target):
+                self.robot.person_appearance = appearance
+                self.brain.follow(target)
+                self.brain.tick(0.05)
+                self.assertLess(self.robot.v, 0)
+                self.assertEqual(self.robot.w, 0)
+                if target != "person":
+                    self.robot.person_appearance = "plain"
+                    self.brain.tick(0.05)
+                    self.assertEqual(self.brain.cmd, (0, 0))
+
+    def test_backing_reaches_the_deadband_then_resumes_forward_following(self):
+        self.person_ahead(2.4)
+        self.brain.follow()
+        self.brain.tick(0.1)
+        self.assertGreater(self.robot.v, 0)
+        self.person_ahead(0.9)
+        start_x = self.robot.x
+        for _ in range(600):  # bis zu 60 simulierte Sekunden
+            self.brain.tick(0.1)
+            if self.robot.v == 0:
+                break
+            self.assertLess(self.robot.v, 0)
+            self.assertEqual(self.robot.w, 0)
+            self.robot.step(0.1)
+        self.assertLess(self.robot.x, start_x)
+        distance = self.robot.follow_person()[1]
+        self.assertAlmostEqual(distance, self.brain.follow_settings["stop_distance"], delta=FOLLOW_STOP_MARGIN)
+        for _ in range(5):
+            self.brain.tick(0.1)
+            self.assertEqual(self.brain.cmd, (0, 0))
+        self.assertEqual(getattr(self.robot, "collisions", 0), 0)
+        self.robot.person_pos[0] += 0.7
+        self.brain.tick(0.1)
+        self.assertGreater(self.robot.v, 0)
+        self.assertEqual(self.robot.w, 0)
+
+    def test_rear_and_diagonal_obstacles_stop_an_active_reverse(self):
+        self.brain.follow()
+        clear_scan = self.robot.scan()
+        for degrees in (-180, -135, 135):
+            with self.subTest(degrees=degrees):
+                self.brain.tick(0.05)
+                self.assertLess(self.robot.v, 0)
+                # Bei 135° liegt das Echo rund 27 cm seitlich, innerhalb der Roboterbreite.
+                scan = [(angle, 0.38 if round(math.degrees(angle)) == degrees else distance)
+                        for angle, distance in clear_scan]
+                with patch.object(self.robot, "scan", return_value=scan):
+                    self.brain.tick(0.05)
+                    self.assertEqual(self.brain.cmd, (0, 0))
+
+    def test_reverse_slows_and_stops_before_a_rear_wall(self):
+        self.brain.set_follow_settings(speed=0.24, stop_distance=2.0)
+        self.brain.follow()
+        speeds = []
+        for wall_distance in (2.0, 0.9, 0.61):
+            self.robot.x = wall_distance  # Die linke Raumwand liegt direkt hinter der Basis bei x = 0.
+            self.person_ahead(1.0)  # Abstand zur Zielperson bleibt konstant, allein die Wand bremst.
+            self.brain.tick(0.05)
+            self.assertEqual(self.robot.w, 0)
+            speeds.append(-self.robot.v)
+        self.assertAlmostEqual(speeds[0], 0.12)
+        self.assertGreater(speeds[1], 0)
+        self.assertLess(speeds[1], speeds[0])
+        self.assertEqual(speeds[2], 0)
+
+    def test_missing_rear_coverage_and_invalid_scans_stop_reverse(self):
+        self.brain.follow()
+        clear_scan = self.robot.scan()
+        front_only = [(a, d) for a, d in clear_scan if abs(a) <= math.pi / 4]
+        cases = {"leer": [], "nur vorne": front_only, "veraltet": [(a, 0.0) for a, _ in clear_scan],
+                 "NaN": [(clear_scan[0][0], math.nan), *clear_scan[1:]]}
+        for case, bad in cases.items():
+            with self.subTest(case=case):
+                self.brain.tick(0.05)
+                self.assertLess(self.robot.v, 0)
+                with patch.object(self.robot, "scan", return_value=bad):
+                    self.brain.tick(0.05)
+                    self.assertEqual(self.brain.cmd, (0, 0))
+
+    def test_real_scan_requires_fresh_measured_rear_echoes(self):
+        # Echte Scanaufbereitung und RealRobot-Adapter, ohne seriellen Port oder Kamerathread.
+        sensor = Lidar.__new__(Lidar)
+        sensor.count = 0
+        real = RealRobot.__new__(RealRobot)
+        real.lidar = sensor
+        full = [(15, deg + 2.5, 2200) for deg in range(0, 360, 5)]
+        front = full[:8]
+        self.brain.follow()
+        with patch("lidar.time.monotonic", return_value=10.0), \
+                patch.object(self.robot, "scan", real.scan), patch.object(self.robot, "measured_scan", real.measured_scan):
+            sensor._publish(full, 9.95)
+            self.brain.tick(0.05)
+            self.assertLess(self.robot.v, 0)
+            for case, echoes, started in (("kein hinteres Echo", front, 9.95), ("Umlauf zu alt", full, 9.0)):
+                with self.subTest(case=case):
+                    sensor._publish(echoes, started)
+                    self.assertTrue(all(d > 0 for _, d in real.scan()))
+                    self.assertTrue(any(d == 0 for _, d in real.measured_scan()))
+                    self.brain.tick(0.05)
+                    self.assertEqual(self.brain.cmd, (0, 0))
+
+    def test_near_target_at_either_image_edge_backs_straight_before_turning(self):
+        self.brain.follow()
+        for side in (-1, 1):
+            angle = side * math.radians(25)
+            self.robot.person_pos = [self.robot.x + math.cos(angle), self.robot.y + math.sin(angle)]
+            self.brain.tick(0.05)
+            with self.subTest(side=side):
+                self.assertLess(self.robot.v, 0)
+                self.assertEqual(self.robot.w, 0)
+
+    def test_reverse_starts_beyond_ten_centimeters_and_brakes_until_two(self):
+        self.brain.follow()
+        speeds = []
+        for short_by in (.09, .101, .09, .04, .021, .019, .04, .09):
+            self.person_ahead(1.5 - short_by)
+            self.brain.tick(0.05)
+            self.assertEqual(self.robot.w, 0)
+            speeds.append(-self.robot.v)
+        self.assertEqual(speeds[0], 0)
+        self.assertGreater(speeds[4], 0)
+        self.assertTrue(all(a > b for a, b in zip(speeds[1:4], speeds[2:5])))
+        self.assertEqual(speeds[5:], [0, 0, 0])
+
+    def test_lost_target_and_stop_override_a_clear_reverse_path(self):
+        self.brain.follow()
+        self.brain.tick(0.05)
+        self.assertLess(self.robot.v, 0)
+        self.robot.person_pos = [self.robot.x, self.robot.y + 1]
+        self.brain.tick(0.05)
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.person_ahead(0.9)
+        self.brain.tick(0.05)
+        self.assertLess(self.robot.v, 0)
+        self.brain.stop()
+        self.assertEqual((self.robot.v, self.robot.w), (0, 0))
+        self.brain.tick(0.05)
+        self.assertEqual(self.brain.state, "IDLE")
+        self.assertEqual(self.brain.cmd, (0, 0))
+
+    def test_live_speed_and_distance_sliders_apply_in_reverse(self):
+        self.brain.follow()
+        self.brain.set_follow_settings(speed=0.05, stop_distance=2.0)
+        self.brain.tick(0.05)
+        slow = -self.robot.v
+        self.assertGreater(slow, 0)
+        self.assertLessEqual(slow, 0.05)
+        self.brain.set_follow_settings(speed=0.30)
+        self.brain.tick(0.05)
+        self.assertGreater(-self.robot.v, slow)
+        self.assertLessEqual(-self.robot.v, 0.30)
+        self.brain.set_follow_settings(stop_distance=0.9)
+        for distance in (0.9, 0.9 - FOLLOW_STOP_MARGIN / 2, 0.9 + FOLLOW_STOP_MARGIN / 2):
+            self.person_ahead(distance)
+            self.brain.tick(0.05)
+            self.assertEqual(self.brain.cmd, (0, 0))
+        self.brain.set_follow_settings(stop_distance=0.6)
+        self.brain.tick(0.05)
+        self.assertGreater(self.robot.v, 0)
+
+    def test_come_and_bring_still_approach_inside_the_follow_distance(self):
+        self.person_ahead(1.2)
+        self.brain.set_follow_settings(stop_distance=2.0)
+        for order in ("come", "bring"):
+            with self.subTest(order=order):
+                if order == "come":
+                    self.brain.come()
+                else:
+                    self.brain.bring("pliers")
+                self.brain.tick(0.05)
+                self.assertEqual(self.brain.state, "DRIVE")
+                self.assertGreater(self.robot.v, 0)
+                self.brain.stop()
+                self.brain.tick(0.05)

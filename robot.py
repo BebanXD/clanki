@@ -1,6 +1,6 @@
 """Robot-Schnittstelle (Team-Vertrag) + FakeRobot für die Simulation.
 
-Alle Methoden kehren sofort zurück; lange Aktionen (Tisch, Arm) laufen im
+Alle Methoden kehren sofort zurück; längere Armbewegungen laufen im
 Hintergrund, `busy()` sagt, ob noch etwas läuft. Einheiten: m, rad, s.
 """
 import math
@@ -10,7 +10,6 @@ from typing import Protocol
 from alignment import Nudge, ToolPose
 
 TOOLS = ["screwdriver", "wrench", "t_wrench", "ratchet", "pump_pliers", "pliers"]
-TABLE_LEVELS = ["low", "grab", "handover"]
 DETECTION_FPS_DEFAULT = 3  # Kalibrierknopf: Auswertungen der Vorderkamera pro Sekunde
 FIST_OFFER_RANGE_MM = 450.0  # Kalibrierknopf: maximaler Handabstand für ein Angebot am stehenden Roboter
 FIST_CLEARANCE_MM = 150.0  # Kalibrierknopf: Abstand, vor dem die simulierte Annäherung endet
@@ -34,7 +33,6 @@ def valid_scan(scan):
 
 class Robot(Protocol):
     detection_fps: int
-    level: str
     arm: str
     holding: str | None
     manual_grip: bool
@@ -43,6 +41,7 @@ class Robot(Protocol):
 
     def drive(self, v: float, w: float) -> None: ...  # m/s vorwärts, rad/s links
     def scan(self) -> list[tuple[float, float]]: ...  # LiDAR: [(winkel, distanz)], 0 = vorn
+    def measured_scan(self) -> list[tuple[float, float]]: ...  # 72 Sektoren rundum, 0 m bei fehlendem Nachweis
     def person(self) -> tuple[float, float] | None: ...  # Vorderkamera: (winkel, distanz) oder None
     def pose(self) -> tuple[float, float, float]: ...  # x, y, Fahrtrichtung in der Karte
     def set_follow_appearance(self, appearance: str | None, *, lock_target: bool = False) -> None: ...
@@ -54,7 +53,8 @@ class Robot(Protocol):
     def tool_poses(self) -> dict[str, ToolPose]: ...  # neue Beobachtung für den nächsten Stoß/Griff
     def arm_nudge(self, name: str, nudge: Nudge) -> bool: ...  # angenommen, Abschluss über busy()
     def cancel_nudge(self) -> None: ...
-    def table(self, level: str) -> None: ...  # einer von TABLE_LEVELS
+    def set_arm_light(self, enabled: bool) -> None: ...
+    def arm_light_state(self) -> dict[str, bool | None]: ...  # verfügbar und zuletzt gesendeter Schaltzustand
     def arm_pick(self, name: str, x: float, y: float) -> bool | None: ...  # False bei veralteter Greiffreigabe
     def arm_handover(self) -> None: ...
     def arm_release(self, *, require_recipient: bool = False) -> None: ...  # Greifer auf, Arm zurück in Ruhepose
@@ -93,11 +93,11 @@ class FakeRobot:
         self.active_nudge = None
         self.nudge_fraction = 0.0
         self.reset_tools()
-        self.level = "low"
         self.arm = "home"  # home | aligning | holding | handover
         self.holding = None
         self._busy_until = 0.0
         self.manual_grip = False
+        self._arm_light_enabled = None
         self.gripper_mm = (260.0, 0.0, 150.0)
         self._fist_stroke = None
 
@@ -121,6 +121,9 @@ class FakeRobot:
                 best = min(best, t)
             out.append((a, best))
         return out
+
+    def measured_scan(self):
+        return self.scan()  # In der Simulation trifft jeder Strahl die Raumgrenze oder ein Hindernis.
 
     def person(self):
         dx, dy = self.person_pos[0] - self.x, self.person_pos[1] - self.y
@@ -158,10 +161,13 @@ class FakeRobot:
         return {name: ToolPose(x, y, *self._tool_shapes[name]) for name, (x, y) in self.on_table.items()
                 if name in self._tool_shapes}
 
-    def table(self, level):
-        assert level in TABLE_LEVELS, level
-        self.level = level
-        self._hold(2.0)
+    def set_arm_light(self, enabled: bool) -> None:
+        if not isinstance(enabled, bool):
+            raise ValueError("Für die Armlampe muss enabled true oder false sein.")
+        self._arm_light_enabled = enabled
+
+    def arm_light_state(self):
+        return {"available": True, "enabled": self._arm_light_enabled}
 
     def arm_pick(self, name, x, y):
         if self.arm != "home" or self.holding is not None or self.manual_grip:

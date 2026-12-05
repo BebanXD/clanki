@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from alignment import ToolPose
 from process_monitor import ProcessMonitor
 from web_controls import SYSTEM_BODY, VISION_CONTROLS
-from robot import DETECTION_FPS_DEFAULT, FIST_OFFER_RANGE_MM, TABLE_LEVELS, TOOLS, valid_scan
+from robot import DETECTION_FPS_DEFAULT, FIST_OFFER_RANGE_MM, TOOLS, valid_scan
 
 if TYPE_CHECKING:
     from vision import PersonTrack, WhiteCapTracker
@@ -109,7 +109,6 @@ GRIP_CHECK = 0.5    # s: so oft prüfen, ob der Greifer das Werkzeug noch hält
 SLAM_HZ = 4.0       # Karten-Updates je Sekunde (jeder Scan = ~10/s fraß ein Viertel der CPU)
 DRIVE_V_MAX = 0.3   # m/s: Höchsttempo der echten Fahrbasis (Ablaufsteuerung plant mit bis zu 0,8)
 DRIVE_W_MAX = 1.0   # rad/s
-TABLE_SECONDS = 0.0  # so lange "fährt" der Tisch; 0, solange es keinen Hubtisch gibt (dann echte Rückmeldung)
 CORRECT_MAX = 0.04  # m: größte Korrektur aus dem Nachmessen per Kamera (sonst Fehlmessung)
 PICK_CAM_MARGIN = 0.15  # rad: Greifer nur so knapp vor "leer" -> zur Sicherheit mit der Kamera nachsehen
 PICK_CHECK_M = 0.03  # liegt das Werkzeug nach dem Greifen noch so nah an der alten Stelle: daneben gegriffen
@@ -190,7 +189,7 @@ class RealRobot:
                 log(f"RoArm-Suche: {e}")
             log(f"RoArm an {self.arm_dev.s.port}" if self.arm_dev else "Kein RoArm gefunden, Arm bleibt Platzhalter")
             load_table_height()
-        self.level, self.arm, self.holding = "low", "home", None
+        self.arm, self.holding = "home", None
         self.v = self.w = 0.0
         self._busy_until = 0.0
         self._person, self._person_stamp = None, 0.0
@@ -286,6 +285,9 @@ class RealRobot:
 
     def scan(self):
         return self.lidar.scan()
+
+    def measured_scan(self):
+        return self.lidar.scan(measured=True)
 
     def set_follow_appearance(self, appearance, *, lock_target=False):
         from vision import PersonTrack, WhiteCapTracker
@@ -634,12 +636,6 @@ class RealRobot:
         if self.base:
             self.base.drive(v, w)
 
-    def table(self, level):
-        assert level in TABLE_LEVELS, level
-        log(f"Tisch -> {level}")
-        self.level = level
-        self._hold(TABLE_SECONDS)
-
     def arm_nudge(self, name, nudge):
         # ponytail: Die Kapselbewegung braucht kalibrierte Kontaktpunkte und eine geprüfte Tischhöhe am RoArm.
         log(f"{name}: Ausrichtstoß am echten Arm noch nicht eingemessen.")
@@ -926,6 +922,15 @@ class RealRobot:
                 raise ValueError("Arm oder Fahrbasis ist belegt.")
             if not self._arm_lock.acquire(blocking=False):
                 raise ValueError("Der Arm führt gerade einen anderen Befehl aus.")
+
+    def arm_light_state(self):
+        arm = self.arm_dev
+        return {"available": arm is not None, "enabled": arm.arm_light_enabled if arm is not None else None}
+
+    def set_arm_light(self, enabled: bool):
+        if self.arm_dev is None:
+            raise RuntimeError("Kein RoArm angeschlossen.")
+        self.arm_dev.set_arm_light(enabled)
 
     def operator_grip(self, closed):
         """Nur die Greiferbacke bewegen. Erfolg erfordert die Winkelrückmeldung des Arms."""
@@ -1889,6 +1894,11 @@ loslassen hält an. Ein Fahrbefehl bricht einen laufenden Auftrag ab.</p></hgrou
 {"".join(sliders)}
 <label>Zielperson <select id=target data-setting>{target_options}</select></label>
 <div class=actions><button data-cmd="come">Komm her</button><button data-cmd="follow">Folgen</button></div>
+<fieldset id="arm-light"><legend>Armbeleuchtung</legend>
+<div class=actions><button type="button" data-light=on disabled>Licht ein</button>
+<button type="button" data-light=off class=secondary disabled>Licht aus</button>
+<button type="button" id="light-refresh" class="secondary outline">Status aktualisieren</button></div>
+<small id="light-status" role=status>Lichtstatus wird geladen …</small></fieldset>
 <h4>Aufträge</h4><form id=grasp-order>
 <label>Werkzeugauftrag <select name=tool required><option value="" selected disabled>Werkzeug auswählen</option>{tools}</select></label>
 <button type=submit>Werkzeug holen</button></form>
@@ -1981,6 +1991,36 @@ graspOrder.addEventListener("submit", e => {{
   const tool = graspOrder.elements.tool.value;
   if (tool) submitCommand("bring " + tool);
 }});
+const lightButtons = document.querySelectorAll("#arm-light [data-light]");
+const lightRefresh = document.getElementById("light-refresh");
+const lightStatus = document.getElementById("light-status");
+async function armLight(enabled) {{
+  if (lightRefresh.disabled) return;
+  const write = typeof enabled === "boolean";
+  lightRefresh.disabled = true;
+  lightButtons.forEach(b => b.disabled = true);
+  lightStatus.textContent = write ? "Lichtbefehl wird gesendet …" : "Lichtstatus wird geladen …";
+  try {{
+    const options = {{cache: "no-store", signal: AbortSignal.timeout(10000)}};
+    if (write) Object.assign(options, {{method: "POST", headers: {{"Content-Type": "application/json"}},
+                                      body: JSON.stringify({{enabled}})}});
+    const response = await fetch("/arm/light", options);
+    const state = await response.json();
+    if (!response.ok) throw new Error(state.error || "Serverfehler " + response.status);
+    if (typeof state.available !== "boolean" || (state.enabled !== null && typeof state.enabled !== "boolean"))
+      throw new Error("Ungültige Antwort vom Roboter.");
+    lightButtons.forEach(b => b.disabled = !state.available);
+    if (!state.available) lightStatus.textContent = "Armbeleuchtung nicht verfügbar.";
+    else if (state.enabled === null) lightStatus.textContent = "Lichtstatus unbekannt.";
+    else lightStatus.textContent = state.enabled ? "Zuletzt wurde „Licht ein“ gesendet." : "Zuletzt wurde „Licht aus“ gesendet.";
+  }} catch (error) {{
+    lightStatus.textContent = (write ? "Lichtbefehl nicht bestätigt. " : "Lichtstatus nicht verfügbar. ") + error.message;
+  }} finally {{ lightRefresh.disabled = false; }}
+}}
+lightButtons.forEach(b => b.addEventListener("click", () => armLight(b.dataset.light === "on")));
+lightRefresh.addEventListener("click", () => armLight());
+armLight();
+
 const armStatus = document.getElementById("arm-status");
 async function showArmStatus() {{
   try {{
@@ -2031,17 +2071,35 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
             self.end_headers()
             self.wfile.write(data)
 
+        def _json_object(self, limit):
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= limit:
+                raise ValueError("Größe der Anfrage ungültig.")
+            payload = json.loads(self.rfile.read(size))
+            if not isinstance(payload, dict):
+                raise ValueError("Ein JSON-Objekt wird erwartet.")
+            return payload
+
+        def _arm_light(self, post=False):
+            try:
+                if post:
+                    payload = self._json_object(1024)
+                    if set(payload) != {"enabled"} or type(payload["enabled"]) is not bool:
+                        raise ValueError("Für enabled wird true oder false erwartet.")
+                    robot.set_arm_light(payload["enabled"])
+                result, status = robot.arm_light_state(), 200
+            except ValueError as exc:
+                result, status = {"error": str(exc)}, 400
+            except (OSError, RuntimeError) as exc:
+                result, status = {"error": str(exc)}, 503
+            self._json(result, status)
+
         def _calibration(self, path, post=False):
             try:
                 payload = None
                 if post:
-                    size = int(self.headers.get("Content-Length", "0"))
                     limit = 1024 * 1024 if path == "/armcal/workspace" else 65536
-                    if not 0 < size <= limit:
-                        raise ValueError("Größe des Kalibrierentwurfs ungültig.")
-                    payload = json.loads(self.rfile.read(size))
-                    if not isinstance(payload, dict):
-                        raise ValueError("Ein JSON-Objekt mit den Kalibrierdaten wird erwartet.")
+                    payload = self._json_object(limit)
                 if path == "/armcal/raw.jpg":
                     frame = robot.table_raw_frame()
                     if frame is None:
@@ -2078,6 +2136,9 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
                 return
             if url.path == "/follow-settings":
                 self._json(brain.follow_settings)
+                return
+            if url.path == "/arm/light":
+                self._arm_light()
                 return
             if url.path == "/operator-status":
                 status = command("armstatus") if command else "Ablaufsteuerung nicht verbunden."
@@ -2225,6 +2286,9 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
         def do_POST(self):
             from urllib.parse import parse_qs, urlparse
             url = urlparse(self.path)
+            if url.path == "/arm/light":
+                self._arm_light(post=True)
+                return
             if self.path == "/vision":
                 try:
                     length = int(self.headers.get("Content-Length", 0))

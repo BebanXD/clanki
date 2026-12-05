@@ -18,7 +18,7 @@ from robot import TOOLS, FakeRobot
 S = 100  # Pixel pro Meter
 KEYS = (
     "Folgen: A alle  F Kappe  G rote Haare  M Merkmal  C komm her  H hab's  S Stopp",
-    "1-6 holen  Shift+1-6 drehen  Shift+A ausrichten  R Tisch neu  T Höhe  Leertaste reden",
+    "1-6 holen  Shift+1-6 drehen  Shift+A ausrichten  R Tisch neu  Leertaste reden",
 )
 
 
@@ -53,7 +53,6 @@ def main():
     clock = pygame.time.Clock()
     to_px = lambda x, y: (int(x * S), int(room_h - y * S))
     to_m = lambda px, py: (px / S, (room_h - py) / S)
-    levels = ["low", "grab", "handover"]
 
     while True:
         dt = clock.tick(30) / 1000
@@ -96,8 +95,6 @@ def main():
                     say(brain.stop())
                 elif k == "r" and not robot.camera_table and brain.state == "IDLE" and not robot.busy():
                     robot.reset_tools()
-                elif k == "t":
-                    say(brain.set_table(levels[(levels.index(robot.level) + 1) % 3]))
                 elif k == " " and voice:
                     voice.wake()
         if pygame.mouse.get_pressed()[0] and pygame.mouse.get_pos()[0] < room_w:
@@ -128,7 +125,7 @@ def main():
         # --- Seitenleiste ---
         x0 = room_w + 10
         lines = [f"Zustand: {brain.state}", f"Person gesehen: {'ja' if seen else 'nein'}",
-                 f"Tisch: {robot.level}", f"Arm: {robot.arm} {robot.holding or ''}",
+                 f"Arm: {robot.arm} {robot.holding or ''}",
                  f"v={robot.v:.2f} m/s  w={robot.w:.2f}", "", "Tisch (Draufsicht):"]
         for i, text in enumerate(lines):
             screen.blit(font.render(text, True, (220, 220, 220)), (x0, 10 + i * 18))

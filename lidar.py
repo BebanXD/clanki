@@ -25,24 +25,46 @@ def bin_angle(i):
     return math.radians(i * 360 / BINS - 180 + 180 / BINS)  # Sektormitte
 
 
-def to_bins(measures, offset=MOUNT_OFFSET):
-    """[(qualität, grad im uhrzeigersinn, mm)] -> BINS Sektoren, je der kleinste Abstand."""
+_BIN_ANGLES = tuple(bin_angle(i) for i in range(BINS))
+
+
+def _scan_data(measures, offset=MOUNT_OFFSET):
+    """Ein Umlauf liefert die Sektoren, die belegten Messweiten und die Rohpunkte für SLAM."""
     best = [MAX_RANGE] * BINS
-    for _, deg, mm in measures:
-        d = mm / 1000
-        if d < MIN_RANGE:
+    observed = [math.inf] * BINS
+    points = []
+    returns = 0
+    for quality, deg, mm in measures:
+        if mm == 0 or not math.isfinite(deg):
             continue
+        d = mm / 1000
         a = wrap(-math.radians(deg) + offset)  # LiDAR dreht im Uhrzeigersinn, unser Vertrag gegen ihn
         i = int((a + math.pi) / (2 * math.pi) * BINS) % BINS
-        best[i] = min(best[i], d)
-    # ponytail: Sektor ohne Echo (schwarz, Glas) gilt als frei; bei Fehlfahrten hier "unbekannt = blockiert" setzen
-    return [(bin_angle(i), best[i]) for i in range(BINS)]
+        valid_distance = math.isfinite(d) and d >= MIN_RANGE
+        if d > 0:
+            returns += 1
+        if valid_distance:
+            points.append((a, d))
+            if d < best[i]:
+                best[i] = d
+        if valid_distance and 0 < quality <= 63 and 0 <= deg < 360:
+            if d < observed[i]:
+                observed[i] = d
+        else:
+            observed[i] = 0.0  # Auch ein weiteres, ferneres Echo gibt diesen Sektor nicht frei.
+    measured = [(a, min(d, MAX_RANGE) if d != math.inf else 0.0) for a, d in zip(_BIN_ANGLES, observed)]
+    return list(zip(_BIN_ANGLES, best)), measured, points, returns
+
+
+def to_bins(measures, offset=MOUNT_OFFSET):
+    """Bisherige Scanansicht: kleinster Abstand je Sektor, fehlendes Echo zählt als MAX_RANGE."""
+    return _scan_data(measures, offset)[0]
 
 
 def to_points(measures, offset=MOUNT_OFFSET):
     """[(qualität, grad im uhrzeigersinn, mm)] -> [(winkel rad, links +, distanz m)], ohne eigenen Rahmen.
     Für die Kartierung (slam.py), die jeden einzelnen Messpunkt braucht."""
-    return [(wrap(-math.radians(deg) + offset), mm / 1000) for _, deg, mm in measures if mm / 1000 >= MIN_RANGE]
+    return _scan_data(measures, offset)[2]
 
 
 def candidate_ports():
@@ -112,6 +134,7 @@ class Lidar:
         health = request(s, GET_HEALTH, 3)
         self.health = ("Good", "Warning", "Error")[health[0]] if health else "?"
         self.latest, self.points, self.stamp, self.count, self.errors = None, [], 0.0, 0, 0
+        self._measured = None
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
@@ -120,27 +143,46 @@ class Lidar:
                 self.s.timeout = 3  # Motor braucht nach dem Scan-Befehl ~2 s Anlauf
                 if request(self.s, SCAN, 0) is None:
                     raise IOError("kein Scan-Deskriptor")
-                buf, measures = b"", []
+                buf, measures, started = b"", [], None
                 while True:
+                    read_started = time.monotonic()
                     chunk = self.s.read(1000)
                     if not chunk:
                         raise IOError("keine Daten")
                     nodes, buf = parse(buf + chunk)
                     for new, q, deg, mm in nodes:
-                        if new and len(measures) > 5:
-                            self.latest, self.points, self.stamp = to_bins(measures), to_points(measures), time.monotonic()
-                            self.count += 1
-                            measures = []
-                        if mm > 0:
+                        if new:
+                            if started is not None:  # erstes Teilstück nach Start/Verbindungsfehler verwerfen
+                                self._publish(measures, started)
+                            measures, started = [], read_started
+                        if started is not None:
                             measures.append((q, deg, mm))
             except Exception as e:
+                self._measured = None
                 self.errors += 1
                 print(f"LiDAR-Lesefehler, starte neu: {e}", file=sys.stderr, flush=True)
                 time.sleep(0.2)
 
-    def scan(self):
+    def _publish(self, measures, started):
+        scan, measured, points, returns = _scan_data(measures)
+        if returns > 5:
+            self.latest, self.points, self.stamp = scan, points, time.monotonic()
+            self.count += 1
+            self._measured = started, measured  # Messbeginn und Freiräume atomar für die Fahrsteuerung
+        else:
+            self._measured = None
+
+    def scan(self, *, measured=False):
+        """72 Sektoren. Mit measured=True zählt nur bestätigter Freiraum desselben frischen Umlaufs.
+        Einzelne Strahlen ohne Echo bleiben unberücksichtigt. Ein Sektor ohne bestätigten Treffer
+        oder mit einem zu nahen oder unzuverlässigen Treffer liefert null, ebenso ein veralteter Scan."""
+        if measured:
+            snapshot = self._measured
+            if snapshot is not None and time.monotonic() - snapshot[0] <= STALE:
+                return snapshot[1]
+            return [(a, 0.0) for a in _BIN_ANGLES]
         if self.latest is None or time.monotonic() - self.stamp > STALE:
-            return [(bin_angle(i), 0.0) for i in range(BINS)]
+            return [(a, 0.0) for a in _BIN_ANGLES]
         return self.latest
 
     def close(self):

@@ -100,6 +100,7 @@ class RoArm:
             raise WorkspaceLoadError(f"Arm-Arbeitsbereich in {path.name} ungültig: {exc}") from exc
         self._io_lock = threading.RLock()
         self._feedback_stamp = None
+        self._arm_light_enabled = None
         self._manual = False
         self._return_pose = None
         # RTS/DTR nicht schalten: sonst startet der ESP32 im Arm beim Öffnen neu (so auch die Waveshare-Beispiele).
@@ -134,12 +135,25 @@ class RoArm:
         with self._io_lock:
             return math.inf if self._feedback_stamp is None else time.monotonic() - self._feedback_stamp
 
+    @property
+    def arm_light_enabled(self) -> bool | None:
+        """Zuletzt vollständig gesendeter Lichtbefehl. Die Lampe liefert keine Rückmeldung."""
+        with self._io_lock:
+            return self._arm_light_enabled
+
+    def set_arm_light(self, enabled: bool) -> None:
+        """Schaltbefehl für die Leuchte am Greifer über den seriellen Port senden."""
+        if type(enabled) is not bool:
+            raise ValueError("Für das Armlicht wird ein boolescher Schaltwert erwartet.")
+        self.send(T=114, led=255 if enabled else 0)
+
     def _write(self, cmd):
-        if cmd["T"] != 105:
+        if cmd["T"] not in (105, 114):
             self._feedback_stamp = None
             if cmd["T"] != 106:
                 self.pos = None
-        self.s.write((json.dumps(cmd, allow_nan=False) + "\n").encode())
+        data = (json.dumps(cmd, allow_nan=False) + "\n").encode()
+        return self.s.write(data) == len(data)
 
     def _read_feedback(self, timeout):
         self._feedback_stamp = None
@@ -200,6 +214,15 @@ class RoArm:
                 return
             if op == 105:
                 self._write(cmd)
+                return
+            if op == 114:
+                led = cmd.get("led")
+                if type(op) is not int or set(cmd) != {"T", "led"} or type(led) is not int or led not in (0, 255):
+                    raise ValueError("Armlicht erwartet T=114 und led=0 oder 255.")
+                self._arm_light_enabled = None
+                if not self._write(cmd):
+                    raise OSError("Lichtbefehl unvollständig an den Arm übertragen.")
+                self._arm_light_enabled = led == 255
                 return
             if self._manual:
                 raise MotionDenied("Motoren sind zum Führen gelöst. Zuerst wieder festsetzen.")
@@ -442,6 +465,7 @@ class FakeSerial:
         if cmd["T"] == 105:
             x, y, z = self.pos
             self.buf += data + json.dumps({"T": 1051, "x": x, "y": y, "z": z, "t": self.t}).encode() + b"\n"
+        return len(data)
 
     def readline(self):
         line, _, self.buf = self.buf.partition(b"\n")

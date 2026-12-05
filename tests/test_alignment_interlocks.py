@@ -44,7 +44,7 @@ class AlignmentInterlockTests(unittest.TestCase):
         self.tick()
         self.assertTrue(self.robot.manual_grip)
         self.assertEqual(self.brain.state, "IDLE")
-        self.assertEqual(self.robot.level, "low")
+        self.assertEqual(self.robot.arm, "home")
         self.assertEqual(sum("Manueller Griff" in msg for msg in self.messages), 3)
 
     def test_block_during_nudge_keeps_tool_in_place_and_open_unlocks_next_check(self):

@@ -11,9 +11,10 @@ from robot import FakeRobot
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "faces"
+LEGACY_TABLE_CLIPS = {"raising_grab", "raising_handover", "lowering"}
 MOVEMENTS = {
     "searching", "forward", "reverse", "turn_left", "turn_right", "stopped",
-    "raising_grab", "raising_handover", "lowering", "picking", "offering", "releasing",
+    "picking", "offering", "releasing",
 }
 EMOTIONS = {
     "idle", "listening", "speaking", "holding", "happy", "curious", "excited",
@@ -49,7 +50,7 @@ class BrainFaceTests(unittest.TestCase):
         delivery = self.advance(90, until="holding")
 
         self.assertTrue(
-            {"raising_grab", "picking", "raising_handover", "offering", "holding"}.issubset(delivery),
+            {"picking", "offering", "holding"}.issubset(delivery),
             delivery,
         )
         self.assertEqual(self.robot.holding, "pliers")
@@ -58,18 +59,19 @@ class BrainFaceTests(unittest.TestCase):
         self.assertEqual(self.brain.face, "holding")
         self.assertEqual(self.robot.holding, "pliers")
         release = self.advance(8, until="idle")
-        self.assertTrue({"releasing", "lowering", "happy", "idle"}.issubset(release), release)
+        self.assertTrue({"releasing", "happy", "idle"}.issubset(release), release)
         self.assertIsNone(self.robot.holding)
 
-    def test_manual_lift_targets_get_faces_outside_delivery(self):
-        for level, face in (("grab", "raising_grab"), ("handover", "raising_handover"),
-                            ("low", "lowering")):
-            with self.subTest(level=level):
-                self.brain.set_table(level)
-                self.advance(0.05)
-                self.assertEqual(self.brain.face, face)
-                self.advance(2.2)
-                self.assertEqual(self.brain.face, "idle")
+    def test_following_shows_reverse_only_with_measured_clearance(self):
+        self.robot.person_pos = [1.65, 1.0]
+        self.brain.follow()
+        self.advance(0.05)
+        self.assertEqual(self.brain.face, "reverse")
+
+        self.robot.measured_scan = lambda: []
+        self.advance(0.05)
+        self.assertEqual(self.brain.face, "idle")
+        self.assertEqual(self.brain.cmd, (0, 0))
 
     def test_steering_faces_follow_the_direction_of_the_robot(self):
         for y, face in ((3.0, "forward"), (4.0, "turn_left"), (2.0, "turn_right")):
@@ -122,12 +124,12 @@ class BrainFaceTests(unittest.TestCase):
         self.assertIsNone(self.robot.holding)
 
         self.robot.person_pos = [1.65, 1.0]
-        self.assertIn("raising_grab", self.advance(1, until="raising_grab"))
+        self.assertIn("picking", self.advance(1, until="picking"))
 
     def test_dropped_tool_triggers_surprise_and_regrip(self):
         self.robot.person_pos = [1.65, 1.0]
         self.brain.bring("pliers")
-        self.assertIn("raising_handover", self.advance(8, until="raising_handover"))
+        self.assertIn("picking", self.advance(8, until="picking"))
         self.robot.on_table["pliers"] = (0.2, 0.0)
         self.robot.dropped = True
 
@@ -175,11 +177,14 @@ class BrainFaceTests(unittest.TestCase):
         self.advance(0.55)
         self.assertEqual(self.brain.face, "listening")
 
-        self.brain.set_table("grab")
-        self.advance(0.05)
+        self.robot.person_pos = [1.65, 1.0]
+        self.brain.bring("pliers")
+        self.assertIn("picking", self.advance(5, until="picking"))
         self.brain.speak_audio(0.5)
-        self.assertEqual(self.brain.face, "raising_grab")
-        self.advance(2.2)
+        self.assertEqual(self.brain.face, "picking")
+        self.assertIn("holding", self.advance(6, until="holding"))
+        self.brain.release()
+        self.advance(7)
         self.assertEqual(self.brain.face, "listening")
         self.brain.set_listening(False)
         self.assertEqual(self.brain.face, "idle")
@@ -193,13 +198,14 @@ class FaceAssetTests(unittest.TestCase):
         clips = manifest["clips"]
         self.assertEqual((width, height), (320, 192))
         self.assertEqual(manifest["fps"], 10)
-        self.assertEqual(set(clips), MOVEMENTS | EMOTIONS)
+        self.assertEqual(set(clips), MOVEMENTS | EMOTIONS | LEGACY_TABLE_CLIPS)
 
         sequences = set()
         for clip_id, clip in clips.items():
             with self.subTest(clip=clip_id):
                 self.assertTrue(clip["label"].strip())
-                self.assertEqual(clip["group"], "movement" if clip_id in MOVEMENTS else "emotion")
+                group = "movement" if clip_id in MOVEMENTS | LEGACY_TABLE_CLIPS else "emotion"
+                self.assertEqual(clip["group"], group)
                 atlas = pygame.image.load(str(ASSETS / f"{clip_id}.png"))
                 self.assertEqual(atlas.get_width(), columns * width)
                 self.assertEqual(atlas.get_height() % height, 0)

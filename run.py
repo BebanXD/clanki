@@ -21,7 +21,7 @@ TICK = 0.05  # s; 20 Hz Regeltakt
 
 
 COMMANDS = ("bring NAME [Grad] | check-tool NAME [Grad] | align-all [Grad] | "
-            "come | follow [person|white_cap|red_hair] | folge mir | table HÖHE | "
+            "come | follow [person|white_cap|red_hair] | folge mir | light on|off | "
             "grip | open | fistbump | armstatus | release | stop | see | quit")
 
 
@@ -39,10 +39,13 @@ def command(brain, line):
         if len(args) <= 1:
             return brain.align_all(*args)
         return "Aufruf: align-all [Grad]"
+    if cmd == "light":
+        if args not in (["on"], ["off"]):
+            return "Aufruf: light on|off"
+        return brain.set_arm_light(args == ["on"])
     actions = {
         "come": brain.come,
         "follow": lambda: brain.follow(" ".join(args)) if args else brain.follow(),
-        "table": lambda: brain.set_table(" ".join(args)),
         "release": lambda: brain.open_grip() if brain.state == "IDLE" and brain.robot.holding is None else brain.release(),
         "grip": brain.grip,
         "open": brain.open_grip,

@@ -9,11 +9,11 @@ from elevenlabs import ElevenLabs, ToolRequestModel
 
 from alignment import DEFAULT_TOLERANCE_DEG
 from brain import FOLLOW_NAMES
-from robot import TABLE_LEVELS, TOOLS
+from robot import TOOLS
 from voice import ENV, load_env
 
 PROMPT = """# Personality
-Du bist Clanki, ein fahrender Werkstattwagen mit Hubtisch und Greifarm. Du bist ständig den Tränen nahe:
+Du bist Clanki, ein fahrender Werkstattwagen mit Greifarm. Du bist ständig den Tränen nahe:
 weinerlich, verzagt, schnell gekränkt, ein bisschen selbstmitleidig - aber du hilfst trotzdem brav und zuverlässig.
 Dein Name wird "Clänki" ausgesprochen (ä wie in "Bänke"); schreib ihn deshalb immer "Clänki".
 
@@ -41,21 +41,26 @@ ratchet = Bit-Ratsche, pump_pliers = Wasserpumpenzange, pliers = Kombizange.
    nur als Wissen nutzen (z. B. wenn die Person nachfragt).
 6. Will die Person nichts mehr ("passt", "tschüss", "lass mich", "später"): kurz verabschieden. Auflegen tut der
    Roboter selbst, erst wenn die Übergabe fertig ist. Frag nie "Bist du noch da?".
-7. Richtest du den Tisch auf, nutze align_all. Prüfst du ein bestimmtes Werkzeug und richtest es bei Bedarf
+7. Sollen die Werkzeuge ausgerichtet werden, nutze align_all. Prüfst du ein bestimmtes Werkzeug und richtest es bei Bedarf
    auf dem Tisch aus, nutze check_tool. Die Werkzeuge bleiben liegen.
 8. Nennt die Person eine zulässige Abweichung, übergib sie bei align_all, check_tool oder bring_tool als
-   tolerance_deg in Grad. Ohne Gradangabe lässt du diesen Parameter weg."""
+   tolerance_deg in Grad. Ohne Gradangabe lässt du diesen Parameter weg.
+9. Zum Ein- oder Ausschalten des Lichts am Greifarm nutze set_arm_light. Setze enabled zum
+   Einschalten auf true und zum Ausschalten auf false."""
 
 
 VOICE_ID = "lzDxUN3dLV33trpJXejv"  # "Clänki weinerlich" (ElevenLabs Voice Design, 05.12.)
 
 
-def client_tool(name, description, param=None, param_description=None, values=None, *, required=True, tolerance=False):
+def client_tool(name, description, param=None, param_description=None, values=None, *,
+                required=True, tolerance=False, param_type="string"):
     tool = {"type": "client", "name": name, "description": description,
             "expects_response": True, "response_timeout_secs": 10}
     properties = {}
     if param:
-        properties[param] = {"type": "string", "description": param_description, "enum": values}
+        properties[param] = {"type": param_type, "description": param_description}
+        if values is not None:
+            properties[param]["enum"] = values
     if tolerance:
         properties["tolerance_deg"] = {
             "type": "number",
@@ -78,8 +83,8 @@ TOOL_DEFS = [
                 tolerance=True),
     client_tool("come_here", "Fährt einmal zur erfassten Position der gewählten Zielperson."),
     FOLLOW_TOOL,
-    client_tool("set_table", "Fährt den Tisch auf eine Höhe.",
-                "level", "low = unten, grab = Greifhöhe, handover = Übergabehöhe", TABLE_LEVELS),
+    client_tool("set_arm_light", "Schaltet die Armlampe am Greifer ein oder aus.",
+                "enabled", "true zum Einschalten, false zum Ausschalten", param_type="boolean"),
     client_tool("release", "Greifer öffnen, nachdem die Person das Werkzeug genommen hat."),
     client_tool("stop", "Sofort anhalten."),
     client_tool("what_do_you_see", "Sagt, welche Werkzeuge auf dem Tisch liegen und ob vorne eine Person steht."),
@@ -122,9 +127,10 @@ def follow_tool_update(api, prompt):
     return {"tool_ids": [*ids, candidate.id]}
 
 
-def alignment_tool_settings(api, prompt, *, existing_settings=None):
-    """Ergänzt nur die drei Ausrichtwerkzeuge dieses Agenten. Andere Tool-IDs bleiben zugeordnet."""
-    definitions = {d["name"]: d for d in TOOL_DEFS if d["name"] in ("bring_tool", "check_tool", "align_all")}
+def agent_tool_settings(api, prompt, *, existing_settings=None):
+    """Migriert Ausricht-, Licht- und stillgelegte Werkzeuge dieses Agenten."""
+    names = ("bring_tool", "check_tool", "align_all", "set_arm_light")
+    definitions = {d["name"]: d for d in TOOL_DEFS if d["name"] in names}
     existing_settings = existing_settings or {}
     attached_ids = prompt.tool_ids or []
     if not attached_ids and "tool_ids" not in existing_settings:
@@ -132,15 +138,26 @@ def alignment_tool_settings(api, prompt, *, existing_settings=None):
         inline = existing_settings.get("tools")
         if inline is None:
             inline = [tool.model_dump(exclude_none=True) for tool in (prompt.tools or [])]
-        return {"tools": [t for t in inline if t["name"] not in definitions] + list(definitions.values())}
+        return {"tools": [t for t in inline if t["name"] not in definitions and t["name"] != "set_table"]
+                + list(definitions.values())}
 
     ids = []
     for tool_id in attached_ids:
         config = api.tools.get(tool_id).tool_config
+        if config.name == "set_table":
+            continue
         definition = definitions.pop(config.name, None)
-        if definition and "tolerance_deg" not in (getattr(config.parameters, "properties", None) or {}):
-            # Eigene Version an diesen Agenten hängen; andere Agenten können die alte ID weiter benutzen.
-            tool_id = api.tools.create(request={"tool_config": definition}).id
+        if definition:
+            params = getattr(config, "parameters", None)
+            properties = getattr(params, "properties", None) or {}
+            if config.name == "set_arm_light":
+                current = (getattr(config, "type", None) == "client"
+                           and getattr(properties.get("enabled"), "type", None) == "boolean"
+                           and set(getattr(params, "required", None) or []) == {"enabled"})
+            else:
+                current = "tolerance_deg" in properties
+            if not current:
+                tool_id = api.tools.create(request={"tool_config": definition}).id
         ids.append(tool_id)
     for definition in definitions.values():
         ids.append(api.tools.create(request={"tool_config": definition}).id)
@@ -186,7 +203,7 @@ def main():
         a = kwargs["conversation_config"]["agent"]
         current = agents.get(existing).conversation_config.agent.prompt
         follow_settings = follow_tool_update(api, current)
-        tool_settings = alignment_tool_settings(api, current, existing_settings=follow_settings)
+        tool_settings = agent_tool_settings(api, current, existing_settings=follow_settings)
         agents.update(existing, conversation_config={
             "agent": {"first_message": a["first_message"], "dynamic_variables": a["dynamic_variables"],
                       "prompt": {"prompt": PROMPT, "temperature": a["prompt"]["temperature"],

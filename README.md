@@ -74,6 +74,24 @@ PCIe auf Gen 2 lassen (`dtparam=pciex1_gen=2`), mit Gen 3 fiel der Hailo aus.
 
 Die Personenerkennung nutzt dort automatisch den Hailo-8 (`yolov8s_h8.hef`, ~11 ms/Bild), die Werkzeugerkennung läuft auf der CPU (~1–2 s, nur auf Anfrage).
 
+### Zwei Folgeversuche auf dem Pi
+
+Auf der Seite „Fahren“ (`http://<pi>:8080/drive`) stehen die beiden Knöpfe unter „Folgen (Test)“. In der Konsole von `uv run run.py --http 8080` funktionieren dieselben Aufträge.
+
+| Tippbefehl | Sprachbefehl |
+|---|---|
+| `follow red_hair` | „Folge der Person mit roten Haaren.“ |
+| `follow white_cap` | „Folge der Person mit der weißen Kappe.“ |
+| `stop` | „Stopp!“ |
+
+Nach Übernahme der Änderungen den laufenden Pi-Dienst mit `systemctl --user restart clanki` neu starten. Wer Sprache nutzt, führt vorher einmal `uv run setup_agent.py` aus, damit der ElevenLabs-Agent den neuen Auftrag kennt.
+
+Für den ersten Fahrtest den Arm in Ruhepose bringen und in einer freien Fläche vor die Vorderkamera treten. Den passenden Auftrag wählen, ein paar Schritte zurückgehen und stehen bleiben. Clanki soll mit höchstens 0,2 m/s nachfahren und bei etwa 1,2 m Abstand anhalten. Das Merkmal dann verdecken oder das Bild verlassen. Clanki soll stehen bleiben, auch wenn eine andere Person im Bild bleibt. Nach 15 Sekunden ohne eindeutigen Treffer endet der Versuch. Mit „Stopp“ lässt er sich jederzeit beenden.
+
+Die Erkennung wertet die Farbe am oberen Kopf jeder erkannten Person aus. Genau ein sichtbarer Treffer erlaubt Bewegung. Ähnliche Kopfbedeckungen, Beleuchtung und heller Hintergrund beeinflussen das Ergebnis. Nach einer Unterbrechung kann auch eine andere Person mit demselben Merkmal zum Ziel werden.
+
+Ohne Hardware prüfen `uv run python -m unittest discover -s tests` die Erkennung und die Befehle. `uv run brain.py` simuliert das Anfahren, Abstandhalten und Anhalten.
+
 ## Vision
 
 ```

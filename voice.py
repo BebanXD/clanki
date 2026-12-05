@@ -103,6 +103,7 @@ class Voice:
         t = ClientTools()
         t.register("bring_tool", lambda p: b.bring(p.get("tool", "")))
         t.register("come_here", lambda p: b.come())
+        t.register("clanki_follow_person", lambda p: b.follow(p.get("appearance", "")))
         t.register("set_table", lambda p: b.set_table(p.get("level", "")))
         t.register("release", lambda p: b.release())
         t.register("stop", lambda p: b.stop())
@@ -207,6 +208,9 @@ if __name__ == "__main__":
     assert "nicht auf dem Tisch" in call("bring_tool", tool="hammer")
     assert "Unbekannte Höhe" in call("set_table", level="ganz oben")
     assert "ratchet" in call("what_do_you_see")
+    for appearance in ("red_hair", "white_cap"):
+        call("clanki_follow_person", appearance=appearance)
+        assert brain.q.queue[-1] == ("follow", appearance)
     for name in ("come_here", "release", "stop"):
         call(name)
     ended = []

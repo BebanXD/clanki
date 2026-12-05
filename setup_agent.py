@@ -5,8 +5,9 @@ Steht schon eine ELEVENLABS_AGENT_ID in .env, wird dieser Agent aktualisiert (Pr
 """
 import os
 
-from elevenlabs import ElevenLabs
+from elevenlabs import ElevenLabs, ToolRequestModel
 
+from brain import FOLLOW_NAMES
 from robot import TABLE_LEVELS, TOOLS
 from voice import ENV, load_env
 
@@ -30,6 +31,8 @@ ratchet = Bit-Ratsche, pump_pliers = Wasserpumpenzange, pliers = Kombizange.
 # Goal
 1. Will jemand ein Werkzeug: bring_tool. Bei unklarem Werkzeug kurz nachfragen oder what_do_you_see nutzen.
 2. "Komm her": come_here.
+   "Folge der Person mit roten Haaren" oder "Folge der Person mit der weißen Kappe" startet
+   clanki_follow_person mit appearance red_hair bzw. white_cap.
 3. Hat die Person das Werkzeug genommen ("hab's", "danke"): release.
 4. "Stopp" oder Gefahr: sofort stop. This step is important.
 5. Hinweise "[Status vom Roboter, schon gesagt]" hat der Roboter bereits selbst ausgesprochen: nicht wiederholen,
@@ -50,10 +53,14 @@ def client_tool(name, description, param=None, param_description=None, values=No
     return tool
 
 
+FOLLOW_TOOL = client_tool("clanki_follow_person", "Folgt einer sichtbaren Person mit dem gewünschten Merkmal.",
+                          "appearance", "red_hair für rote Haare, white_cap für eine weiße Kappe",
+                          list(FOLLOW_NAMES))
 TOOL_DEFS = [
     client_tool("bring_tool", "Fährt zur Person und reicht ihr dort ein Werkzeug vom eigenen Tisch (auch bei 'gib mir …').",
                 "tool", "Welches Werkzeug die Person will", TOOLS),
     client_tool("come_here", "Fährt zur Person, die spricht."),
+    FOLLOW_TOOL,
     client_tool("set_table", "Fährt den Tisch auf eine Höhe.",
                 "level", "low = unten, grab = Greifhöhe, handover = Übergabehöhe", TABLE_LEVELS),
     client_tool("release", "Greifer öffnen, nachdem die Person das Werkzeug genommen hat."),
@@ -62,10 +69,35 @@ TOOL_DEFS = [
 ]
 
 
+def follow_tool_update(api, prompt):
+    """Ergänzt das Folge-Tool am vorhandenen Agenten, auch bei erneutem Aufruf nach einem abgebrochenen Update."""
+    name = FOLLOW_TOOL["name"]
+    if any(tool.name == name for tool in prompt.tools or []):
+        return {}
+    if not prompt.tool_ids and prompt.tools:  # ältere Agenten mit direkt im Prompt gespeicherten Tools
+        return {"tools": [*(tool.model_dump(exclude_none=True) for tool in prompt.tools), FOLLOW_TOOL]}
+    ids = list(prompt.tool_ids or [])
+    candidate, cursor = None, None
+    while True:
+        page = api.tools.list(search=name, types=["client"], cursor=cursor)
+        for tool in page.tools:
+            if tool.tool_config.name == name:
+                if tool.id in ids:
+                    return {}
+                candidate = tool.id
+        cursor = page.next_cursor
+        if not cursor:
+            break
+    if not candidate:
+        candidate = api.tools.create(request=ToolRequestModel(tool_config=FOLLOW_TOOL)).id
+    return {"tool_ids": [*ids, candidate]}
+
+
 def main():
     load_env()
     # api_key ausdrücklich: das SDK liest die Variable sonst schon beim Import, vor load_env()
-    agents = ElevenLabs(api_key=os.environ["ELEVENLABS_API_KEY"]).conversational_ai.agents
+    api = ElevenLabs(api_key=os.environ["ELEVENLABS_API_KEY"]).conversational_ai
+    agents = api.agents
     existing = os.environ.get("ELEVENLABS_AGENT_ID")
     kwargs = dict(
         name="Clanki",
@@ -94,12 +126,12 @@ def main():
         },
     )
     if existing:
-        # Nur Text/Einstellungen ändern; Tools (dort als eigene Objekte gespeichert) und Stimme bleiben wie sie sind
         a = kwargs["conversation_config"]["agent"]
+        current = agents.get(existing).conversation_config.agent.prompt
         agents.update(existing, conversation_config={
             "agent": {"first_message": a["first_message"], "dynamic_variables": a["dynamic_variables"],
                       "prompt": {"prompt": PROMPT, "temperature": a["prompt"]["temperature"],
-                                 "built_in_tools": a["prompt"]["built_in_tools"]}},
+                                 "built_in_tools": a["prompt"]["built_in_tools"], **follow_tool_update(api, current)}},
             "turn": kwargs["conversation_config"]["turn"],
             "tts": {"voice_id": VOICE_ID, "stability": 0.3},
             "conversation": kwargs["conversation_config"]["conversation"]})

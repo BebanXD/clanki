@@ -16,6 +16,9 @@ V_MAX = 0.8        # m/s im Freien
 SLOW_FROM = 1.5    # ab hier bremsen (m, LiDAR vorn)
 STOP_AT = 0.4      # harte Stoppzone (m)
 ARRIVE_AT = 0.75   # Abstand zur Person bei Ankunft (m)
+FOLLOW_AT = 1.2    # Kalibrierknopf: unter diesem Abstand beim Folgen stehen bleiben (m)
+FOLLOW_V_MAX = 0.2  # Kalibrierknopf: Höchsttempo bei den Folgeversuchen (m/s)
+FOLLOW_NAMES = {"red_hair": "roten Haaren", "white_cap": "weißer Kappe"}
 SEARCH_W = 0.6     # Drehgeschwindigkeit beim Suchen (rad/s)
 SEARCH_TIMEOUT = 15.0
 LOST_TIMEOUT = 4.0
@@ -62,7 +65,7 @@ class Brain:
         self.say = say  # Meldungen an den Nutzer (Voice-Agent oder print)
         self.q = queue.Queue()
         self.state = "IDLE"
-        self.goal = None  # "bring" | "come"
+        self.goal = None  # "bring" | "come" | "follow"
         self.timer = 0.0
         self.cmd = (0.0, 0.0)
         self.last = None
@@ -83,6 +86,14 @@ class Brain:
             return "Ich halte dir das Werkzeug schon hin. Sag 'lass los', wenn du es hast."
         self.q.put(("come", None))
         return "Ich komme."
+
+    def follow(self, appearance):
+        if appearance not in FOLLOW_NAMES:
+            return f"Unbekanntes Merkmal. Möglich: {', '.join(FOLLOW_NAMES)}."
+        if self.robot.arm != "home" or self.robot.busy():
+            return "Folgen geht nur mit ruhendem Arm in Ruhepose."
+        self.q.put(("follow", appearance))
+        return f"Ich folge der Person mit {FOLLOW_NAMES[appearance]}."
 
     def set_table(self, level):
         if level not in TABLE_LEVELS:
@@ -159,8 +170,32 @@ class Brain:
                 r.table("handover")
                 self._to("HANDOVER")
 
+        elif self.state == "FOLLOW":
+            p = r.follow_person()
+            if r.arm != "home" or r.busy():
+                self._to("IDLE")
+            elif p is None:
+                self._drive(0, 0)
+                if self.timer >= SEARCH_TIMEOUT:
+                    self._to("IDLE")
+                    self._say("lost")
+            else:
+                self.timer = 0.0
+                bearing, dist = p
+                scan = r.scan()
+                # Der LiDAR liefert bei einem veralteten Scan nur Nullen. Auch Drehen aussetzen.
+                if dist <= FOLLOW_AT or not any(d > 0 for _, d in scan):
+                    self._drive(0, 0)
+                else:
+                    if hasattr(r, "route"):
+                        bearing = r.route(bearing, dist)
+                    v, w = self._steer(bearing, dist, scan)
+                    self._drive(min(v, FOLLOW_V_MAX), w)
+
         elif self.state == "FIND_PERSON":
-            if r.person():
+            p = r.person()
+            if p is not None:
+                self.last = p  # Ausgangspunkt, falls schon beim nächsten Regeltakt die Sicht fehlt
                 self._to("DRIVE")
             elif self.timer > SEARCH_TIMEOUT:
                 self._drive(0, 0)
@@ -210,7 +245,7 @@ class Brain:
                     self._say("giveup")
                     self._to("IDLE")
                 return  # stehen bleiben; kommt die Person nah genug, geht es oben mit PICK weiter
-            self._drive(*self._steer(bearing, dist))
+            self._drive(*self._steer(bearing, dist, r.scan()))
 
         elif self.state == "HANDOVER" and not r.busy():
             if r.arm == "holding":
@@ -229,9 +264,8 @@ class Brain:
             else:
                 self._to("IDLE")
 
-    def _steer(self, bearing, dist):
+    def _steer(self, bearing, dist, scan):
         # Lokal reaktiv (freier Korridor Richtung bearing); den groben Weg plant robot.route() auf der Karte
-        scan = self.robot.scan()
         need = min(dist - 0.3, SLOW_FROM)
 
         def clearance(tgt):  # wie weit ist ein roboterbreiter Korridor in Richtung tgt frei?
@@ -263,6 +297,11 @@ class Brain:
         elif cmd == "come":
             self.goal = "come"
             self._to("FIND_PERSON")
+        elif cmd == "follow" and r.arm == "home" and not r.busy():
+            self._drive(0, 0)
+            r.set_follow_appearance(arg)
+            self.goal = "follow"
+            self._to("FOLLOW")
         elif cmd == "table":
             r.table(arg)
         elif cmd == "release" and self.state == "HANDOVER":
@@ -272,6 +311,9 @@ class Brain:
             self._to("RELEASE")
 
     def _to(self, state):
+        if self.state == "FOLLOW" and state != "FOLLOW":
+            self._drive(0, 0)
+            self.robot.set_follow_appearance(None)
         self.state, self.timer = state, 0.0
         if state == "DRIVE":
             self.best, self.stuck, self.waiting = math.inf, 0.0, False
@@ -406,4 +448,54 @@ if __name__ == "__main__":
     brain.stop()
     run(0.1)
     assert brain.state == "IDLE" and robot.v == 0
+
+    # Beide Kopfmerkmale: fremde Person ignorieren, Abstand halten, beim Weitergehen wieder folgen.
+    robot = FakeRobot(clock=lambda: t[0])
+    brain = Brain(robot, say=said.append)
+    robot.person_pos = [3.0, 1.0]
+    for wanted, other in (("red_hair", "white_cap"), ("white_cap", "red_hair")):
+        robot.person_appearance = other
+        brain.follow(wanted)
+        run(0.1)
+        assert robot.person() and brain.state == "FOLLOW" and brain.cmd == (0, 0)
+        robot.person_appearance = wanted
+        run(0.1)
+        assert 0 < robot.v <= FOLLOW_V_MAX
+        run(12)
+        assert brain.state == "FOLLOW" and brain.cmd == (0, 0)
+        assert FOLLOW_AT - 0.02 < robot.person()[1] <= FOLLOW_AT
+        robot.person_pos[0] += 1
+        run(0.1)
+        assert robot.v > 0
+        robot.person_appearance = other
+        run(0.05)
+        assert brain.cmd == (0, 0)
+
+    # Sichtung vorhanden, aber LiDAR veraltet oder der Weg direkt vor der Basis verstellt.
+    robot.person_appearance = "white_cap"
+    robot.scan = lambda: [(0.0, 0.0)]
+    run(0.1)
+    assert brain.cmd == (0, 0)
+    del robot.scan
+    robot.obstacles = [(robot.x + 0.4, robot.y, 0.12)]
+    run(0.05)
+    assert robot.v == 0
+    brain.stop()
+    run(0.05)
+    assert brain.state == "IDLE" and brain.cmd == (0, 0) and robot.follow_person() is None
+
+    brain.follow("red_hair")
+    run(SEARCH_TIMEOUT + 0.1)
+    assert brain.state == "IDLE" and said[-1] in LINES["lost"]
+    brain.follow("white_cap")
+    run(0.05)
+    brain.come()
+    run(0.05)
+    assert brain.state == "DRIVE" and robot.follow_person() is None
+    sighting = robot.person()
+    robot.person_pos = [robot.x - 1, robot.y]  # gleich nach der ersten Sichtung aus dem Bild
+    run(0.05)
+    assert robot.person() is None and brain.last == sighting
+    robot.arm = "handover"
+    assert "Ruhepose" in brain.follow("white_cap") and brain.q.empty()
     print("ok", said)

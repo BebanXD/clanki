@@ -374,10 +374,14 @@ def load_calib():
 
 
 # --- Kommandozeile ---
-def open_source(args):
+def open_source(args, *, timestamped=False):
+    """Liefert grab(); mit timestamped erhält der Aufrufer (Bild, Empfangszeit) für die Fahrsteuerung."""
+    def received(frame):
+        return (frame, time.monotonic()) if timestamped else frame
+
     if "--image" in args:
         img = cv2.imread(args[args.index("--image") + 1])
-        return lambda: img.copy()
+        return lambda: received(img.copy())
     src = args[args.index("--cam") + 1] if "--cam" in args else "0"
     if src.startswith("pi"):  # Pi-Kameramodul am Flachbandkabel: pi0 / pi1
         from picamera2 import Picamera2
@@ -387,10 +391,10 @@ def open_source(args):
         full = [m for m in cam.sensor_modes if m["crop_limits"][2:] == cam.sensor_resolution]
         mode = min(full, key=lambda m: m["size"][0] * m["size"][1] if m["size"][0] >= 1280 else 1e12, default=None)
         size = (1280, round(1280 * mode["size"][1] / mode["size"][0] / 2) * 2) if mode else (1280, 720)
-        cam.configure(cam.create_video_configuration(main={"size": size, "format": "RGB888"},
+        cam.configure(cam.create_video_configuration(main={"size": size, "format": "RGB888"}, queue=not timestamped,
                                                      sensor={"output_size": mode["size"]} if mode else {}))
         cam.start()
-        return cam.capture_array  # "RGB888" liegt als BGR im Speicher, passt direkt für OpenCV
+        return lambda: received(cam.capture_array())  # "RGB888" liegt als BGR im Speicher, passt direkt für OpenCV
     if src.isdigit():
         cap = cv2.VideoCapture(int(src))
     elif src.startswith("/dev/"):  # fester Name (/dev/v4l/by-id/…): Nummern verschieben sich mit Flachbandkameras
@@ -409,7 +413,7 @@ def open_source(args):
         while True:
             ok, frame = cap.read()
             if ok:
-                latest[0] = frame
+                latest[0] = received(frame)  # Alter ab Empfang messen, auch wenn der Verbraucher gerade hängt
                 fresh.set()
 
     threading.Thread(target=reader, daemon=True).start()

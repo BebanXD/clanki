@@ -161,6 +161,8 @@ class RealRobot:
         self.v = self.w = 0.0
         self._busy_until = 0.0
         self._person, self._person_stamp = None, 0.0
+        self._follow_mode = (None, 0.0)  # Merkmal und Beginn des aktuellen Auftrags
+        self._follow_sighting = None    # (Aufnahmezeit, Richtung, fusionierter Abstand)
         self._track = None  # (winkel, distanz) zuletzt, für die LiDAR-Verfolgung aus der Nähe
         self._hand = None  # ((x, y) Pixel, (h, w) Bild, zeitpunkt) der ausgestreckten Hand (Vorderkamera)
         self.front_person = None  # Erkennung der Hauptperson (nächste per LiDAR), für die Anzeige
@@ -188,7 +190,24 @@ class RealRobot:
     def scan(self):
         return self.lidar.scan()
 
+    def set_follow_appearance(self, appearance):
+        self._follow_mode = (appearance, time.monotonic())
+        self._follow_sighting = self._person = self._track = self._hand = None
+
+    def follow_person(self):
+        """Nur die aktuelle, eindeutige Sichtung seit Beginn dieses Folgeauftrags."""
+        appearance, since = self._follow_mode
+        sighting = self._follow_sighting
+        if appearance is None or sighting is None:
+            return None
+        stamp, bearing, dist = sighting
+        if stamp < since or time.monotonic() - stamp > PERSON_STALE:
+            return None
+        return bearing, dist
+
     def person(self):
+        if self._follow_mode[0] is not None:
+            return self.follow_person()
         age = time.monotonic() - self._person_stamp
         if self._person is not None and age <= PERSON_STALE:
             bearing, cam_dist, cut = self._person
@@ -290,17 +309,18 @@ class RealRobot:
         try:
             import vision
             vision.CAM_HFOV = math.radians(FRONT_HFOV)
-            v, grab = vision.Vision(("front",)), vision.open_source(["--cam", FRONT_CAM])
+            v, grab = vision.Vision(("front",)), vision.open_source(["--cam", FRONT_CAM], timestamped=True)
         except Exception as e:
             log(f"Vorderkamera nicht verfügbar, sehe keine Personen: {e}")
             return
         while True:
             time.sleep(max(0.0, 1 / FRONT_FPS - (time.monotonic() - getattr(self, "_front_t", 0.0))))
             self._front_t = time.monotonic()
-            frame = grab()
+            frame, stamp = grab()
             try:
                 dets = v.detect(frame)
             except Exception as e:  # Hailo kann bei PCIe-Aussetzern hängen: neu verbinden statt still sterben
+                self._follow_sighting = None
                 log(f"Personenerkennung ausgefallen, verbinde neu: {e}")
                 time.sleep(1)
                 try:
@@ -308,19 +328,37 @@ class RealRobot:
                 except Exception as e:
                     log(f"Neuverbindung gescheitert: {e}")
                 continue
-            # Hauptperson = die nächste: Abstand je erkannter Person per LiDAR in ihrer Richtung. Danach zählt nur
-            # noch sie - alle anderen fliegen raus (keine Hand-, Karten- oder Anzeige-Arbeit für sie)
-            scan = self.scan()
+            self._update_front(frame, dets, v, stamp)
+
+    def _update_front(self, frame, dets, v, stamp):
+        import vision
+        appearance, since = self._follow_mode
+        if stamp < since:  # Auftrag gewechselt, während die Kamera noch am alten Bild gearbeitet hat
+            return
+        scan = self.scan()
+        if appearance is None:
             chosen = vision.choose_person(dets, frame.shape, lambda q: fuse(
                 q[0] + math.radians(FRONT_OFFSET), q[1], scan, cut=q[2]))
-            dets = [d for d in dets if d["name"] != "person" or (chosen and d is chosen[0])]
-            self.front_view = (frame, dets, v)  # nur für die Live-Anzeige
             if chosen:
                 self._person, self._person_stamp = chosen[1], time.monotonic()
-                self.front_person = chosen[0]  # für die Anzeige
-            hd = vision.main_hand(dets, chosen[0] if chosen else None)
-            if hd:
-                self._hand = (hd, frame.shape[:2], time.monotonic())
+        else:
+            from follow_appearance import matches_appearance
+            matches = [d for d in dets if d["name"] == "person" and matches_appearance(frame, d, appearance)]
+            chosen = None
+            sighting = None
+            if len(matches) == 1:
+                detection = matches[0]
+                chosen = detection, vision.person_of(detection, frame.shape)
+                bearing, cam_dist, cut = chosen[1]
+                bearing += math.radians(FRONT_OFFSET)
+                sighting = stamp, bearing, fuse(bearing, cam_dist, scan, cut=cut)
+            self._follow_sighting = sighting
+        self.front_person = chosen[0] if chosen else None
+        dets = [d for d in dets if d["name"] != "person" or d is self.front_person]
+        self.front_view = (frame, dets, v)
+        hd = vision.main_hand(dets, self.front_person)
+        if hd:
+            self._hand = (hd, frame.shape[:2], stamp)
 
     # --- Aktoren (Platzhalter) ---
     # ponytail: Fahrbasis, Tisch und RoArm-M2 fehlen noch; hier deren Ansteuerung einsetzen
@@ -1020,7 +1058,7 @@ loslassen hält an. Ein Fahrbefehl bricht einen laufenden Auftrag ab.</p></hgrou
 <div class=cams><article><img src="/front" alt="Vorderkamera"></article>
 <article class=pad><div class=pad3>
 <span></span><button data-v=1 data-w=0 aria-label="vorwärts">▲</button><span></span>
-<button data-v=0 data-w=1 aria-label="links drehen">◀</button><button class=stop data-v=0 data-w=0>■</button>
+<button data-v=0 data-w=1 aria-label="links drehen">◀</button><button class=stop data-v=0 data-w=0 aria-label="Stopp">■</button>
 <button data-v=0 data-w=-1 aria-label="rechts drehen">▶</button>
 <span></span><button data-v=-1 data-w=0 aria-label="rückwärts">▼</button><span></span></div>
 <label>Tempo <output id=sv>0.15</output> m/s<input id=speed type=range min=0.05 max=0.3 step=0.05 value=0.15
@@ -1029,6 +1067,9 @@ oninput="sv.value=this.value"></label>
 <div class=actions><button data-cmd="come">Komm her</button><button data-cmd="release">Loslassen</button>
 <button class=secondary data-cmd="table handover">Tisch hoch</button>
 <button class=secondary data-cmd="table low">Tisch runter</button></div>
+<h4>Folgen (Test)</h4><div class=actions>
+<button data-cmd="follow red_hair">Person mit roten Haaren folgen</button>
+<button data-cmd="follow white_cap">Person mit weißer Kappe folgen</button></div>
 <p id=msg class=msg></p></article></div>
 <style>.pad3{{display:grid;grid-template-columns:repeat(3,4.5rem);gap:.5rem;justify-content:center;margin-bottom:1rem}}
 .pad3 button{{height:4.5rem;font-size:1.6rem;margin:0;touch-action:none}}</style>
@@ -1037,7 +1078,9 @@ let timer = null, cur = null;
 const send = (v, w) => fetch(`/drive?v=${{v}}&w=${{w}}`, {{method: "POST"}});
 function go(b) {{
   const s = +speed.value, v = b.dataset.v * s, w = b.dataset.w * s * 4;
-  stopDrive(); cur = b; send(v, w); timer = setInterval(() => send(v, w), 200);
+  stopDrive();
+  if (!v && !w) {{ fetch("/stop", {{method: "POST"}}); return; }}
+  cur = b; send(v, w); timer = setInterval(() => send(v, w), 200);
 }}
 function stopDrive() {{ if (timer) clearInterval(timer); timer = null; if (cur) send(0, 0); cur = null; }}
 document.querySelectorAll(".pad3 button").forEach(b => {{

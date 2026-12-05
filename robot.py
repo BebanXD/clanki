@@ -15,6 +15,8 @@ class Robot(Protocol):
     def drive(self, v: float, w: float) -> None: ...  # m/s vorwärts, rad/s links
     def scan(self) -> list[tuple[float, float]]: ...  # LiDAR: [(winkel, distanz)], 0 = vorn
     def person(self) -> tuple[float, float] | None: ...  # Vorderkamera: (winkel, distanz) oder None
+    def set_follow_appearance(self, appearance: str | None) -> None: ...  # Auswahl ändern, alte Sichtung verwerfen
+    def follow_person(self) -> tuple[float, float] | None: ...  # frische Sichtung mit gewähltem Kopfmerkmal
     def tools(self, max_age: float = 0) -> dict[str, tuple[float, float]]: ...  # Tischkamera: name -> (x, y) in Arm-Koordinaten; max_age: so alt (s) darf ein gemerktes Ergebnis sein
     def table(self, level: str) -> None: ...  # einer von TABLE_LEVELS
     def arm_pick(self, name: str, x: float, y: float) -> None: ...
@@ -44,6 +46,8 @@ class FakeRobot:
         self.x, self.y, self.th = 1.0, 1.0, 0.0
         self.v = self.w = 0.0
         self.person_pos = [6.0, 4.0]
+        self.person_appearance = "white_cap"
+        self._follow_appearance = None
         self.obstacles = [(4.0, 2.5, 0.4)]  # (x, y, radius)
         self.on_table = {t: (0.15 + 0.04 * i, -0.15 + 0.06 * i) for i, t in enumerate(TOOLS)}
         self.level = "low"
@@ -77,6 +81,14 @@ class FakeRobot:
         d = math.hypot(dx, dy)
         b = _wrap(math.atan2(dy, dx) - self.th)
         return (b, d) if abs(b) < self.CAM_FOV / 2 and d < 6 else None
+
+    def set_follow_appearance(self, appearance):
+        self._follow_appearance = appearance
+
+    def follow_person(self):
+        if self._follow_appearance and self.person_appearance == self._follow_appearance:
+            return self.person()
+        return None
 
     def tools(self, max_age=0):
         return dict(self.on_table)

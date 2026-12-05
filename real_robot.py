@@ -471,8 +471,10 @@ def armcal_action(robot, action, query):
         z_table = float(np.mean([a[2] for _, a in ARMCAL["pairs"]]))
         # Rückprobe: wie weit liegen die 4 Kreuze nach der Umrechnung daneben?
         err = max(math.dist(vision.to_table(H, p), a) for p, a in zip(pix, arm_xy)) * 1000
-        json.dump({"H": H.tolist(), "pixels": pix, "arm_mm": [a for _, a in ARMCAL["pairs"]], "z_table_mm": z_table},
-                  open(vision.CALIB, "w"), indent=1)
+        old = json.load(open(vision.CALIB)) if os.path.exists(vision.CALIB) else {}
+        # Feinjustierung aus dem Greiftest (Versatz, Greifhöhe) behalten, nur die Einmessung ersetzen
+        old.update({"H": H.tolist(), "pixels": pix, "arm_mm": [a for _, a in ARMCAL["pairs"]], "z_table_mm": z_table})
+        json.dump(old, open(vision.CALIB, "w"), indent=1)
         v = robot.table_source()[0]
         v.H, v.roi = vision.load_calib()
         roarm.set_table_height(z_table)

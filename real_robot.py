@@ -45,6 +45,18 @@ def load_front_calib():
             f"Abstandsfaktor {vision.PERSON_K:.2f}")
 
 
+def load_table_height():
+    """Tischhöhe aus calib.json (Arm einmessen) an den Arm-Treiber geben."""
+    import json
+    import roarm
+    import vision
+    if os.path.exists(vision.CALIB):
+        z = json.load(open(vision.CALIB)).get("z_table_mm")
+        if z is not None:
+            roarm.set_table_height(z)
+            log(f"Tischhöhe {z:.0f} mm: greift bei {roarm.Z_GRAB:.0f} mm, fährt an bei {roarm.Z_ABOVE:.0f} mm")
+
+
 def log(text):
     print(f"[robot] {text}", file=sys.stderr, flush=True)
 
@@ -62,6 +74,7 @@ class RealRobot:
             except Exception as e:
                 log(f"RoArm-Suche: {e}")
             log(f"RoArm an {self.arm_dev.s.port}" if self.arm_dev else "Kein RoArm gefunden, Arm bleibt Platzhalter")
+            load_table_height()
         self.level, self.arm, self.holding = "low", "home", None
         self.v = self.w = 0.0
         self._busy_until = 0.0
@@ -284,6 +297,84 @@ def compose_table(robot):
 
 
 TEACH = {}  # eingefrorenes Bild + Erkennungen fürs Anlernen im Browser
+ARMCAL = {"pairs": [], "arm": None, "loose": False, "msg": ""}  # Arm einmessen: [(Pixel, Arm-mm)]
+
+
+def armcal_image(robot):
+    """Aktuelles Tischbild mit den schon geklickten Kreuzen."""
+    import cv2
+    img = robot.table_source()[1]().copy()
+    for i, ((px, py), _) in enumerate(ARMCAL["pairs"]):
+        cv2.drawMarker(img, (int(px), int(py)), (0, 0, 255), cv2.MARKER_CROSS, 30, 3)
+        cv2.putText(img, str(i + 1), (int(px) + 10, int(py) - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
+    return cv2.imencode(".jpg", img)[1].tobytes()
+
+
+def armcal_action(robot, action, query):
+    """Ein Schritt der Einmessung; -> Meldung. Reihenfolge je Kreuz: Arm drauf, übernehmen, im Bild klicken."""
+    import json
+    import cv2
+    import numpy as np
+    import roarm
+    import vision
+    arm = robot.arm_dev
+    if arm is None:
+        return "Kein Arm gefunden. USB stecken und Clanki neu starten."
+    if action == "loose":
+        arm.torque(False)
+        ARMCAL["loose"] = True
+        return "Motoren locker. Greiferspitze auf Kreuz %d führen." % (len(ARMCAL["pairs"]) + 1)
+    if action == "arm":
+        p = arm.position()
+        if not p:
+            return "Arm antwortet nicht."
+        ARMCAL["arm"] = p
+        return f"Arm bei x {p[0]:.0f}, y {p[1]:.0f}, z {p[2]:.0f} mm übernommen. Jetzt im Bild auf dasselbe Kreuz klicken."
+    if action == "click":
+        if ARMCAL["arm"] is None:
+            return "Erst „Arm-Position übernehmen“, dann ins Bild klicken."
+        ARMCAL["pairs"].append(((float(query["x"]), float(query["y"])), ARMCAL["arm"]))
+        ARMCAL["arm"] = None
+        if len(ARMCAL["pairs"]) < 4:
+            return f"Kreuz {len(ARMCAL['pairs'])} gespeichert. Weiter mit Kreuz {len(ARMCAL['pairs']) + 1}."
+        pix = [p for p, _ in ARMCAL["pairs"]]
+        arm_xy = [(a[0] / 1000, a[1] / 1000) for _, a in ARMCAL["pairs"]]  # Robot-Vertrag: Meter
+        H, _ = cv2.findHomography(np.float32(pix), np.float32(arm_xy))
+        if H is None:
+            ARMCAL["pairs"] = []
+            return "Rechnung ging nicht (Kreuze auf einer Linie?). Bitte neu, Kreuze weit auseinander."
+        z_table = float(np.mean([a[2] for _, a in ARMCAL["pairs"]]))
+        # Rückprobe: wie weit liegen die 4 Kreuze nach der Umrechnung daneben?
+        err = max(math.dist(vision.to_table(H, p), a) for p, a in zip(pix, arm_xy)) * 1000
+        json.dump({"H": H.tolist(), "pixels": pix, "arm_mm": [a for _, a in ARMCAL["pairs"]], "z_table_mm": z_table},
+                  open(vision.CALIB, "w"), indent=1)
+        v = robot.table_source()[0]
+        v.H, v.roi = vision.load_calib()
+        roarm.set_table_height(z_table)
+        arm.torque(True)
+        ARMCAL.update(pairs=[], loose=False)
+        return (f"Fertig: Tischhöhe {z_table:.0f} mm, Abweichung an den Kreuzen höchstens {err:.1f} mm. "
+                "Motoren wieder fest. Gespeichert in calib.json.")
+    if action == "reset":
+        arm.torque(True)
+        ARMCAL.update(pairs=[], arm=None, loose=False)
+        return "Abgebrochen, Motoren wieder fest."
+    return ""
+
+
+def armcal_page():
+    n = len(ARMCAL["pairs"]) + 1
+    loose = ('<p><a href="/armcal/loose" style="color:#f88;font-size:1.2em">Motoren locker</a> '
+             '<b>Vorher den Arm festhalten, er fällt sonst herunter!</b></p>') if not ARMCAL["loose"] else ""
+    return f"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">
+<title>Arm einmessen</title><body style="margin:0;padding:8px;background:#111;color:#ddd;font-family:sans-serif">
+<h3>Arm einmessen: Kreuz {min(n, 4)} von 4</h3>
+<p style="color:#ff8">{ARMCAL["msg"]}</p>{loose}
+<p>1. Greiferspitze genau auf Kreuz {min(n, 4)} führen &nbsp; 2. <a href="/armcal/arm" style="color:#8f8;font-size:1.2em">Arm-Position übernehmen</a>
+&nbsp; 3. im Bild auf dasselbe Kreuz klicken</p>
+<img src="/armcal.jpg?{n}" style="max-width:100%;cursor:crosshair" onclick="var r=this.getBoundingClientRect();
+location='/armcal/click?x='+Math.round((event.clientX-r.left)*this.naturalWidth/r.width)+'&y='+Math.round((event.clientY-r.top)*this.naturalHeight/r.height)">
+<p><a href="/armcal/reset" style="color:#aaa">abbrechen / neu anfangen</a> · <a href="/" style="color:#aaa">zum Stream</a></p>"""
 
 
 def teach_snapshot(robot):
@@ -339,7 +430,7 @@ PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=
 </div><p style="padding:0 8px"><a href="/wake" style="color:#ff8;font-size:1.3em">Clanki ansprechen</a> ·
 <a href="/calibrate" style="color:#f8f">Kalibrierung starten</a>
 (25 s in 1,5–3 m Abstand quer vor dem Roboter gehen, sonst niemand im Bild)
-· <a href="/teach" style="color:#8f8">Werkzeuge anlernen</a></p>"""
+· <a href="/teach" style="color:#8f8">Werkzeuge anlernen</a> · <a href="/armcal" style="color:#8cf">Arm einmessen</a></p>"""
 
 
 def serve(robot, port, wake=None):
@@ -349,6 +440,25 @@ def serve(robot, port, wake=None):
 
     class Stream(BaseHTTPRequestHandler):
         def do_GET(self):
+            from urllib.parse import parse_qs, urlparse
+            url = urlparse(self.path)
+            if url.path.startswith("/armcal"):
+                if url.path == "/armcal.jpg":
+                    body, kind = armcal_image(robot), "image/jpeg"
+                elif url.path == "/armcal":
+                    body, kind = armcal_page().encode(), "text/html; charset=utf-8"
+                else:  # /armcal/<schritt>: ausführen, dann zurück zur Seite
+                    ARMCAL["msg"] = armcal_action(robot, url.path.split("/")[-1],
+                                                  {k: v[0] for k, v in parse_qs(url.query).items()})
+                    self.send_response(303)
+                    self.send_header("Location", "/armcal")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path == "/wake" and wake:  # wie das Wake-Word, für laute Umgebungen
                 wake()
                 self.send_response(303)

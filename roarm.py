@@ -18,8 +18,16 @@ import sys
 import time
 
 # Kalibrierknöpfe: an der echten Montage nachmessen
-Z_ABOVE = 120.0    # mm über der Arm-Basis: Anfahrhöhe über dem Werkzeug
-Z_GRAB = 20.0      # mm: Greifhöhe (Tischfläche + halbe Werkzeugdicke)
+Z_ABOVE = 120.0    # mm über der Arm-Basis: Anfahrhöhe über dem Werkzeug (nach der Einmessung: Tisch + ABOVE_TABLE)
+Z_GRAB = 20.0      # mm: Greifhöhe (nach der Einmessung: Tisch + GRAB_TABLE)
+GRAB_TABLE = 12.0  # mm über der eingemessenen Tischfläche greifen (halbe Werkzeugdicke)
+ABOVE_TABLE = 100.0  # mm über der Tischfläche anfahren
+
+
+def set_table_height(z_table_mm):
+    """Tischhöhe aus der Einmessung (real_robot: Arm einmessen) übernehmen."""
+    global Z_GRAB, Z_ABOVE
+    Z_GRAB, Z_ABOVE = z_table_mm + GRAB_TABLE, z_table_mm + ABOVE_TABLE
 GRIP_OPEN, GRIP_CLOSED = 1.57, 3.14   # rad, aus json_cmd.h ("release"/"grab")
 HANDOVER = (200.0, 0.0, 250.0)        # mm: Übergabepose, Greifer vorn oben
 SPEED = 0.25                          # wie im Firmware-Beispiel
@@ -83,6 +91,10 @@ class RoArm:
                 return True
             time.sleep(0.1)
         return False  # nicht erreichbar oder blockiert; der Aufrufer entscheidet
+
+    def torque(self, on):
+        """Motoren fest (True) oder locker (False): locker lässt sich der Arm von Hand führen."""
+        self.send(T=210, cmd=1 if on else 0)
 
     def grip(self, closed):
         self.t = GRIP_CLOSED if closed else GRIP_OPEN

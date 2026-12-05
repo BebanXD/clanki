@@ -95,6 +95,7 @@ class RealRobot:
         threading.Thread(target=self._watch_front, daemon=True).start()
         from slam import Slam
         self.slam = Slam()
+        self._goal = None  # (x, y, zeitpunkt) in der Karte, von route()
         threading.Thread(target=self._map, daemon=True).start()
 
     # --- Wahrnehmung (echt) ---
@@ -141,7 +142,12 @@ class RealRobot:
             if self.lidar.count != last:
                 last = self.lidar.count
                 try:
-                    self.slam.update(list(self.lidar.points))
+                    slam = self.slam  # /map/reset kann die Karte zwischendurch austauschen
+                    slam.update(list(self.lidar.points), person=self.person())  # Person ist keine Wand
+                    if self._goal and time.monotonic() - self._goal[2] < 1.0:
+                        slam.plan(self._goal[:2])
+                    else:
+                        slam.route = []
                 except Exception as e:
                     log(f"Karte: {e}")
             time.sleep(0.02)
@@ -149,6 +155,14 @@ class RealRobot:
     def pose(self):
         """(x, y, theta) in der Karte; Start = (0, 0, 0)."""
         return self.slam.pose
+
+    def route(self, bearing, dist):
+        """Ziel (winkel, distanz) im Roboter -> Richtung entlang des Wegs auf der Karte (A* in slam.py).
+        Geplant wird im Karten-Thread; solange noch kein Weg da ist: direkt aufs Ziel."""
+        x, y, th = self.slam.pose
+        self._goal = (x + dist * math.cos(th + bearing), y + dist * math.sin(th + bearing), time.monotonic())
+        h = self.slam.heading()
+        return bearing if h is None else h
 
     def _watch_front(self):
         try:

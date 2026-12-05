@@ -8,6 +8,7 @@ Koordinaten: Welt in m, Start = (0, 0), Blick entlang +x; Winkel gegen den Uhrze
 
   uv run slam.py test     Selbsttest im simulierten Raum
 """
+import heapq
 import math
 
 import cv2
@@ -21,6 +22,11 @@ MAX_RANGE = 8.0       # m; weiter weg ist der C1 zu ungenau für die Karte
 SEARCH_XY = 0.35      # m
 SEARCH_TH = math.radians(15)
 MIN_POINTS = 60       # weniger Punkte (z. B. abgedeckt) -> Position nicht schätzen
+PERSON_R = 0.4        # m: LiDAR-Punkte so nah an der erkannten Person kommen nicht in die Karte
+# Wegplanung
+PLAN_RES = 0.10       # m je Kachel (gröber als die Karte, sonst ist A* in Python zu langsam)
+ROBOT_R = 0.35        # m: so weit hält der geplante Weg Wände auf Abstand (halbe Roboterbreite + Luft)
+LOOKAHEAD = 0.7       # m: Richtung = Wegpunkt so weit voraus
 
 
 class Slam:
@@ -31,6 +37,7 @@ class Slam:
         self.pose = (0.0, 0.0, 0.0)
         self.path = [self.pose]
         self.scans = 0
+        self.route = []  # zuletzt geplanter Weg [(x, y)] in m
 
     # --- Umrechnung ---
     def cells(self, xy):
@@ -43,9 +50,13 @@ class Slam:
         return np.stack([pose[0] + d * np.cos(a), pose[1] + d * np.sin(a)], 1)
 
     # --- Kern ---
-    def update(self, points):
-        """Neuen Scan einordnen (Position schätzen) und in die Karte eintragen. -> Pose (x, y, theta)."""
+    def update(self, points, person=None):
+        """Neuen Scan einordnen (Position schätzen) und in die Karte eintragen. -> Pose (x, y, theta).
+        person = (winkel, distanz) im Roboter: Punkte dort sind keine Wand und bleiben draußen."""
         pts = [(a, d) for a, d in points if d < MAX_RANGE]
+        if person:
+            px, py = person[1] * math.cos(person[0]), person[1] * math.sin(person[0])
+            pts = [(a, d) for a, d in pts if math.hypot(d * math.cos(a) - px, d * math.sin(a) - py) > PERSON_R]
         if len(pts) < MIN_POINTS:
             return self.pose
         if self.scans:
@@ -99,6 +110,58 @@ class Slam:
         wall = (self.logodds > 0.5).astype(np.float32)  # ein Treffer (L_OCC) zählt schon als Wand
         self.field = cv2.GaussianBlur(wall, (0, 0), 1.5)
 
+    # --- Wegplanung ---
+    def plan(self, goal, start=None):
+        """A* auf der Karte von start (Standard: eigene Pose) zu goal (x, y in m) -> [(x, y)] oder [].
+        Wände werden um ROBOT_R aufgedickt; Unbekanntes gilt als frei (sonst plant er nie ins Neue)."""
+        start = start or self.pose[:2]
+        k = int(round(PLAN_RES / RES))
+        n = self.logodds.shape[0] // k
+        wall = (self.logodds[:n * k, :n * k] > 0.5).reshape(n, k, n, k).any(axis=(1, 3)).astype(np.uint8)
+        r = int(math.ceil(ROBOT_R / PLAN_RES))
+        blocked = cv2.dilate(wall, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1)))
+
+        def cell(p):
+            return tuple(int(np.clip(math.floor(v / PLAN_RES + n / 2), 0, n - 1)) for v in p)
+        s, g = cell(start), cell(goal)
+        # Start und Ziel selbst freiräumen: der Roboter steht oft näher als ROBOT_R an etwas, die Person auch
+        for c in (s, g):
+            cv2.circle(blocked, c, r, 0, -1)
+            blocked[c[1], c[0]] = 0
+        # ponytail: einfaches A* in Python, ~0,1 s auf dem Pi für einen Raum; bei großen Hallen Suchgebiet begrenzen
+        steps = [(dx, dy, math.hypot(dx, dy)) for dx in (-1, 0, 1) for dy in (-1, 0, 1) if dx or dy]
+        cost, came, todo = {s: 0.0}, {s: None}, [(0.0, s)]
+        while todo:
+            _, c = heapq.heappop(todo)
+            if c == g:
+                break
+            for dx, dy, d in steps:
+                nb = (c[0] + dx, c[1] + dy)
+                if not (0 <= nb[0] < n and 0 <= nb[1] < n) or blocked[nb[1], nb[0]]:
+                    continue
+                new = cost[c] + d
+                if new < cost.get(nb, 1e9):
+                    cost[nb], came[nb] = new, c
+                    heapq.heappush(todo, (new + math.dist(nb, g), nb))
+        if g not in came:
+            self.route = []
+            return []
+        path, c = [], g
+        while c:
+            path.append(((c[0] + 0.5 - n / 2) * PLAN_RES, (c[1] + 0.5 - n / 2) * PLAN_RES))
+            c = came[c]
+        self.route = path[::-1]
+        return self.route
+
+    def heading(self, route=None):
+        """Winkel im Roboter (links +) zum Wegpunkt LOOKAHEAD voraus, oder None ohne Weg."""
+        route = self.route if route is None else route
+        if not route:
+            return None
+        x, y, th = self.pose
+        p = next((q for q in route if math.dist(q, (x, y)) >= LOOKAHEAD), route[-1])
+        return math.remainder(math.atan2(p[1] - y, p[0] - x) - th, 2 * math.pi)
+
     # --- Anzeige ---
     def image(self, person=None, size=480):
         """Karte als Bild: Wände dunkel, frei hell, unbekannt grau, Weg blau, Roboter rot, Person gelb."""
@@ -110,6 +173,8 @@ class Slam:
         for a, b in zip(self.path, self.path[1:]):
             cv2.line(img, tuple(int(v) for v in self.cells(np.float32([a[:2]]))[0]),
                      tuple(int(v) for v in self.cells(np.float32([b[:2]]))[0]), (255, 120, 0), 1)
+        if len(self.route) > 1:
+            cv2.polylines(img, [self.cells(np.float32(self.route)).reshape(-1, 1, 2)], False, (0, 170, 0), 1)
         x, y, th = self.pose
         c = tuple(int(v) for v in self.cells(np.float32([[x, y]]))[0])
         tip = tuple(int(v) for v in self.cells(np.float32([[x + 0.4 * math.cos(th), y + 0.4 * math.sin(th)]]))[0])
@@ -165,9 +230,26 @@ def selftest():
     ex = math.dist(slam.pose[:2], truth[:2])
     eth = abs(math.degrees(math.remainder(slam.pose[2] - truth[2], 2 * math.pi)))
     assert ex < 0.15 and eth < 3, (slam.pose, truth, ex, eth)
+
+    # Person vor dem Roboter: ihre Punkte dürfen nicht als Wand in die Karte
+    person_world = (slam.pose[0] + math.cos(slam.pose[2]), slam.pose[1] + math.sin(slam.pose[2]))
+    legs = [(math.atan2(dy, 1.0), math.hypot(1.0, dy)) for dy in np.linspace(-0.12, 0.12, 15)]
+    hidden = [(a, d) for a, d in raycast(walls, slam.pose, rng=rng) if abs(a) > 0.13]  # Beine verdecken die Wand
+    for _ in range(20):  # Person steht 2 s da
+        slam.update(hidden + legs, person=(0.0, 1.0))
+    cx, cy = slam.cells(np.float32([person_world]))[0]
+    walls_near = (slam.logodds[cy - 4:cy + 5, cx - 4:cx + 5] > 0.5).sum()
+    assert walls_near == 0, f"Person als Wand eingetragen ({walls_near} Kacheln)"
+
+    # Weg um den Tisch (1..2 | 1..1,6) herum: gerade Linie ginge mitten durch
+    route = slam.plan((3.0, 1.3), start=(0.0, 1.3))
+    assert route, "kein Weg gefunden"
+    length = sum(math.dist(a, b) for a, b in zip(route, route[1:]))
+    assert length > 3.3, length
+    assert all(not (0.95 < x < 2.05 and 0.95 < y < 1.65) for x, y in route), "Weg durch den Tisch"
     img = slam.image(person=(0.0, 1.0))
     assert img.shape[0] > 50 and img.shape[1] > 50
-    print(f"ok  ({len(steps)} Scans, Fehler am Ende {ex * 100:.1f} cm, {eth:.1f}°)")
+    print(f"ok  ({len(steps)} Scans, Fehler am Ende {ex * 100:.1f} cm, {eth:.1f}°; Umweg um den Tisch {length:.1f} m)")
     return img
 
 

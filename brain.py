@@ -102,6 +102,8 @@ class Brain:
                     self._to("FIND_PERSON")
                     return
             bearing, dist = self.last
+            if hasattr(r, "route"):  # Karte vorhanden: um Hindernisse/Sackgassen herum planen statt direkt drauf zu
+                bearing = r.route(bearing, dist)
             if dist <= ARRIVE_AT:
                 self._drive(0, 0)
                 if p is None:
@@ -128,7 +130,7 @@ class Brain:
                 self._to("IDLE")
 
     def _steer(self, bearing, dist):
-        # ponytail: reaktiv (freier Korridor Richtung Person), A*/Nav2 erst wenn Räume mit Sackgassen dazukommen
+        # Lokal reaktiv (freier Korridor Richtung bearing); den groben Weg plant robot.route() auf der Karte
         scan = self.robot.scan()
         need = min(dist - 0.3, SLOW_FROM)
 

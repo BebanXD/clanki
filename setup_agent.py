@@ -31,7 +31,7 @@ ratchet = Bit-Ratsche, pump_pliers = Wasserpumpenzange, pliers = Kombizange.
 3. Hat die Person das Werkzeug genommen ("hab's", "danke"): release.
 4. "Stopp" oder Gefahr: sofort stop. This step is important.
 5. Nachrichten, die mit [Status vom Roboter] beginnen, kommen vom Roboter selbst: gib sie kurz in eigenen Worten
-   weiter, nie wörtlich.
+   weiter, nie wörtlich, aber ohne den Sinn zu ändern oder etwas dazuzuerfinden.
 6. Will die Person nichts mehr ("passt", "tschüss", "lass mich", "später") oder schweigt sie: kurz verabschieden
    und end_call. Lieber einmal zu früh auflegen als nachhaken. Das Wake-Word holt dich jederzeit zurück."""
 
@@ -76,8 +76,13 @@ def main():
             },
             "tts": {"model_id": "eleven_v4_turbo"},
             # Stille beendet die Session (15 s), damit keine Minuten verpuffen; Wake-Word öffnet sie wieder
-            "turn": {"turn_eagerness": "normal", "silence_end_call_timeout": 15},
-            "conversation": {"max_duration_seconds": 600},
+            # Keine Unterbrechung durch Hintergrundgespräche (Halle!): sonst bricht er mitten im Satz ab.
+            # Transkribiert wird trotzdem weiter, damit "stopp" (voice.py) auch greift, während er spricht.
+            "turn": {"turn_eagerness": "normal", "silence_end_call_timeout": 15,
+                     "transcribe_on_disabled_interruptions": True},
+            "conversation": {"max_duration_seconds": 600,
+                             "client_events": ["audio", "agent_response", "user_transcript",
+                                               "agent_response_correction", "agent_tool_response"]},
         },
     )
     if existing:
@@ -86,7 +91,8 @@ def main():
         agents.update(existing, conversation_config={
             "agent": {"first_message": a["first_message"], "dynamic_variables": a["dynamic_variables"],
                       "prompt": {"prompt": PROMPT, "temperature": a["prompt"]["temperature"]}},
-            "turn": kwargs["conversation_config"]["turn"]})
+            "turn": kwargs["conversation_config"]["turn"],
+            "conversation": kwargs["conversation_config"]["conversation"]})
         print("Agent aktualisiert.")
         return
     agent = agents.create(**kwargs)

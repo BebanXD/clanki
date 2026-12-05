@@ -278,8 +278,9 @@ def compose(robot):
     cv2.putText(img, who, (10, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 220, 255), 2)
     if CAL_STATUS["text"]:
         cv2.putText(img, CAL_STATUS["text"], (10, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 120, 255), 2)
-    for i, line in enumerate(CHAT):  # Gespräch unten links
-        cv2.putText(img, line[:60], (10, img.shape[0] - 20 - 28 * (len(CHAT) - 1 - i)),
+    chat = list(CHAT)  # Kopie: der Sprach-Thread hängt währenddessen an (deque mutated during iteration)
+    for i, line in enumerate(chat):  # Gespräch unten links
+        cv2.putText(img, line[:60], (10, img.shape[0] - 20 - 28 * (len(chat) - 1 - i)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
     draw_radar(img, scan, p)
     return img

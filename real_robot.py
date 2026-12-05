@@ -21,7 +21,7 @@ TABLE_CAM = os.environ.get("CLANKI_TABLE_CAM", "pi1")
 FRONT_HFOV = float(os.environ.get("CLANKI_FRONT_HFOV", 110 if FRONT_CAM.startswith("pi") else 70))
 CALIB_FRONT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calib_front.json")  # aus `calibrate`
 FRONT_OFFSET = 0.0  # Grad; Verdrehung Kamera gegen LiDAR (links positiv), kommt aus calib_front.json
-PERSON_STALE = 0.5   # s; ältere Personenerkennung zählt nicht
+PERSON_STALE = 0.8   # s; ältere Personenerkennung zählt nicht (bei 5 Bildern/s kommt alle 0,2 s eine)
 # Ganz nah sieht die Kamera nur noch Bauch/Beine und erkennt keine Person mehr: dann mit dem LiDAR weiterverfolgen
 TRACK_FROM = 1.5     # m: nur so nah übernimmt der LiDAR
 TRACK_STEP = 0.4     # m: so weit darf die Person zwischen zwei Abfragen springen
@@ -84,14 +84,14 @@ HAND_WAIT = 3.0     # s auf eine Hand warten, sonst Standard-Übergabepose
 HAND_ABOVE = 0.05   # m: Werkzeug so weit über der Handfläche halten (fällt beim Loslassen hinein)
 HAND_FOLLOW_MM = 30.0  # Hand so weit bewegt -> Arm fährt nach (kleiner = zappeliger)
 HAND_SMOOTH = 0.4   # Anteil der neuen Messung beim Glätten der Handposition (kleiner = ruhiger, träger)
-HAND_STALE = 0.6    # s; ältere Hand-Sichtung zählt nicht
+HAND_STALE = 0.8    # s; ältere Hand-Sichtung zählt nicht
 HAND_LIDAR_WIN = math.radians(12)  # ± um die Richtung der Hand (Kamera) bzw. Person: dort sucht der LiDAR
 HAND_LIDAR_AHEAD = 0.10  # m: so weit vor dem Körper zählt der nächste LiDAR-Punkt als hingehaltene Hand
 LIDAR_Z = CAM_IN_ARM[2] + 0.10  # m: Höhe der LiDAR-Ebene über der Arm-Basis (10 cm über der Kamera, Konrad 05.12.)
 # ponytail: LiDAR waagerecht an der Stelle der Vorderkamera angenommen; sonst eigene Position eintragen
 GRIP_CHECK = 0.5    # s: so oft prüfen, ob der Greifer das Werkzeug noch hält
 SLAM_HZ = 4.0       # Karten-Updates je Sekunde (jeder Scan = ~10/s fraß ein Viertel der CPU)
-FRONT_FPS = 10.0    # Personen-/Handerkennung je Sekunde (die Kamera liefert bis zu 30)
+FRONT_FPS = 5.0     # Personen-/Handerkennung je Sekunde (die Kamera liefert bis zu 30; 5 reicht fürs Folgen)
 TABLE_SECONDS = 0.0  # so lange "fährt" der Tisch; 0, solange es keinen Hubtisch gibt (dann echte Rückmeldung)
 CORRECT_MAX = 0.04  # m: größte Korrektur aus dem Nachmessen per Kamera (sonst Fehlmessung)
 PICK_CHECK_M = 0.03  # liegt das Werkzeug nach dem Greifen noch so nah an der alten Stelle: daneben gegriffen

@@ -711,6 +711,7 @@ CSS = """
 nav{padding-inline:1rem;border-bottom:1px solid var(--pico-muted-border-color);flex-wrap:wrap}
 nav ul{flex-wrap:wrap}
 nav a{white-space:nowrap}
+.stop{background:#c62828;border-color:#c62828;color:#fff;font-weight:700;padding:.35rem 1.1rem;margin:0}
 nav strong{font-size:1.2rem}
 main{padding-block:1rem}
 .cams{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:1rem}
@@ -735,7 +736,9 @@ def html(title, body, here=""):
     return f"""<!doctype html><html lang=de data-theme=dark><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>{title} · Clanki</title>
 <link rel=stylesheet href="/pico.css"><style>{CSS}</style>
-<nav class=container-fluid><ul><li><strong>Clanki</strong></li></ul><ul>{nav}</ul></nav>
+<nav class=container-fluid><ul><li><strong>Clanki</strong></li></ul><ul>{nav}
+<li><button class=stop onclick="fetch('/stop',{{method:'POST'}}).then(r=>r.text()).then(t=>this.textContent=t)"
+>Stopp</button></li></ul></nav>
 <main class=container-fluid>{body}</main>"""
 
 
@@ -906,7 +909,7 @@ PAGE = html("Stream", """<div class=cams>
 <small class=hint>25 s in 1,5–3 m Abstand quer vor dem Roboter gehen, sonst niemand im Bild</small></div>""", here="/")
 
 
-def serve(robot, port, wake=None):
+def serve(robot, port, wake=None, stop=None):
     """MJPEG-Stream von compose() unter http://<pi>:port/ (im Browser öffnen)."""
     import cv2
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -978,6 +981,9 @@ def serve(robot, port, wake=None):
                 with open(os.path.join(WEB, "pico.min.css"), "rb") as f:
                     self.wfile.write(f.read())
                 return
+            if self.path == "/stop":  # Stopp-Knopf (auch per GET, z. B. als Lesezeichen)
+                self._stop()
+                return
             if self.path == "/wake" and wake:  # wie das Wake-Word, für laute Umgebungen
                 wake()
                 self.send_response(303)
@@ -1036,7 +1042,21 @@ def serve(robot, port, wake=None):
             finally:
                 robot.table_watchers -= view is compose_table
 
+        def _stop(self):
+            """Stopp aus dem Browser: wie das gesprochene "stopp" - Räder aus, Auftrag abbrechen."""
+            robot.drive(0, 0)
+            if stop:
+                stop()
+            log("Stopp aus dem Browser")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write("Gestoppt".encode())
+
         def do_POST(self):
+            if self.path == "/stop":
+                self._stop()
+                return
             from urllib.parse import parse_qs
             form = {k: v[0] for k, v in parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode()).items()}
             msg = teach_save(robot, form) if self.path == "/teach" else "?"

@@ -52,7 +52,7 @@ def main():
     if "--http" in sys.argv:
         i = sys.argv.index("--http")
         port = int(sys.argv[i + 1]) if i + 1 < len(sys.argv) and sys.argv[i + 1].isdigit() else 8080
-        serve(robot, port, wake=voice.wake if voice else None)
+        serve(robot, port, wake=voice.wake if voice else None, stop=brain.stop)
     print(f"LiDAR: Modell {robot.lidar.info['model']}, {robot.lidar.health}. Tippe 'help'.", flush=True)
 
     def read_input():

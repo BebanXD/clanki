@@ -4,6 +4,7 @@ Env (aus .env im Projektordner): ELEVENLABS_API_KEY, ELEVENLABS_AGENT_ID, option
 """
 import os
 import threading
+import time
 
 import numpy as np
 import openwakeword
@@ -78,19 +79,24 @@ class Voice:
 
     def _loop(self):
         while True:
-            self._wait_for_wake()
-            self.log("Clanki hört zu …")
-            self.conv = Conversation(
-                self.client, self.agent_id, requires_auth=True,
-                audio_interface=DefaultAudioInterface(),
-                client_tools=self._tools(),
-                callback_agent_response=lambda r: self.log(f"Clanki: {r}"),
-                callback_user_transcript=self._heard,
-            )
-            self.conv.start_session()
-            self.conv.wait_for_session_end()
-            self.conv = None
-            self.log("Session beendet, warte auf Wake-Word.")
+            try:
+                self._wait_for_wake()
+                self.log("Clanki hört zu …")
+                self.conv = Conversation(
+                    self.client, self.agent_id, requires_auth=True,
+                    audio_interface=DefaultAudioInterface(),
+                    client_tools=self._tools(),
+                    callback_agent_response=lambda r: self.log(f"Clanki: {r}"),
+                    callback_user_transcript=self._heard,
+                )
+                self.conv.start_session()
+                self.conv.wait_for_session_end()
+                self.log("Session beendet, warte auf Wake-Word.")
+            except Exception as e:  # Mikro kurz belegt, Netz weg …: nicht still sterben, gleich nochmal
+                self.log(f"Sprache gestört, neuer Versuch: {e}")
+                time.sleep(2)
+            finally:
+                self.conv = None
 
     def _wait_for_wake(self):
         pa = pyaudio.PyAudio()

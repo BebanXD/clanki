@@ -195,6 +195,8 @@ def compose(robot):
         img = np.zeros((480, 640, 3), np.uint8)
     who = f"Person {math.degrees(p[0]):+4.0f} Grad in {p[1]:.2f} m" if p else "keine Person"
     cv2.putText(img, who, (10, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 220, 255), 2)
+    if CAL_STATUS["text"]:
+        cv2.putText(img, CAL_STATUS["text"], (10, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 120, 255), 2)
     draw_radar(img, scan, p)
     return img
 
@@ -220,12 +222,13 @@ def compose_table(robot):
     return img
 
 
-PAGE = b"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">
+PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">
 <title>Clanki</title><body style="margin:0;background:#111;color:#ddd;font-family:sans-serif">
 <div style="display:flex;flex-wrap:wrap;gap:8px;padding:8px">
 <figure style="margin:0;flex:1 1 480px"><figcaption>Vorn</figcaption><img src="/front" style="width:100%"></figure>
 <figure style="margin:0;flex:1 1 480px"><figcaption>Tisch</figcaption><img src="/table" style="width:100%"></figure>
-</div>"""
+</div><p style="padding:0 8px"><a href="/calibrate" style="color:#f8f">Kalibrierung starten</a>
+(25 s in 1,5–3 m Abstand quer vor dem Roboter gehen, sonst niemand im Bild)</p>"""
 
 
 def serve(robot, port):
@@ -235,12 +238,20 @@ def serve(robot, port):
 
     class Stream(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path == "/calibrate":  # Kalibrierung im laufenden Stream starten
+                if not CAL_STATUS["text"].startswith("Kalibrierung: noch"):
+                    CAL_STATUS["text"] = "Kalibrierung startet"
+                    threading.Thread(target=calibrate, args=(robot,), daemon=True).start()
+                self.send_response(303)
+                self.send_header("Location", "/")
+                self.end_headers()
+                return
             view = {"/front": compose, "/table": compose_table}.get(self.path)
             if view is None:  # Übersichtsseite mit beiden Bildern
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.end_headers()
-                self.wfile.write(PAGE)
+                self.wfile.write(PAGE.encode())
                 return
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
@@ -323,10 +334,17 @@ def fit_front(samples):
     return 2 * k, my - k * mx, ks[n // 2]
 
 
-def calibrate(seconds=25):
-    """Person läuft in 1,5–3 m quer vor dem Roboter: misst Sichtfeld, Verdrehung Kamera/LiDAR und Abstandsfaktor."""
+CAL_STATUS = {"text": ""}  # für die Einblendung im Stream
+
+
+def calibrate(robot=None, seconds=25):
+    """Person läuft in 1,5–3 m quer vor dem Roboter: misst Sichtfeld, Verdrehung Kamera/LiDAR und Abstandsfaktor.
+    Mit robot läuft es im laufenden Stream (Ergebnis gilt sofort), sonst eigenständig."""
+    global FRONT_HFOV, FRONT_OFFSET
     import json
-    robot, samples, end = RealRobot(), [], time.monotonic() + seconds
+    import vision
+    own = robot is None
+    robot, samples, end = robot or RealRobot(), [], time.monotonic() + seconds
     print(f"{seconds} s: in 1,5–3 m Abstand langsam von ganz links nach ganz rechts gehen (gern auch zurück), "
           "sonst niemand im Bild.", flush=True)
     while time.monotonic() < end:
@@ -347,15 +365,20 @@ def calibrate(seconds=25):
         if m:
             samples.append((float(x), float((y2 - y1) / h), *m))
             print(f"  Bild {x:+.2f}  LiDAR {math.degrees(m[0]):+5.1f}° {m[1]:.2f} m", flush=True)
-    robot.stop()
+        CAL_STATUS["text"] = f"Kalibrierung: noch {end - time.monotonic():.0f} s, {len(samples)} Messungen"
+    if own:
+        robot.stop()
     fit = fit_front(samples)
     if not fit:
-        print(f"Zu wenige Messungen ({len(samples)}) oder zu wenig Seitenweg, nochmal.", flush=True)
+        CAL_STATUS["text"] = f"Kalibrierung: zu wenig Messungen ({len(samples)}), nochmal"
+        print(CAL_STATUS["text"], flush=True)
         return
-    hfov, offset, person_k = map(float, fit)  # Hailo liefert NumPy-Zahlen, die json nicht schreibt
-    json.dump({"hfov": hfov, "offset": offset, "person_k": person_k}, open(CALIB_FRONT, "w"), indent=1)
-    print(f"Sichtfeld {hfov:.0f}°, Verdrehung {offset:+.1f}°, Abstandsfaktor {person_k:.2f} "
-          f"({len(samples)} Messungen) -> {CALIB_FRONT}", flush=True)
+    FRONT_HFOV, FRONT_OFFSET, vision.PERSON_K = map(float, fit)  # Hailo liefert NumPy-Zahlen, json will float
+    vision.CAM_HFOV = math.radians(FRONT_HFOV)
+    json.dump({"hfov": FRONT_HFOV, "offset": FRONT_OFFSET, "person_k": vision.PERSON_K}, open(CALIB_FRONT, "w"), indent=1)
+    CAL_STATUS["text"] = (f"Kalibriert: Sichtfeld {FRONT_HFOV:.0f} Grad, Verdrehung {FRONT_OFFSET:+.1f} Grad, "
+                          f"Abstandsfaktor {vision.PERSON_K:.2f} ({len(samples)} Messungen)")
+    print(CAL_STATUS["text"], flush=True)
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["calibrate"]:

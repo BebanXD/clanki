@@ -652,6 +652,15 @@ class RealRobot:
             if not self._arm_lock.acquire(blocking=False):
                 raise ValueError("Der Arm führt gerade einen anderen Befehl aus.")
 
+    def arm_light_state(self):
+        arm = self.arm_dev
+        return {"available": arm is not None, "enabled": arm.arm_light_enabled if arm is not None else None}
+
+    def set_arm_light(self, enabled: bool):
+        if self.arm_dev is None:
+            raise RuntimeError("Kein RoArm angeschlossen.")
+        self.arm_dev.set_arm_light(enabled)
+
     def operator_grip(self, closed):
         """Nur die Greiferbacke bewegen. Erfolg erfordert die Winkelrückmeldung des Arms."""
         import roarm
@@ -1424,6 +1433,11 @@ loslassen hält an. Ein Fahrbefehl bricht einen laufenden Auftrag ab.</p></hgrou
 <span></span><button data-v=-1 data-w=0 aria-label="rückwärts">▼</button><span></span></div>
 <label>Tempo <output id=sv>0.15</output> m/s<input id=speed type=range min=0.05 max=0.3 step=0.05 value=0.15
 oninput="sv.value=this.value"></label>
+<fieldset id=arm-light><legend>Armbeleuchtung</legend>
+<div class=actions><button type=button data-light=on disabled>Licht ein</button>
+<button type=button data-light=off class=secondary disabled>Licht aus</button>
+<button type=button id=light-refresh class="secondary outline">Status aktualisieren</button></div>
+<small id=light-status role=status>Lichtstatus wird geladen …</small></fieldset>
 <h4>Aufträge</h4><div class=actions>{tools}</div>
 <div class=actions><button data-cmd="come">Komm her</button><button data-cmd="grip">Greifen</button>
 <button data-cmd="release">Loslassen</button><button data-cmd="fistbump">Fistbump anbieten</button>
@@ -1454,6 +1468,35 @@ addEventListener("blur", stopDrive);
 document.querySelectorAll("[data-cmd]").forEach(b => b.addEventListener("click", () =>
   fetch("/cmd", {{method: "POST", body: b.dataset.cmd}}).then(r => r.text()).then(t => msg.textContent = t)));
 const armStatus = document.getElementById("arm-status");
+const lightButtons = document.querySelectorAll("#arm-light [data-light]");
+const lightRefresh = document.getElementById("light-refresh");
+const lightStatus = document.getElementById("light-status");
+async function armLight(enabled) {{
+  if (lightRefresh.disabled) return;
+  const write = typeof enabled === "boolean";
+  lightRefresh.disabled = true;
+  lightButtons.forEach(b => b.disabled = true);
+  lightStatus.textContent = write ? "Lichtbefehl wird gesendet …" : "Lichtstatus wird geladen …";
+  try {{
+    const options = {{cache: "no-store", signal: AbortSignal.timeout(10000)}};
+    if (write) Object.assign(options, {{method: "POST", headers: {{"Content-Type": "application/json"}},
+                                      body: JSON.stringify({{enabled}})}});
+    const response = await fetch("/arm/light", options);
+    const state = await response.json();
+    if (!response.ok) throw new Error(state.error || "Serverfehler " + response.status);
+    if (typeof state.available !== "boolean" || (state.enabled !== null && typeof state.enabled !== "boolean"))
+      throw new Error("Ungültige Antwort vom Roboter.");
+    lightButtons.forEach(b => b.disabled = !state.available);
+    if (!state.available) lightStatus.textContent = "Armbeleuchtung nicht verfügbar.";
+    else if (state.enabled === null) lightStatus.textContent = "Lichtstatus unbekannt.";
+    else lightStatus.textContent = state.enabled ? "Zuletzt wurde „Licht ein“ gesendet." : "Zuletzt wurde „Licht aus“ gesendet.";
+  }} catch (error) {{
+    lightStatus.textContent = (write ? "Lichtbefehl nicht bestätigt. " : "Lichtstatus nicht verfügbar. ") + error.message;
+  }} finally {{ lightRefresh.disabled = false; }}
+}}
+lightButtons.forEach(b => b.addEventListener("click", () => armLight(b.dataset.light === "on")));
+lightRefresh.addEventListener("click", () => armLight());
+armLight();
 async function showArmStatus() {{
   try {{
     const r = await fetch("/operator-status", {{cache: "no-store"}});
@@ -1484,17 +1527,35 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, *, host="
             self.end_headers()
             self.wfile.write(data)
 
+        def _json_object(self, limit):
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= limit:
+                raise ValueError("Größe der Anfrage ungültig.")
+            payload = json.loads(self.rfile.read(size))
+            if not isinstance(payload, dict):
+                raise ValueError("Ein JSON-Objekt wird erwartet.")
+            return payload
+
+        def _arm_light(self, post=False):
+            try:
+                if post:
+                    payload = self._json_object(1024)
+                    if set(payload) != {"enabled"} or type(payload["enabled"]) is not bool:
+                        raise ValueError("Für enabled wird true oder false erwartet.")
+                    robot.set_arm_light(payload["enabled"])
+                result, status = robot.arm_light_state(), 200
+            except ValueError as exc:
+                result, status = {"error": str(exc)}, 400
+            except (OSError, RuntimeError) as exc:
+                result, status = {"error": str(exc)}, 503
+            self._body(json.dumps(result).encode(), "application/json; charset=utf-8", status)
+
         def _calibration(self, path, post=False):
             try:
                 payload = None
                 if post:
-                    size = int(self.headers.get("Content-Length", "0"))
                     limit = 1024 * 1024 if path == "/armcal/workspace" else 65536
-                    if not 0 < size <= limit:
-                        raise ValueError("Größe des Kalibrierentwurfs ungültig.")
-                    payload = json.loads(self.rfile.read(size))
-                    if not isinstance(payload, dict):
-                        raise ValueError("Ein JSON-Objekt mit den Kalibrierdaten wird erwartet.")
+                    payload = self._json_object(limit)
                 if path == "/armcal/raw.jpg":
                     frame = robot.table_raw_frame()
                     if frame is None:
@@ -1516,6 +1577,9 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, *, host="
         def do_GET(self):
             from urllib.parse import parse_qs, urlparse
             url = urlparse(self.path)
+            if url.path == "/arm/light":
+                self._arm_light()
+                return
             if url.path == "/operator-status":
                 status = command("armstatus") if command else "Ablaufsteuerung nicht verbunden."
                 self._body(status.encode(), "text/plain; charset=utf-8")
@@ -1660,6 +1724,9 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, *, host="
             self.wfile.write("Gestoppt".encode())
 
         def do_POST(self):
+            if self.path.partition("?")[0] == "/arm/light":
+                self._arm_light(post=True)
+                return
             if self.path in ("/armcal/preview", "/armcal/save", "/armcal/control", "/armcal/workspace"):
                 self._calibration(self.path, post=True)
                 return

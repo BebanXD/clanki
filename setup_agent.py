@@ -40,18 +40,22 @@ ratchet = Bit-Ratsche, pump_pliers = Wasserpumpenzange, pliers = Kombizange.
 7. Richtest du den Tisch auf, nutze align_all. Prüfst du ein bestimmtes Werkzeug und richtest es bei Bedarf
    auf dem Tisch aus, nutze check_tool. Die Werkzeuge bleiben liegen.
 8. Nennt die Person eine zulässige Abweichung, übergib sie bei align_all, check_tool oder bring_tool als
-   tolerance_deg in Grad. Ohne Gradangabe lässt du diesen Parameter weg."""
+   tolerance_deg in Grad. Ohne Gradangabe lässt du diesen Parameter weg.
+9. Zum Ein- oder Ausschalten des Lichts am Greifarm nutze set_arm_light. Setze enabled zum
+   Einschalten auf true und zum Ausschalten auf false."""
 
 
 VOICE_ID = "lzDxUN3dLV33trpJXejv"  # "Clänki weinerlich" (ElevenLabs Voice Design, 05.12.)
 
 
-def client_tool(name, description, param=None, param_description=None, values=None, *, tolerance=False):
+def client_tool(name, description, param=None, param_description=None, values=None, *, tolerance=False, param_type="string"):
     tool = {"type": "client", "name": name, "description": description,
             "expects_response": True, "response_timeout_secs": 10}
     properties = {}
     if param:
-        properties[param] = {"type": "string", "description": param_description, "enum": values}
+        properties[param] = {"type": param_type, "description": param_description}
+        if values is not None:
+            properties[param]["enum"] = values
     if tolerance:
         properties["tolerance_deg"] = {
             "type": "number",
@@ -72,15 +76,17 @@ TOOL_DEFS = [
     client_tool("come_here", "Fährt zur Person, die spricht."),
     client_tool("set_table", "Fährt den Tisch auf eine Höhe.",
                 "level", "low = unten, grab = Greifhöhe, handover = Übergabehöhe", TABLE_LEVELS),
+    client_tool("set_arm_light", "Schaltet die Armlampe am Greifer ein oder aus.",
+                "enabled", "true zum Einschalten, false zum Ausschalten", param_type="boolean"),
     client_tool("release", "Greifer öffnen, nachdem die Person das Werkzeug genommen hat."),
     client_tool("stop", "Sofort anhalten."),
     client_tool("what_do_you_see", "Sagt, welche Werkzeuge auf dem Tisch liegen und ob vorne eine Person steht."),
 ]
 
 
-def alignment_tool_settings(api, prompt):
-    """Ergänzt nur die drei Ausrichtwerkzeuge dieses Agenten. Andere Tool-IDs bleiben zugeordnet."""
-    definitions = {d["name"]: d for d in TOOL_DEFS if d["name"] in ("bring_tool", "check_tool", "align_all")}
+def agent_tool_settings(api, prompt):
+    """Aktualisiert Ausricht- und Lichtwerkzeuge dieses Agenten und erhält seine übrigen Tools."""
+    definitions = {d["name"]: d for d in TOOL_DEFS if d["name"] in ("bring_tool", "check_tool", "align_all", "set_arm_light")}
     if not prompt.tool_ids:
         # Ältere Agenten können Inline-Tools statt gespeicherter Tool-IDs haben.
         inline = [tool.model_dump(exclude_none=True) for tool in (prompt.tools or [])]
@@ -90,9 +96,17 @@ def alignment_tool_settings(api, prompt):
     for tool_id in prompt.tool_ids:
         config = api.tools.get(tool_id).tool_config
         definition = definitions.pop(config.name, None)
-        if definition and "tolerance_deg" not in (getattr(config.parameters, "properties", None) or {}):
-            # Eigene Version an diesen Agenten hängen; andere Agenten können die alte ID weiter benutzen.
-            tool_id = api.tools.create(request={"tool_config": definition}).id
+        if definition:
+            params = getattr(config, "parameters", None)
+            properties = getattr(params, "properties", None) or {}
+            if config.name == "set_arm_light":
+                current = (config.type == "client" and getattr(properties.get("enabled"), "type", None) == "boolean"
+                           and set(params.required or []) == {"enabled"})
+            else:
+                current = "tolerance_deg" in properties
+            if not current:
+                # Eigene Version an diesen Agenten hängen; andere Agenten können die alte ID weiter benutzen.
+                tool_id = api.tools.create(request={"tool_config": definition}).id
         ids.append(tool_id)
     for definition in definitions.values():
         ids.append(api.tools.create(request={"tool_config": definition}).id)
@@ -133,7 +147,7 @@ def main():
     )
     if existing:
         current = agents.get(existing).conversation_config.agent.prompt
-        tool_settings = alignment_tool_settings(api, current)
+        tool_settings = agent_tool_settings(api, current)
         a = kwargs["conversation_config"]["agent"]
         agents.update(existing, conversation_config={
             "agent": {"first_message": a["first_message"], "dynamic_variables": a["dynamic_variables"],

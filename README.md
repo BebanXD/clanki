@@ -130,6 +130,8 @@ Die Grenzen der Quader werden beim Laden oder Speichern einmal aus den Messpunkt
 
 Unter **Fahren** schließt **Greifen** die Backen an Ort und Stelle. **Loslassen** öffnet einen manuell geschlossenen Greifer wieder. Für **Fistbump anbieten** den leeren Greifer zunächst mit freien Backen schließen und der Kamera die Hand zeigen. Bei der Meldung **Fistbump bereit** kann die Person den stillstehenden Greifer antippen. Stopp, Handverlust oder Zeitablauf beenden das Angebot. Die Simulation zeigt zusätzlich eine kurze Annäherung mit Abstand.
 
+Die **Armlampe** lässt sich unter **Fahren**, in der Clanki-Konsole mit `light on` und `light off` oder per Sprache („Schalte die Armlampe ein“) bedienen. Das Sprachtool heißt `set_arm_light` und erwartet den booleschen Parameter `enabled`. Das Panel zeigt den letzten über USB gesendeten Schaltbefehl. Nach dem Start ist der Zustand unbekannt. Die LED am RoArm-M2-S wird mit dem Firmwarebefehl T114 geschaltet. [Waveshare-Dokumentation](https://www.waveshare.com/wiki/RoArm-M2-S_Python_Serial_Communication_Control)
+
 Webcam eines anderen Rechners übers Netz schicken (Empfänger: `--cam 'udp://[::]:5000?overrun_nonfatal=1&fifo_size=500000'`):
 
 ```

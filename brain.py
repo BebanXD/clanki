@@ -4,7 +4,7 @@ Erst zur Person fahren, erst dort greifen und reichen: unterwegs hält der Arm n
 gegeben wird nur, wenn die Person wirklich da ist.
 
 `tick(dt)` läuft in der Hauptschleife. Befehle kommen aus anderen Threads
-(Voice) über die Methoden unten; die werfen nur in eine Queue.
+(Voice) über die Methoden unten. Bewegungsaufträge laufen über eine Queue.
 """
 import math
 import queue
@@ -127,6 +127,13 @@ class Brain:
             return f"Unbekannte Höhe. Möglich: {', '.join(TABLE_LEVELS)}."
         self.q.put(("table", level))
         return "Okay."
+
+    def set_arm_light(self, enabled):
+        try:
+            self.robot.set_arm_light(enabled)
+        except (ValueError, RuntimeError, OSError) as exc:
+            return f"Armlampe konnte nicht geschaltet werden. {exc}"
+        return "Einschaltbefehl für die Armlampe gesendet." if enabled else "Ausschaltbefehl für die Armlampe gesendet."
 
     def release(self):
         if self.state == "FISTBUMP" or self.robot.arm == "blocked" or (

@@ -42,6 +42,8 @@ class Robot(Protocol):
     def arm_nudge(self, name: str, nudge: Nudge) -> bool: ...  # angenommen, Abschluss über busy()
     def cancel_nudge(self) -> None: ...
     def table(self, level: str) -> None: ...  # einer von TABLE_LEVELS
+    def set_arm_light(self, enabled: bool) -> None: ...
+    def arm_light_state(self) -> dict[str, bool | None]: ...  # verfügbar und zuletzt gesendeter Schaltzustand
     def arm_pick(self, name: str, x: float, y: float) -> bool | None: ...  # False bei veralteter Greiffreigabe
     def arm_handover(self) -> None: ...
     def arm_release(self) -> None: ...  # Greifer auf, Arm zurück in Ruhepose
@@ -82,6 +84,7 @@ class FakeRobot:
         self.holding = None
         self._busy_until = 0.0
         self.manual_grip = False
+        self._arm_light_enabled = None
         self.gripper_mm = (260.0, 0.0, 150.0)
         self._fist_stroke = None
 
@@ -125,6 +128,14 @@ class FakeRobot:
         assert level in TABLE_LEVELS, level
         self.level = level
         self._hold(2.0)
+
+    def set_arm_light(self, enabled: bool) -> None:
+        if not isinstance(enabled, bool):
+            raise ValueError("Für die Armlampe muss enabled true oder false sein.")
+        self._arm_light_enabled = enabled
+
+    def arm_light_state(self):
+        return {"available": True, "enabled": self._arm_light_enabled}
 
     def arm_pick(self, name, x, y):
         if self.arm != "home" or self.holding is not None or self.manual_grip:

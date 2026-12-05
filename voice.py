@@ -108,6 +108,7 @@ class Voice:
         t.register("align_all", lambda p: b.align_all(p.get("tolerance_deg", DEFAULT_TOLERANCE_DEG)))
         t.register("come_here", lambda p: b.come())
         t.register("set_table", lambda p: b.set_table(p.get("level", "")))
+        t.register("set_arm_light", lambda p: b.set_arm_light(p.get("enabled")))
         t.register("release", lambda p: b.release())
         t.register("stop", lambda p: b.stop())
         t.register("what_do_you_see", lambda p: b.describe())

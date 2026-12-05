@@ -22,6 +22,8 @@ WAKEWORD = os.environ.get("CLANKI_WAKEWORD") or (_OWN if os.path.exists(_OWN) el
     os.path.dirname(openwakeword.__file__), "resources/models/hey_jarvis_v0.1.onnx"))
 THRESHOLD = 0.4  # Kalibrierknopf: 0.3 wenn echte Stimmen überhört werden (Test: 0 Fehlauslöser bis 0.3)
 STOP_WORDS = ("stopp", "stop", "halt")
+# Bei der Übergabe sofort loslassen, ohne Umweg übers Sprachmodell
+RELEASE = re.compile(r"\b(lass los|loslassen|los lassen|hab's|hab es|hab ich|hab sie|hab ihn|nimm weg|kannst loslassen)\b")
 # Wegschicken ohne Umweg übers Sprachmodell: Session sofort zu. Dazu kurze Danksagungen ("Danke Clanki"),
 # aber nicht "Danke, bring mir noch …".
 DISMISS = re.compile(r"\b(tschüss|tschüs|tschau|ciao|bye|das war'?s|das wär'?s|passt schon|schon gut|nichts mehr|"
@@ -114,6 +116,8 @@ class Voice:
         # Das Mikro hängt oft Hintergrundgespräche davor: nur der letzte Satz zählt
         last = ([s for s in re.split(r"[.!?…]+", low) if s.strip()] or [""])[-1]
         thanks = re.search(r"\b(danke|dankeschön|merci)\b", last) and len(last.split()) <= 4
+        if self.brain.state == "HANDOVER" and RELEASE.search(last):
+            self.brain.release()
         if DISMISS.search(last) or thanks:
             if self.brain.state == "HANDOVER" and "danke" in low:
                 self.brain.release()  # "Danke" bei der Übergabe: hat das Werkzeug
@@ -193,4 +197,7 @@ if __name__ == "__main__":
     brain.state = "HANDOVER"
     Voice._heard(v, "Danke, tschüss")
     assert brain.q.queue[-1] == ("release", None)
+    brain.q.queue.clear()
+    Voice._heard(v, "Okay, lass los")
+    assert brain.q.queue[-1] == ("release", None), "loslassen auf Befehl"
     print("ok")

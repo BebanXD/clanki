@@ -25,6 +25,7 @@ ZONE_INSET = 15     # px; so weit wird ihr Rand eingezogen (Kante und Schatten z
 GRASP_MIN_SIM = 0.5  # angelernte Greifstelle muss mindestens so ähnlich sein, sonst Formregel (vision.grasp)
 GRASP_NEG_W = 1.0    # Abzug für Ähnlichkeit zu Stellen, an denen ein Griff schon schiefging
 GRASP_DIST_W = 0.5   # nur Fehlgriffe bekannt: nahe an der Formregel bleiben (Abzug je Werkzeuglänge Abstand)
+NONE = "_kein"       # Vorlagen für "kein Werkzeug" (beim Anlernen ignoriert): ähnliche Teile gelten nicht als Werkzeug
 MAX_REFS = 40        # Vorlagen je Werkzeug (automatisch gelernte kommen dazu, älteste fliegen raus)
 PATCH = 14           # DINOv2-Bildstück in px (224/14 = 16 x 16 Stücke je Ausschnitt)
 
@@ -153,7 +154,7 @@ class ToolFinder:
             if self.refs is not None:
                 sims = np.maximum(feats[i] @ self.refs["feats"].T, feats[i + len(crops)] @ self.refs["feats"].T)
                 j = int(sims.argmax())
-                if sims[j] >= MIN_SIM:
+                if sims[j] >= MIN_SIM and self.refs["names"][j] != NONE:
                     name, sim = str(self.refs["names"][j]), float(sims[j])
             poly = c[:, 0, :].astype(np.float32)
             x, y, w, h = cv2.boundingRect(c)

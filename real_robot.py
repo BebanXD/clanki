@@ -62,6 +62,14 @@ def load_front_calib():
             f"Abstandsfaktor {vision.PERSON_K:.2f}")
 
 
+# Übergabe an die Hand (Vorderkamera, Pose-Modell). Kalibrierknöpfe – an der echten Montage nachmessen:
+CAM_IN_ARM = (0.0, 0.0, 0.10)  # m: Vorderkamera relativ zur Arm-Basis (x vorn, y links, z hoch)
+ARM_YAW = 0.0       # Grad: Arm-x-Achse gegen Roboter-vorn (links positiv)
+HAND_AHEAD = 0.25   # m: so weit hält man die Hand vor den Körper (LiDAR misst den Körper)
+REACH = (0.15, 0.40)  # m: waagerechte Reichweite des Arms mit Werkzeug
+HAND_Z = (0.00, 0.30)  # m: Höhe über der Arm-Basis, in der übergeben wird
+HAND_WAIT = 3.0     # s auf eine Hand warten, sonst Standard-Übergabepose
+HAND_STALE = 0.6    # s; ältere Hand-Sichtung zählt nicht
 TABLE_SECONDS = 0.0  # so lange "fährt" der Tisch; 0, solange es keinen Hubtisch gibt (dann echte Rückmeldung)
 PICK_CHECK_M = 0.03  # liegt das Werkzeug nach dem Greifen noch so nah an der alten Stelle: daneben gegriffen
 GRASPLOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grasplog")  # jeder Greifversuch: Bilder + Daten
@@ -106,6 +114,7 @@ class RealRobot:
         self._busy_until = 0.0
         self._person, self._person_stamp = None, 0.0
         self._track = None  # (winkel, distanz) zuletzt, für die LiDAR-Verfolgung aus der Nähe
+        self._hand = None  # ((x, y) Pixel, (h, w) Bild, zeitpunkt) der ausgestreckten Hand (Vorderkamera)
         self._front = self._table = None
         self._table_lock = threading.Lock()
         self._detect_lock = threading.Lock()
@@ -221,6 +230,9 @@ class RealRobot:
             p = v.person(dets, frame.shape)
             if p:
                 self._person, self._person_stamp = p, time.monotonic()
+            hd = vision.main_hand(dets)
+            if hd:
+                self._hand = (hd, frame.shape[:2], time.monotonic())
 
     # --- Aktoren (Platzhalter) ---
     # ponytail: Fahrbasis, Tisch und RoArm-M2 fehlen noch; hier deren Ansteuerung einsetzen
@@ -311,10 +323,44 @@ class RealRobot:
         except Exception as e:
             log(f"Lernen aus Griff fehlgeschlagen: {e}")
 
+    def hand_target(self):
+        """Ausgestreckte Hand (Vorderkamera, gerade gesehen) -> Übergabepunkt (x, y, z) in mm im Arm-System, oder
+        None. Richtung aus dem Bild (wie bei der Person, kalibriert), Abstand vom LiDAR (Person) minus HAND_AHEAD;
+        Ergebnis in die Reichweite des Arms geklemmt."""
+        if not self._hand or time.monotonic() - self._hand[2] > HAND_STALE:
+            return None
+        (px, py), (h, w), _ = self._hand
+        hfov = math.radians(FRONT_HFOV)
+        bearing = -(px - w / 2) / (w / 2) * hfov / 2 + math.radians(FRONT_OFFSET)
+        elev = -(py - h / 2) / (h / 2) * hfov * h / w / 2
+        p = self.person()
+        d = max((p[1] if p else 0.8) - HAND_AHEAD, 0.2)
+        # Kamera-System (x vorn, y links, z hoch) -> Arm-System: Kamera sitzt bei CAM_IN_ARM, Arm um ARM_YAW gedreht
+        cx = CAM_IN_ARM[0] + d * math.cos(bearing)
+        cy = CAM_IN_ARM[1] + d * math.sin(bearing)
+        cz = CAM_IN_ARM[2] + d * math.tan(elev)
+        yaw = math.radians(ARM_YAW)
+        x, y = cx * math.cos(yaw) + cy * math.sin(yaw), -cx * math.sin(yaw) + cy * math.cos(yaw)
+        r = math.hypot(x, y)
+        k = min(max(r, REACH[0]), REACH[1]) / r if r else 0
+        return x * k * 1000, y * k * 1000, min(max(cz, HAND_Z[0]), HAND_Z[1]) * 1000
+
     def arm_handover(self):
         log("Arm reicht rüber")
         self.arm = "handover"
-        self._arm_job(lambda a: a.handover(), 1.5)
+
+        def job(a):
+            end = time.monotonic() + HAND_WAIT
+            while (t := self.hand_target()) is None and time.monotonic() < end:
+                time.sleep(0.1)  # kurz auf eine ausgestreckte Hand warten
+            if t:
+                log(f"Hand gesehen: reiche nach x {t[0]:.0f}, y {t[1]:.0f}, z {t[2]:.0f} mm")
+                a.move(*t, spd=roarm.SPEED_CARRY)
+            else:
+                log("Keine Hand gesehen: Standard-Übergabepose")
+                a.handover()
+        import roarm
+        self._arm_job(job, 1.5)
 
     def arm_release(self):
         log("Greifer auf, Arm in Ruhepose")
@@ -614,12 +660,13 @@ def teach_snapshot(robot):
 def teach_page():
     rows = "".join(
         f'<label>Teil {i + 1} <small class=hint>(erkannt: {d["name"]}, {d["conf"]:.2f})</small>'
-        f'<select name="{i}"><option value="">ignorieren</option>'
+        f'<select name="{i}"><option value="">ignorieren</option><option value="-">überspringen</option>'
         + "".join(f'<option{" selected" if t == d["name"] else ""}>{t}</option>' for t in TOOLS)
         + "</select></label>"
         for i, d in enumerate(TEACH.get("dets", []))) or "<p class=hint>Keine Teile auf dem Tisch gefunden.</p>"
     return html("Anlernen", f"""<hgroup><h2>Werkzeuge anlernen</h2>
-<p>Jedes Teil richtig benennen, dann speichern. Hände oder Fremdes auf „ignorieren“.
+<p>Jedes Teil richtig benennen, dann speichern. Fremdes (Arm, Kabel, Hand) auf „ignorieren“: Clanki merkt sich
+das als „kein Werkzeug“ und erkennt Ähnliches künftig nicht mehr als Werkzeug. „überspringen“ speichert nichts.
 Am besten mehrmals mit anders hingelegten Werkzeugen. <b>Greifpunkt:</b> ins Bild klicken, wo der Greifer das
 Werkzeug packen soll (ein Klick je Werkzeug; nochmal klicken setzt ihn neu). Gut: Gelenk der Zange, Mitte vom Griff,
 bei L-Formen nahe der Ecke.</p></hgroup>
@@ -650,8 +697,11 @@ def teach_save(robot, form):
     import table
     import cv2
     dets = TEACH.get("dets", [])
-    items = [(TEACH["frame"], d["poly"].astype("int32").reshape(-1, 1, 2), form[str(i)])
-             for i, d in enumerate(dets) if form.get(str(i)) in TOOLS]
+    # "ignorieren" (leer) = als "kein Werkzeug" merken, damit Ähnliches (Arm, Kabel, Hände) nicht mehr als Werkzeug
+    # gilt; "überspringen" (-) = gar nichts speichern
+    items = [(TEACH["frame"], d["poly"].astype("int32").reshape(-1, 1, 2),
+              form.get(str(i)) if form.get(str(i)) in TOOLS else table.NONE)
+             for i, d in enumerate(dets) if form.get(str(i), "-") != "-"]
     # Greifpunkt-Klicks dem Teil zuordnen, in dem sie liegen; je Teil zählt der letzte Klick
     clicked = {}
     for c in filter(None, form.get("grasps", "").split(";")):
@@ -668,7 +718,8 @@ def teach_save(robot, form):
         counts = table.save_refs(items, embed=finder.embed)
         gcounts = table.save_grasps(grasps, embed=finder.embed) if grasps else {}
         finder.reload()
-    msg = f"Gespeichert: {len(items)} Vorlagen. Bestand: " + ", ".join(f"{n} {c}x" for n, c in counts.items())
+    msg = f"Gespeichert: {len(items)} Vorlagen. Bestand: " + ", ".join(
+        f"{'kein Werkzeug' if n == table.NONE else n} {c}x" for n, c in counts.items())
     if grasps:
         msg += ". Greifpunkte: " + ", ".join(f"{n} {c}x" for n, c in gcounts.items())
     return msg
@@ -988,6 +1039,17 @@ elif __name__ == "__main__":
     assert track((0.0, 0.8), room + [(math.radians(5), 0.7)]) == (math.radians(5), 0.7)
     assert track((0.0, 0.8), room) is None
     assert track((0.0, 2.5), room + [(0.0, 2.5)]) is None  # weit weg: das kann die Kamera
+    # Hand -> Übergabepunkt: Hand mittig im Bild, Person 1 m weg -> geradeaus, in die Reichweite geklemmt;
+    # Hand links im Bild -> Arm nach links (y > 0)
+    from types import SimpleNamespace
+    fake = SimpleNamespace(_hand=((640, 480), (960, 1280), time.monotonic()), person=lambda: (0.0, 1.0))
+    x, y, z = RealRobot.hand_target(fake)
+    assert abs(x - REACH[1] * 1000) < 1 and abs(y) < 1 and abs(z - CAM_IN_ARM[2] * 1000) < 1, (x, y, z)
+    fake._hand = ((200, 300), (960, 1280), time.monotonic())
+    x, y, z = RealRobot.hand_target(fake)
+    assert y > 50 and z > CAM_IN_ARM[2] * 1000, (x, y, z)
+    fake._hand = ((640, 480), (960, 1280), time.monotonic() - 5)
+    assert RealRobot.hand_target(fake) is None  # alte Sichtung zählt nicht
     # Kalibrierung: 100°-Kamera, 4° verdreht, Person 1 m hoch im Bild bei Abstand 1/0,5 = 2 m -> Faktor 1,0
     samples = [(x, 0.5, math.radians(x * 50 + 4), 2.0) for x in (-0.9, -0.6, -0.2, 0.1, 0.4, 0.7, 0.8, 0.95)]
     hfov, offset, k = fit_front(samples)

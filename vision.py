@@ -31,8 +31,81 @@ PERSON_K = 1.0  # Kalibrierknopf: Personen-Boxhöhe (Anteil Bildhöhe) × Abstan
 TABLE_MARKS = [(0.35, 0.15), (0.35, -0.15), (0.12, -0.15), (0.12, 0.15)]
 
 
+POSE_HEF = "/usr/share/hailo-models/yolov8s_pose_h8.hef"  # Person + 17 Körperpunkte (Handgelenke!) auf dem Hailo
+KPT_CONF = 0.5  # Kalibrierknopf: Körperpunkt gilt als gesehen
+# COCO-Körperpunkte
+SHOULDERS, ELBOWS, WRISTS, HIPS = (5, 6), (7, 8), (9, 10), (11, 12)
+
+
+def decode_pose(outs, in_w, in_h, conf):
+    """Rohausgaben YOLOv8-Pose (je Raster: Box-Verteilung 64, Score 1 (schon 0..1), Körperpunkte 51)
+    -> [(score, [x1, y1, x2, y2], kpts 17x3 (x, y, sichtbar 0..1))] in Eingabe-Pixeln, nach NMS."""
+    grids = {}
+    for v in outs.values():
+        grids.setdefault(v.shape[0], {})[v.shape[2]] = v
+    found = []
+    for g, d in grids.items():
+        stride = in_w / g
+        score = d[1].reshape(-1)
+        keep = np.nonzero(score >= conf)[0]
+        if not len(keep):
+            continue
+        gy, gx = np.divmod(keep, g)
+        dfl = d[64].reshape(-1, 4, 16)[keep]  # Abstand je Seite als Verteilung über 16 Stufen (DFL)
+        p = np.exp(dfl - dfl.max(-1, keepdims=True))
+        dist = (p / p.sum(-1, keepdims=True) * np.arange(16)).sum(-1) * stride
+        cx, cy = (gx + 0.5) * stride, (gy + 0.5) * stride
+        boxes = np.stack([cx - dist[:, 0], cy - dist[:, 1], cx + dist[:, 2], cy + dist[:, 3]], 1)
+        k = d[51].reshape(-1, 17, 3)[keep].astype(np.float32)
+        k[..., 0] = (k[..., 0] * 2 + gx[:, None]) * stride
+        k[..., 1] = (k[..., 1] * 2 + gy[:, None]) * stride
+        k[..., 2] = 1 / (1 + np.exp(-k[..., 2]))
+        found += [(float(score[i]), boxes[j], k[j]) for j, i in enumerate(keep)]
+    if not found:
+        return []
+    xywh = [[float(b[0]), float(b[1]), float(b[2] - b[0]), float(b[3] - b[1])] for _, b, _ in found]
+    idx = cv2.dnn.NMSBoxes(xywh, [f[0] for f in found], conf, 0.5)
+    return [found[i] for i in np.array(idx).reshape(-1)]
+
+
+def hand(kpts, conf=KPT_CONF):
+    """Hingehaltene Hand einer Person: (x, y) in Pixeln oder None. Von den sichtbaren Handgelenken das höhere
+    (eine hängende Hand ist auf Hüfthöhe; zur Kamera ausgestreckt wirkt der Arm im Bild verkürzt, daher nicht
+    nach Armlänge im Bild wählen). Die Hand liegt ein Stück hinter dem Handgelenk in Unterarm-Richtung."""
+    k = np.asarray(kpts)
+    best = None
+    for w, e in zip(WRISTS, ELBOWS):
+        if k[w, 2] < conf:
+            continue
+        tip = k[w, :2] + 0.35 * (k[w, :2] - k[e, :2]) if k[e, 2] >= conf else k[w, :2]
+        if best is None or k[w, 1] < best[0]:
+            best = (k[w, 1], (float(tip[0]), float(tip[1])))
+    return best[1] if best else None
+
+
+def main_hand(dets):
+    """Ausgestreckte Hand der größten (nächsten) Person, (x, y) in Pixeln, oder None."""
+    people = [d for d in dets if d["name"] == "person" and d.get("kpts") is not None]
+    if not people:
+        return None
+    return hand(max(people, key=lambda d: d["box"][3] - d["box"][1])["kpts"])
+
+
 def person_detector():
-    """-> Funktion frame -> [(konfidenz, [x1, y1, x2, y2])]. Auf dem Pi der Hailo-Chip, sonst YOLOE auf der CPU."""
+    """-> Funktion frame -> [(konfidenz, [x1, y1, x2, y2], körperpunkte 17x3 oder None)].
+    Auf dem Pi der Hailo-Chip (Pose-Modell, sonst Personenmodell), sonst YOLOE auf der CPU (ohne Körperpunkte)."""
+    if os.path.exists(POSE_HEF):
+        from picamera2.devices import Hailo
+        hailo = Hailo(POSE_HEF)
+        in_h, in_w = hailo.get_input_shape()[:2]
+
+        def detect(frame):
+            h, w = frame.shape[:2]
+            outs = hailo.run(cv2.cvtColor(cv2.resize(frame, (in_w, in_h)), cv2.COLOR_BGR2RGB))
+            sx, sy = w / in_w, h / in_h
+            return [(c, [b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy], k * (sx, sy, 1))
+                    for c, b, k in decode_pose(outs, in_w, in_h, PERSON_CONF)]
+        return detect
     if os.path.exists(HAILO_HEF):
         from picamera2.devices import Hailo
         hailo = Hailo(HAILO_HEF)
@@ -42,7 +115,7 @@ def person_detector():
             h, w = frame.shape[:2]
             rgb = cv2.cvtColor(cv2.resize(frame, (in_w, in_h)), cv2.COLOR_BGR2RGB)
             people = hailo.run(rgb)[0]  # Klasse 0 = person (COCO); Zeilen: y0, x0, y1, x1, score (0..1)
-            return [(float(d[4]), [d[1] * w, d[0] * h, d[3] * w, d[2] * h]) for d in people if d[4] >= PERSON_CONF]
+            return [(float(d[4]), [d[1] * w, d[0] * h, d[3] * w, d[2] * h], None) for d in people if d[4] >= PERSON_CONF]
         return detect
 
     from ultralytics import YOLOE
@@ -58,7 +131,7 @@ def person_detector():
 
     def detect(frame):
         r = model.predict(frame, conf=PERSON_CONF, verbose=False)[0]
-        return [(float(c), b) for c, b in zip(r.boxes.conf, r.boxes.xyxy.tolist())]
+        return [(float(c), b, None) for c, b in zip(r.boxes.conf, r.boxes.xyxy.tolist())]
     return detect
 
 
@@ -78,7 +151,7 @@ class Vision:
         out = []
         if self.person_detector:
             out += [{"name": "person", "conf": c, "box": b, "center": ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2),
-                     "angle": 0.0, "poly": None} for c, b in self.person_detector(frame)]
+                     "angle": 0.0, "poly": None, "kpts": k} for c, b, k in self.person_detector(frame)]
         if self.tool_finder:
             out += [d for d in self.tool_finder.detect(frame, self.roi) if not self.near_arm(d["poly"])]
         return out
@@ -258,10 +331,18 @@ def draw(frame, dets, vision):
             x, y = to_table(vision.H, d["center"])
             label += f" ({x:.2f},{y:.2f}) m"
         cv2.putText(frame, label, (int(d["box"][0]), int(d["box"][1]) - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+        if d.get("kpts") is not None:  # Körperpunkte, Handgelenke rot
+            for i, (x, y, v) in enumerate(d["kpts"]):
+                if v >= KPT_CONF:
+                    cv2.circle(frame, (int(x), int(y)), 4, (0, 0, 255) if i in WRISTS else color, -1)
     p = vision.person(dets, frame.shape)
     if p:
         cv2.putText(frame, f"Person: {math.degrees(p[0]):+.0f} Grad, {'<' if p[2] else '~'}{p[1]:.1f} m", (10, 25),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (60, 200, 255), 2)
+    hd = main_hand(dets)
+    if hd:
+        cv2.circle(frame, (int(hd[0]), int(hd[1])), 18, (0, 255, 255), 3)
+        cv2.putText(frame, "Hand", (int(hd[0]) + 22, int(hd[1])), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
 
 
 def live(args):
@@ -351,6 +432,16 @@ def selftest():
     from types import SimpleNamespace
     near = lambda poly: Vision.near_arm(SimpleNamespace(H=H1), poly)
     assert near([(-30, -30), (30, -30), (30, 30), (-30, 30)]) and not near(stick)
+    # Hand: rechter Arm ausgestreckt (Handgelenk weit von der Schulter), linker hängt -> rechte Hand, etwas
+    # hinter dem Handgelenk in Unterarm-Richtung
+    k = np.zeros((17, 3), np.float32)
+    for i, (x, y) in {5: (100, 100), 6: (160, 100), 11: (105, 220), 12: (155, 220), 7: (95, 160), 9: (95, 210),
+                      8: (200, 110), 10: (250, 115)}.items():
+        k[i] = (x, y, 0.9)
+    hx, hy = hand(k)
+    assert hx > 250 and abs(hy - 116.75) < 1, (hx, hy)
+    k[9:11, 2] = 0.1  # keine Handgelenke sichtbar
+    assert hand(k) is None
     # Personenrichtung: links im Bild = positiver Winkel
     assert bearing(0, 640) > 0 > bearing(640, 640) and bearing(320, 640) == 0
     print("ok")

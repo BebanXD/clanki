@@ -152,13 +152,16 @@ class RoArm:
         self.send(T=100)
         self.wait()
 
-    def pick(self, x_mm, y_mm):
+    def pick(self, x_mm, y_mm, at_bottom=None):
         """Werkzeug bei (x, y) greifen: Greifer auf (schon beim Anfahren), zügig drüber, langsam runter, zu,
-        langsam losreißen, zügig hoch. -> True, wenn der Greifer danach etwas hält."""
+        langsam losreißen, zügig hoch. at_bottom(): unten, vor dem Zugreifen (Kamerabild zum Nachmessen).
+        -> True, wenn der Greifer danach etwas hält."""
         self.grip(False, wait=False)
         self.move(x_mm, y_mm, Z_ABOVE)
         self.move(x_mm, y_mm, Z_GRAB, spd=SPEED_DOWN)
         time.sleep(SETTLE)
+        if at_bottom:
+            at_bottom()
         self.grip(True)
         self.move(x_mm, y_mm, Z_GRAB + LIFT_MM, spd=SPEED_LIFT)
         self.move(x_mm, y_mm, Z_ABOVE, spd=SPEED_CARRY)

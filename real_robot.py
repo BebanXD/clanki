@@ -92,6 +92,7 @@ GRIP_CHECK = 0.5    # s: so oft prüfen, ob der Greifer das Werkzeug noch hält
 SLAM_HZ = 4.0       # Karten-Updates je Sekunde (jeder Scan = ~10/s fraß ein Viertel der CPU)
 FRONT_FPS = 10.0    # Personen-/Handerkennung je Sekunde (die Kamera liefert bis zu 30)
 TABLE_SECONDS = 0.0  # so lange "fährt" der Tisch; 0, solange es keinen Hubtisch gibt (dann echte Rückmeldung)
+CORRECT_MAX = 0.04  # m: größte Korrektur aus dem Nachmessen per Kamera (sonst Fehlmessung)
 PICK_CHECK_M = 0.03  # liegt das Werkzeug nach dem Greifen noch so nah an der alten Stelle: daneben gegriffen
 GRASPLOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grasplog")  # jeder Greifversuch: Bilder + Daten
 PICK_OFFSET = [0.0, 0.0]  # mm (x vom Arm weg, y nach links): Korrektur fürs Greifen, aus calib.json
@@ -150,6 +151,7 @@ class RealRobot:
         self.slam = Slam()
         self._goal = None  # (x, y, zeitpunkt) in der Karte, von route()
         threading.Thread(target=self._map, daemon=True).start()
+        self._corr = None  # (werkzeug, (dx, dy) m): Korrektur aus dem Nachmessen per Kamera
         self.dropped = False  # Greifer ging leer zu, während er etwas halten sollte (Ablaufsteuerung reagiert)
         threading.Thread(target=self._watch_grip, daemon=True).start()
 
@@ -299,16 +301,47 @@ class RealRobot:
         log(f"Arm greift {name} bei ({x:.2f}, {y:.2f}) m")
         self.holding, self.arm = name, "holding"
         self._pick_xy, self._grip_ok = (x, y), True
+        # Nach einem Fehlgriff: um die per Kamera gemessene Abweichung des Greifers korrigieren
+        corr = self._corr[1] if self._corr and self._corr[0] == name else (0.0, 0.0)
+        if corr != (0.0, 0.0):
+            log(f"Korrigiere um {corr[0] * 1000:+.0f} / {corr[1] * 1000:+.0f} mm (Kamera)")
         # Was die Tischkamera vor dem Griff sah: daraus wird nach dem Griff gelernt (pick_ok)
         dets = [d for d in self.table_dets if d["name"] == name]
         self._attempt = (self.table_frame, max(dets, key=lambda d: d["conf"])) if dets else None
 
         def job(a):
-            self._grip_ok = a.pick(x * 1000 + PICK_OFFSET[0], y * 1000 + PICK_OFFSET[1])
+            self._grip_ok = a.pick((x + corr[0]) * 1000 + PICK_OFFSET[0], (y + corr[1]) * 1000 + PICK_OFFSET[1],
+                                   at_bottom=lambda: self._measure_grip(name, (x, y), corr))
             log(f"Greifer hält etwas: {'ja' if self._grip_ok else 'nein'}")
             if self._grip_ok:
                 a.handover()  # gleich in Übergabepose: aus dem Kamerabild, und die Übergabe geht danach sofort
         self._arm_job(job, 2.5)
+
+    def _measure_grip(self, name, target, applied):
+        """Greifer steht unten: Tischbild gegen das Bild vor dem Griff -> wo steht der Greifer wirklich?
+        Ergebnis als Korrektur für den nächsten Versuch an diesem Werkzeug (nur genutzt, wenn er danebengreift)."""
+        import cv2
+        import vision
+        try:
+            before = self._attempt[0] if self._attempt else None
+            v, grab = self.table_source()
+            if before is None or v.H is None:
+                return
+            after = grab()
+            c = vision.gripper_center(before, after, v.H, target)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            os.makedirs(GRASPLOG, exist_ok=True)
+            cv2.imwrite(f"{GRASPLOG}/{stamp}-unten.jpg", after)
+            if c is None:
+                log("Greifer im Bild nicht gefunden, keine Korrektur")
+                return
+            err = (target[0] - c[0], target[1] - c[1])
+            log(f"Greifer steht {err[0] * 1000:+.0f} / {err[1] * 1000:+.0f} mm neben dem Greifpunkt")
+            total = (applied[0] + err[0], applied[1] + err[1])
+            if math.hypot(*total) <= CORRECT_MAX:
+                self._corr = (name, total)
+        except Exception as e:
+            log(f"Nachmessen fehlgeschlagen: {e}")
 
     def grasp_problem(self, name):
         """Vor dem Griff (nach tools()): kann der Greifer das Werkzeug dort packen? -> None, "skew", "wide"."""
@@ -332,6 +365,7 @@ class RealRobot:
                 log(f"{self.holding} liegt noch da: daneben gegriffen")
                 ok = False
         if ok:
+            self._corr = None  # hat geklappt: Korrektur nicht auf andere Griffe übertragen
             threading.Thread(target=self._learn, args=(self.holding, ok), daemon=True).start()
         else:
             self._learn(self.holding, ok)  # sofort: der nächste Versuch soll die Fehlstelle schon meiden

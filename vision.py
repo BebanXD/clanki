@@ -247,6 +247,31 @@ def grasp_check(H, poly, center, angle):
     return "wide" if hi - lo > GRIP_MAX_MM else None
 
 
+GRIP_DIFF = 35      # Graustufen: so viel Unterschied zum Bild vor dem Griff = Arm
+TIP_AHEAD = 0.02    # m: Greiferspitze liegt so weit vor der Greifermitte (Kalibrierknopf)
+
+
+def gripper_center(before, after, H, target, near=0.10):
+    """Wo steht der Greifer wirklich? Bild vor dem Griff (Arm weg) gegen Bild mit dem Greifer unten: was sich
+    geändert hat, ist der Arm; sein von der Arm-Basis am weitesten entfernter Punkt (nahe target) ist die
+    Greiferspitze, die Greifermitte liegt TIP_AHEAD dahinter. -> (x, y) in m im Arm-System oder None."""
+    g0 = cv2.GaussianBlur(cv2.cvtColor(before, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    g1 = cv2.GaussianBlur(cv2.cvtColor(after, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    mask = cv2.morphologyEx(((cv2.absdiff(g0, g1) > GRIP_DIFF) * 255).astype(np.uint8), cv2.MORPH_OPEN,
+                            np.ones((5, 5), np.uint8))
+    ys, xs = np.nonzero(mask)
+    if len(xs) < 50:
+        return None
+    pts = cv2.perspectiveTransform(np.float32(np.stack([xs, ys], 1)).reshape(-1, 1, 2), H).reshape(-1, 2)
+    pts = pts[np.hypot(*(pts - target).T) < near]  # nur der Greifer-Bereich, nicht der ganze Arm
+    if len(pts) < 20:
+        return None
+    r = np.hypot(*pts.T)
+    tip = pts[r >= np.percentile(r, 98)].mean(0)  # äußerste 2 %: robuster als ein einzelnes Pixel
+    u = tip / np.linalg.norm(tip)
+    return tuple(float(v) for v in tip - TIP_AHEAD * u)
+
+
 def bearing(px, width):
     return -(px - width / 2) / (width / 2) * CAM_HFOV / 2  # links positiv, wie im Robot-Vertrag
 
@@ -442,6 +467,17 @@ def selftest():
     assert hx > 250 and abs(hy - 116.75) < 1, (hx, hy)
     k[9:11, 2] = 0.1  # keine Handgelenke sichtbar
     assert hand(k) is None
+    # Greifer nachmessen: Arm als dicker Strich von der Basis (Pixel 100,200 = Arm (0,0)) bis zur Spitze bei
+    # Arm (0,30 | 0,05); 1 px = 1 mm. Greifermitte = Spitze minus TIP_AHEAD in Armrichtung
+    Hg = np.array([[1e-3, 0, -0.1], [0, 1e-3, -0.2], [0, 0, 1]])
+    before = np.full((400, 500, 3), 255, np.uint8)
+    after = before.copy()
+    cv2.line(after, (100, 200), (400, 250), (30, 30, 30), 16)
+    gx, gy = gripper_center(before, after, Hg, (0.29, 0.05))
+    tip = np.array([0.30, 0.05])
+    want = tip - TIP_AHEAD * tip / np.linalg.norm(tip)
+    assert math.dist((gx, gy), want) < 0.01, ((gx, gy), want)
+    assert gripper_center(before, before, Hg, (0.29, 0.05)) is None  # kein Arm im Bild
     # Personenrichtung: links im Bild = positiver Winkel
     assert bearing(0, 640) > 0 > bearing(640, 640) and bearing(320, 640) == 0
     print("ok")

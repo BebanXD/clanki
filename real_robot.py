@@ -91,7 +91,16 @@ class RealRobot:
             return
         while True:
             frame = grab()
-            dets = v.detect(frame)
+            try:
+                dets = v.detect(frame)
+            except Exception as e:  # Hailo kann bei PCIe-Aussetzern hängen: neu verbinden statt still sterben
+                log(f"Personenerkennung ausgefallen, verbinde neu: {e}")
+                time.sleep(1)
+                try:
+                    v = vision.Vision(("front",))
+                except Exception as e:
+                    log(f"Neuverbindung gescheitert: {e}")
+                continue
             self.front_view = (frame, dets, v)  # nur für die Live-Anzeige
             p = v.person(dets, frame.shape)
             if p:

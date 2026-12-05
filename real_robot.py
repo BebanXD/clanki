@@ -62,6 +62,8 @@ def load_front_calib():
             f"Abstandsfaktor {vision.PERSON_K:.2f}")
 
 
+TABLE_SECONDS = 0.0  # so lange "fährt" der Tisch; 0, solange es keinen Hubtisch gibt (dann echte Rückmeldung)
+PICK_CHECK_M = 0.03  # liegt das Werkzeug nach dem Greifen noch so nah an der alten Stelle: daneben gegriffen
 PICK_OFFSET = [0.0, 0.0]  # mm (x vom Arm weg, y nach links): Korrektur fürs Greifen, aus calib.json
 
 
@@ -221,12 +223,32 @@ class RealRobot:
         assert level in TABLE_LEVELS, level
         log(f"Tisch -> {level}")
         self.level = level
-        self._hold(2.0)
+        self._hold(TABLE_SECONDS)
 
     def arm_pick(self, name, x, y):
         log(f"Arm greift {name} bei ({x:.2f}, {y:.2f}) m")
         self.holding, self.arm = name, "holding"
-        self._arm_job(lambda a: a.pick(x * 1000 + PICK_OFFSET[0], y * 1000 + PICK_OFFSET[1]), 2.5)
+        self._pick_xy, self._grip_ok = (x, y), True
+
+        def job(a):
+            self._grip_ok = a.pick(x * 1000 + PICK_OFFSET[0], y * 1000 + PICK_OFFSET[1])
+            log(f"Greifer hält etwas: {'ja' if self._grip_ok else 'nein'}")
+            if self._grip_ok:
+                a.handover()  # gleich in Übergabepose: aus dem Kamerabild, und die Übergabe geht danach sofort
+        self._arm_job(job, 2.5)
+
+    def pick_ok(self):
+        """Hat das Greifen geklappt? Greifer nicht ganz zu UND das Werkzeug liegt nicht mehr an seiner Stelle
+        (Tischkamera). Ohne echten Arm: ja."""
+        if not self.arm_dev:
+            return True
+        if not self._grip_ok:
+            return False
+        pos = self.tools().get(self.holding)
+        if pos is not None and math.dist(pos, self._pick_xy) < PICK_CHECK_M:
+            log(f"{self.holding} liegt noch da: daneben gegriffen")
+            return False
+        return True
 
     def arm_handover(self):
         log("Arm reicht rüber")
@@ -481,11 +503,12 @@ def armtest_run(robot, name):
         ARMTEST["running"] = True
         try:
             a = robot.arm_dev
-            a.pick(x, y)
+            ok = a.pick(x, y)
             time.sleep(1.0)
             a.place(x, y)
             a.home()
-            ARMTEST["msg"] = f"Fertig: {name} bei x {x:.0f}, y {y:.0f} mm gegriffen und abgelegt."
+            held = "Greifer hielt es" if ok else "Greifer war leer (ganz zu), also daneben gegriffen"
+            ARMTEST["msg"] = f"Fertig: {name} bei x {x:.0f}, y {y:.0f} mm gegriffen und abgelegt. {held}."
         except Exception as e:
             ARMTEST["msg"] = f"Arm-Fehler: {e}"
         finally:

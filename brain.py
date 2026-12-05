@@ -35,7 +35,11 @@ LINES = {
     "giveup": ["Ich warte nicht länger. Sag Bescheid, wenn du es noch brauchst.",
                "Okay, dann nicht. Ruf mich, wenn du's doch brauchst."],
     "handover": ["Hier, bitte.", "Bitte schön.", "Da hast du's.", "Einmal frisch geliefert."],
+    "retry": ["Daneben, nochmal.", "Hoppla, abgerutscht. Nochmal.", "Moment, das krieg ich gleich."],
+    "failed": ["Ich krieg das Ding nicht zu fassen. Leg es mir bitte etwas anders hin.",
+               "Klappt nicht, das rutscht mir immer weg. Kannst du es anders hinlegen?"],
 }
+PICK_TRIES = 3  # Greifversuche, bevor er aufgibt
 # Kommt er nicht näher (keine Fahrbasis, Räder blockiert, eingeklemmt): Person bitten herzukommen
 STUCK_AFTER = 6.0  # s ohne Fortschritt
 PROGRESS = 0.15    # m: so viel näher zählt als Fortschritt
@@ -106,7 +110,15 @@ class Brain:
                     self._say("gone", t=name, T=name[0].upper() + name[1:])
                     self._to("IDLE")
                     return
+                self.tries += 1
                 r.arm_pick(self.tool, *pos)
+            elif hasattr(r, "pick_ok") and not r.pick_ok():  # Greifer leer oder Werkzeug liegt noch da
+                r.arm_release()  # aufmachen, Arm aus dem Bild; danach neu erkennen und nochmal greifen
+                if self.tries >= PICK_TRIES:
+                    self._say("failed")
+                    self._to("IDLE")
+                else:
+                    self._say("retry")
             else:
                 r.table("handover")
                 self._to("HANDOVER")
@@ -219,6 +231,8 @@ class Brain:
         self.state, self.timer = state, 0.0
         if state == "DRIVE":
             self.best, self.stuck, self.waiting = math.inf, 0.0, False
+        if state == "PICK":
+            self.tries = 0
 
 
 if __name__ == "__main__":
@@ -277,6 +291,31 @@ if __name__ == "__main__":
     run(15, until=lambda: brain.state == "IDLE")
     assert brain.state == "IDLE" and said[-1] in LINES["blocked"], said
     del robot.drive
+
+    # Greifen prüfen: erst zweimal daneben, dann klappt's; ganz daneben -> aufgeben
+    misses = [False, False]
+
+    def pick_ok():  # daneben gegriffen: das Werkzeug liegt in Wahrheit noch auf dem Tisch
+        ok = misses.pop() if misses else True
+        if not ok:
+            robot.on_table[robot.holding] = (0.2, 0.0)
+        return ok
+    robot.pick_ok = pick_ok
+    robot.person_pos = [robot.x + 0.6, robot.y]
+    said.clear()
+    brain.bring("ratchet")
+    run(60, until=lambda: brain.state == "HANDOVER" and robot.arm == "handover")
+    assert brain.state == "HANDOVER" and robot.holding == "ratchet", (brain.state, said)
+    assert sum(s in LINES["retry"] for s in said) == 2, said
+    brain.release()
+    run(10, until=lambda: brain.state == "IDLE")
+    misses[:] = [False] * 10
+    robot.on_table["screwdriver"] = (0.2, 0.0)
+    said.clear()
+    brain.bring("screwdriver")
+    run(60, until=lambda: brain.state == "IDLE")
+    assert brain.state == "IDLE" and said[-1] in LINES["failed"] and robot.arm == "home", said
+    del robot.pick_ok
 
     robot.person_pos = [1.0, 5.0]
     brain.come()

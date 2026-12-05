@@ -30,11 +30,13 @@ def set_table_height(z_table_mm):
     Z_GRAB, Z_ABOVE = z_table_mm + GRAB_TABLE, z_table_mm + ABOVE_TABLE
 GRIP_OPEN, GRIP_CLOSED = 1.57, 3.14   # rad, aus json_cmd.h ("release"/"grab")
 HANDOVER = (200.0, 0.0, 250.0)        # mm: Übergabepose, Greifer vorn oben
-SPEED = 0.25                          # wie im Firmware-Beispiel
+SPEED = 0.6        # Firmware-Beispiel 0.25; linear: 2x Wert = 2x so schnell. Kalibrierknopf, wenn Werkzeuge schwingen
 REACHED_MM = 8.0   # so nah = angekommen
+PASS_MM = 25.0     # Zwischenpunkte (über dem Werkzeug) nur grob anfahren, dann gleich weiter
 MOVE_TIMEOUT = 6.0  # s
-SETTLE = 0.3       # s unten zur Ruhe kommen, bevor der Greifer schließt
-GRIP_WAIT = 1.5    # s nach dem Zugreifen, bevor es hochgeht (Greifer schließt langsamer als gedacht)
+SETTLE = 0.2       # s unten zur Ruhe kommen, bevor der Greifer schließt
+GRIP_WAIT = 1.5    # s höchstens fürs Zugreifen; fertig, sobald der Greifer stillsteht
+EMPTY_T = 3.08     # rad: geht der Greifer weiter zu (leer gemessen: 3.135), hält er nichts. Kalibrierknopf
 
 
 def find_port(exclude=()):
@@ -66,8 +68,9 @@ class RoArm:
     def send(self, **cmd):
         self.s.write((json.dumps(cmd) + "\n").encode())
 
-    def position(self):
-        """-> (x, y, z) in mm oder None. Die Firmware schickt auch Echos; nur T=1051 zählt."""
+    def feedback(self):
+        """-> Rückmeldung der Firmware (x, y, z mm; t = gemessener Greiferwinkel rad; torH = Greiferlast) oder None.
+        Die Firmware schickt auch Echos; nur T=1051 zählt."""
         self.s.reset_input_buffer()
         self.send(T=105)
         end = time.monotonic() + 1.0
@@ -79,42 +82,79 @@ class RoArm:
                 except ValueError:
                     continue
                 if msg.get("T") == 1051:
-                    return msg["x"], msg["y"], msg["z"]
+                    return msg
         return None
 
-    def move(self, x, y, z, wait=True):
+    def position(self):
+        """-> (x, y, z) in mm oder None."""
+        m = self.feedback()
+        return (m["x"], m["y"], m["z"]) if m else None
+
+    def move(self, x, y, z, wait=True, tol=REACHED_MM):
         self.send(T=104, x=round(x, 1), y=round(y, 1), z=round(z, 1), t=self.t, spd=SPEED)
         if not wait:
             return True
         end = time.monotonic() + MOVE_TIMEOUT
         while time.monotonic() < end:
             p = self.position()
-            if p and max(abs(a - b) for a, b in zip(p, (x, y, z))) <= REACHED_MM:
+            if p and max(abs(a - b) for a, b in zip(p, (x, y, z))) <= tol:
                 return True
-            time.sleep(0.1)
+            time.sleep(0.05)
         return False  # nicht erreichbar oder blockiert; der Aufrufer entscheidet
 
     def torque(self, on):
         """Motoren fest (True) oder locker (False): locker lässt sich der Arm von Hand führen."""
         self.send(T=210, cmd=1 if on else 0)
 
-    def grip(self, closed):
+    def grip(self, closed, wait=True):
         self.t = GRIP_CLOSED if closed else GRIP_OPEN
         self.send(T=106, cmd=self.t, spd=0, acc=0)
-        time.sleep(GRIP_WAIT if closed else 0.6)
+        if not wait:
+            return
+        if not closed:
+            time.sleep(0.6)
+            return
+        # Zu: warten, bis der Greifer stillsteht (am Werkzeug oder ganz zu), statt immer die volle Zeit
+        end, last = time.monotonic() + GRIP_WAIT, None
+        time.sleep(0.3)
+        while time.monotonic() < end:
+            m = self.feedback()
+            t = m and m.get("t")
+            if t is not None and last is not None and abs(t - last) < 0.01:
+                return
+            last = t
+            time.sleep(0.1)
+
+    def holding(self):
+        """Hält der Greifer etwas? Leer geht er ganz zu (t ≈ 3.135); ohne Rückmeldung: ja annehmen."""
+        m = self.feedback()
+        return m is None or m.get("t") is None or m["t"] < EMPTY_T
+
+    def _settle(self, still_mm=2.0):
+        """Warten, bis der Arm steht (T:105 antwortet während einer Fahrt nicht)."""
+        end, last = time.monotonic() + MOVE_TIMEOUT, None
+        while time.monotonic() < end:
+            p = self.position()
+            if p and last and max(abs(a - b) for a, b in zip(p, last)) < still_mm:
+                return
+            last = p
+            time.sleep(0.1)
 
     def home(self):
         self.send(T=100)
-        time.sleep(2.0)
+        time.sleep(0.3)
+        self._settle()
 
     def pick(self, x_mm, y_mm):
-        """Werkzeug bei (x, y) greifen: Greifer auf, drüber, runter, zu, wieder hoch."""
-        self.grip(False)
-        self.move(x_mm, y_mm, Z_ABOVE)
+        """Werkzeug bei (x, y) greifen: Greifer auf (schon beim Anfahren), drüber, runter, zu, hoch.
+        -> True, wenn der Greifer danach etwas hält."""
+        self.grip(False, wait=False)
+        self.move(x_mm, y_mm, Z_ABOVE, tol=PASS_MM)
         self.move(x_mm, y_mm, Z_GRAB)
         time.sleep(SETTLE)
         self.grip(True)
-        self.move(x_mm, y_mm, Z_ABOVE)
+        self.move(x_mm, y_mm, Z_ABOVE, tol=PASS_MM)
+        return self.holding()
 
     def place(self, x_mm, y_mm):
         """Gegriffenes Werkzeug bei (x, y) ablegen: drüber, runter, auf, hoch."""
@@ -127,7 +167,8 @@ class RoArm:
         self.move(*HANDOVER)
 
     def release(self):
-        self.grip(False)
+        self.grip(False, wait=False)
+        time.sleep(0.4)  # erst loslassen, dann wegziehen
         self.home()
 
     def close(self):
@@ -138,6 +179,8 @@ class FakeSerial:
     """Für den Selbsttest: merkt sich Gesendetes, antwortet auf T=105 mit der zuletzt befohlenen Position."""
     def __init__(self, *a, **k):
         self.sent, self.pos, self.buf = [], (235.0, 0.0, 234.0), b""
+        self.grip_stop = 3.135  # so weit geht der Greifer zu (kleiner = Werkzeug dazwischen)
+        self.t = 1.57
 
     def setRTS(self, v):
         self.rts = v
@@ -150,9 +193,11 @@ class FakeSerial:
         self.sent.append(cmd)
         if cmd["T"] == 104:
             self.pos = (cmd["x"], cmd["y"], cmd["z"])
+        if cmd["T"] == 106:
+            self.t = min(cmd["cmd"], self.grip_stop)
         if cmd["T"] == 105:
             x, y, z = self.pos
-            self.buf += data + json.dumps({"T": 1051, "x": x, "y": y, "z": z, "t": 3.14}).encode() + b"\n"
+            self.buf += data + json.dumps({"T": 1051, "x": x, "y": y, "z": z, "t": self.t}).encode() + b"\n"
 
     def readline(self):
         line, _, self.buf = self.buf.partition(b"\n")
@@ -167,18 +212,22 @@ class FakeSerial:
 
 def selftest():
     global MOVE_TIMEOUT, SETTLE, GRIP_WAIT
-    MOVE_TIMEOUT, SETTLE, GRIP_WAIT = 0.5, 0, 0
+    MOVE_TIMEOUT, SETTLE, GRIP_WAIT = 0.5, 0, 0.5
     arm = RoArm("fake", serial_cls=FakeSerial)
     assert arm.s.rts is False and arm.s.dtr is False
     assert arm.position() == (235.0, 0.0, 234.0)  # Echo der Anfrage wird übersprungen
-    arm.pick(250, -40)
+    assert arm.pick(250, -40) is False, "leer zugegriffen (Greifer ganz zu) muss als Fehlgriff zählen"
+    arm.s.sent.clear()
+    arm.s.grip_stop = 2.9  # Werkzeug zwischen den Backen
+    assert arm.pick(250, -40) is True
     moves = [(c["x"], c["y"], c["z"], c["t"]) for c in arm.s.sent if c["T"] == 104]
     grips = [c["cmd"] for c in arm.s.sent if c["T"] == 106]
     assert moves == [(250, -40, Z_ABOVE, GRIP_OPEN), (250, -40, Z_GRAB, GRIP_OPEN),
                      (250, -40, Z_ABOVE, GRIP_CLOSED)], moves
     assert grips == [GRIP_OPEN, GRIP_CLOSED]
     arm.release()
-    assert arm.s.sent[-1] == {"T": 100} and arm.s.sent[-2]["cmd"] == GRIP_OPEN
+    cmds = [c for c in arm.s.sent if c["T"] != 105]  # Positionsabfragen dazwischen ignorieren
+    assert cmds[-1] == {"T": 100} and cmds[-2]["cmd"] == GRIP_OPEN, cmds[-3:]
     print("ok")
 
 

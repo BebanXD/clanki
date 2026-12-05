@@ -28,7 +28,7 @@ DISMISS = re.compile(r"\b(tschüss|tschüs|tschau|ciao|bye|das war'?s|das wär'?
                      r"brauch nichts|geh weg|hau ab|verschwinde|ruhe|sei still|klappe|bis später|bis dann|(das )?reicht( schon)?)\b")
 # Begrüßung je Session neu ausgewürfelt (Agent: first_message = {{greeting}}), damit er nicht immer "Ja?" sagt
 GREETINGS = ["Ja?", "Was brauchst du?", "Bin ganz Ohr.", "Schieß los.", "Jo, was gibt's?", "Hier! Was soll ich holen?",
-             "Na, was fehlt dir?", "Clanki zu Diensten.", "Was darf's sein?", "Ich hör dich.", "Was kann ich tun?"]
+             "Na, was fehlt dir?", "Clänki zu Diensten.", "Was darf's sein?", "Ich hör dich.", "Was kann ich tun?"]
 ENV = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 
 

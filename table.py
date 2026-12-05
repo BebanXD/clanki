@@ -12,19 +12,45 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REFS = os.path.join(HERE, "models/tool-refs.npz")
 
 # Kalibrierknöpfe
-BG_KERNEL = 61      # größer als das breiteste Werkzeug (px), sonst frisst die Hintergrundschätzung es auf
-DARK_DIFF = 28      # so viel dunkler als der Tisch zählt als Werkzeug
+BG_MEDIAN = 21      # Median-Fenster auf 1/4-Bild (~84 px im Original), größer als das breiteste Werkzeug
+DARK_DIFF = 40      # so viel dunkler als der Tisch zählt als Werkzeug
 SAT_MIN = 90        # so farbig zählt als Werkzeug (rote Griffe)
 MIN_AREA = 0.002    # Anteil der Bildfläche
 MAX_AREA = 0.15     # größer = Arm, Ärmel, Tischkante → ignorieren
 MIN_SIM = 0.45      # darunter: "unknown"
+ZONE_MIN = 0.2      # helle Ablagefläche muss mindestens so viel vom Bild ausmachen, sonst ganzes Bild
+ZONE_MAX_SAT = 45   # Ablagefläche ist farblos (weiß/grau); Holz, Teppich usw. sind gesättigter
+ZONE_INSET = 15     # px; so weit wird ihr Rand eingezogen (Kante und Schatten zählen nicht als Werkzeug)
+
+
+def find_zone(frame):
+    """Helle Ablagefläche selbst finden: größte helle UND farblose Fläche (heller Holzboden ist hell, aber
+    orange), Löcher der Werkzeuge per konvexer Hülle geschlossen, Rand etwas eingezogen.
+    -> Maske, oder None, wenn keine klare Fläche da ist."""
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    _, bright = cv2.threshold(cv2.GaussianBlur(gray, (9, 9), 0), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    bright &= ((cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)[..., 1] < ZONE_MAX_SAT) * 255).astype(np.uint8)
+    bright = cv2.morphologyEx(bright, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))  # Brücken über Holzmaserung kappen
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(bright)
+    if n < 2:
+        return None
+    biggest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    if stats[biggest, cv2.CC_STAT_AREA] < ZONE_MIN * gray.size:
+        return None
+    pts = cv2.findNonZero((labels == biggest).astype(np.uint8))
+    zone = np.zeros_like(gray)
+    cv2.fillPoly(zone, [cv2.convexHull(pts)], 255)
+    return cv2.erode(zone, np.ones((ZONE_INSET, ZONE_INSET), np.uint8))
 
 
 def segment(frame, roi=None, border=False):
-    """-> Liste von Konturen (je Werkzeug eine). roi = Polygon in Pixeln (Tischzone) oder None."""
+    """-> Liste von Konturen (je Werkzeug eine). roi = Polygon in Pixeln (Tischzone); ohne roi wird die helle
+    Ablagefläche selbst gesucht, damit Boden und Umgebung neben der Fläche nicht als Werkzeug zählen."""
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (BG_KERNEL, BG_KERNEL))
-    bg = cv2.morphologyEx(gray, cv2.MORPH_CLOSE, k)  # dunkle schmale Dinge verschwinden -> Tisch
+    # Tisch-Helligkeit je Stelle: Median über eine Umgebung größer als ein Werkzeug (auf 1/4 Größe, schnell).
+    # Median statt Maximum: Glanzlichter und Helligkeitsverläufe auf matten Platten stören sonst.
+    small = cv2.resize(gray, None, fx=0.25, fy=0.25, interpolation=cv2.INTER_AREA)
+    bg = cv2.resize(cv2.medianBlur(small, BG_MEDIAN), (gray.shape[1], gray.shape[0]))
     dark = cv2.subtract(bg, gray) > DARK_DIFF
     sat = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)[..., 1] > SAT_MIN
     mask = ((dark | sat) * 255).astype(np.uint8)
@@ -32,7 +58,9 @@ def segment(frame, roi=None, border=False):
         zone = np.zeros_like(mask)
         cv2.fillPoly(zone, [np.int32(roi)], 255)
         mask &= zone
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    elif (zone := find_zone(frame)) is not None:
+        mask &= zone
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     H, W = mask.shape

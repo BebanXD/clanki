@@ -83,6 +83,7 @@ HAND_Z = (0.00, 0.30)  # m: Höhe über der Arm-Basis, in der übergeben wird
 HAND_WAIT = 3.0     # s auf eine Hand warten, sonst Standard-Übergabepose
 HAND_ABOVE = 0.05   # m: Werkzeug so weit über der Handfläche halten (fällt beim Loslassen hinein)
 HAND_FOLLOW_MM = 30.0  # Hand so weit bewegt -> Arm fährt nach (kleiner = zappeliger)
+HAND_SMOOTH = 0.4   # Anteil der neuen Messung beim Glätten der Handposition (kleiner = ruhiger, träger)
 HAND_STALE = 0.6    # s; ältere Hand-Sichtung zählt nicht
 HAND_LIDAR_WIN = math.radians(12)  # ± um die Richtung der Hand (Kamera) bzw. Person: dort sucht der LiDAR
 HAND_LIDAR_AHEAD = 0.10  # m: so weit vor dem Körper zählt der nächste LiDAR-Punkt als hingehaltene Hand
@@ -326,7 +327,14 @@ class RealRobot:
                                    at_bottom=lambda: self._measure_grip(name, (x, y), corr))
             log(f"Greifer hält etwas: {'ja' if self._grip_ok else 'nein'}")
             if self._grip_ok:
-                a.handover()  # gleich in Übergabepose: aus dem Kamerabild, und die Übergabe geht danach sofort
+                # aus dem Kamerabild und gleich dahin, wo übergeben wird: zur Hand, wenn sie schon zu sehen ist
+                import roarm
+                t = self.hand_target()
+                if t:
+                    log(f"Direkt zur Hand: x {t[0]:.0f}, y {t[1]:.0f}, z {t[2]:.0f} mm")
+                    a.move(*t, spd=roarm.SPEED_CARRY)
+                else:
+                    a.handover()
         self._arm_job(job, 2.5)
 
     def _measure_grip(self, name, target, applied):
@@ -464,7 +472,10 @@ class RealRobot:
             end = time.monotonic() + HAND_WAIT
             while (t := self.hand_target()) is None and time.monotonic() < end:
                 time.sleep(0.1)  # kurz auf eine ausgestreckte Hand warten
-            if t:
+            here = a.position()
+            if t and here and math.dist(t, here) <= HAND_FOLLOW_MM:
+                pass  # steht schon an der Hand (direkt nach dem Greifen hingefahren)
+            elif t:
                 log(f"Hand gesehen: reiche nach x {t[0]:.0f}, y {t[1]:.0f}, z {t[2]:.0f} mm")
                 a.move(*t, spd=roarm.SPEED_CARRY)
             else:
@@ -478,8 +489,12 @@ class RealRobot:
         """Solange übergeben wird: der Hand laufend folgen (Werkzeug über der Handfläche halten).
         Endet, sobald losgelassen wird (arm_release setzt arm um; der Arm-Lock lässt die laufende Fahrt fertig)."""
         import roarm
+        smooth = last
         while self.arm == "handover" and self.arm_dev:
             t = self.hand_target()
+            if t:  # glätten: Erkennungs-Zittern soll den Arm nicht jedes Mal ruckeln lassen
+                smooth = t if smooth is None else tuple(HAND_SMOOTH * a + (1 - HAND_SMOOTH) * b for a, b in zip(t, smooth))
+                t = smooth
             if t and (last is None or math.dist(t, last) > HAND_FOLLOW_MM):
                 with self._arm_lock:
                     if self.arm != "handover":
@@ -1203,7 +1218,7 @@ elif __name__ == "__main__":
     assert RealRobot.hand_target(fake) is None
     # Hand folgen: kleine Zitterbewegung (10 mm) ignorieren, echte Bewegung (80 mm) nachfahren, nach Loslassen aufhören
     import roarm
-    moves, targets = [], [(300, 0, 100), (305, 5, 100), (380, 0, 100)]
+    moves, targets = [], [(300, 0, 100), (305, 5, 100)] + [(380, 0, 100)] * 8
     follow = SimpleNamespace(arm="handover", _arm_lock=threading.Lock(),
                              arm_dev=SimpleNamespace(move=lambda *t, spd: moves.append(t)))
     def next_target():
@@ -1213,7 +1228,7 @@ elif __name__ == "__main__":
         return targets.pop(0)
     follow.hand_target = next_target
     RealRobot._follow_hand(follow, (300, 0, 100))
-    assert moves == [(380, 0, 100)], moves
+    assert len(moves) >= 1 and all(m[0] > 330 for m in moves) and abs(moves[-1][0] - 380) < 25, moves
     # Greifbefehl: seitlicher Versatz steht immer quer zur Armrichtung (geradeaus -> y, zur Seite -> x)
     side, GRIP_SIDE[0] = GRIP_SIDE[0], 10.0
     assert all(abs(a - b) < 1e-6 for a, b in zip(pick_mm(0.3, 0.0), (300 + PICK_OFFSET[0], 10 + PICK_OFFSET[1])))

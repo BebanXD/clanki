@@ -133,7 +133,8 @@ class Brain:
             if r.level != "grab":
                 r.table("grab")
             elif r.arm != "holding":
-                pos = r.tools().get(self.tool)
+                # 1. Versuch: Erkennung der letzten 5 s reicht (Tisch fährt mit, Werkzeuge liegen noch da); danach frisch
+                pos = r.tools(max_age=5 if self.tries == 0 else 0).get(self.tool)
                 if pos is None:  # in der Zwischenzeit weggenommen oder nicht mehr erkannt
                     name = NAMES.get(self.tool, self.tool)
                     self._say("gone", t=name, T=name[0].upper() + name[1:])

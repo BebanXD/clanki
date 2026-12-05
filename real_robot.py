@@ -98,6 +98,7 @@ DRIVE_V_MAX = 0.3   # m/s: Höchsttempo der echten Fahrbasis (Ablaufsteuerung pl
 DRIVE_W_MAX = 1.0   # rad/s
 TABLE_SECONDS = 0.0  # so lange "fährt" der Tisch; 0, solange es keinen Hubtisch gibt (dann echte Rückmeldung)
 CORRECT_MAX = 0.04  # m: größte Korrektur aus dem Nachmessen per Kamera (sonst Fehlmessung)
+PICK_CAM_MARGIN = 0.15  # rad: Greifer nur so knapp vor "leer" -> zur Sicherheit mit der Kamera nachsehen
 PICK_CHECK_M = 0.03  # liegt das Werkzeug nach dem Greifen noch so nah an der alten Stelle: daneben gegriffen
 GRASPLOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grasplog")  # jeder Greifversuch: Bilder + Daten
 PICK_OFFSET = [0.0, 0.0]
@@ -410,7 +411,10 @@ class RealRobot:
         if not self.arm_dev:
             return True
         ok = self._grip_ok
-        if ok:
+        fb = getattr(self.arm_dev, "last_fb", None) or {}
+        import roarm
+        # Kamera nur, wenn der Greiferwinkel knapp ist (dünnes Werkzeug?) - sonst 1-2 s gespart
+        if ok and fb.get("t") is not None and fb["t"] > roarm.EMPTY_T - PICK_CAM_MARGIN:
             pos = self.tools().get(self.holding)
             if pos is not None and math.dist(pos, self._pick_xy) < PICK_CHECK_M:
                 log(f"{self.holding} liegt noch da: daneben gegriffen")

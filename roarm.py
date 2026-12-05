@@ -29,6 +29,7 @@ def set_table_height(z_table_mm):
     global Z_GRAB, Z_ABOVE
     Z_GRAB, Z_ABOVE = z_table_mm + GRAB_TABLE, z_table_mm + ABOVE_TABLE
 GRIP_OPEN, GRIP_CLOSED = 1.57, 3.14   # rad, aus json_cmd.h ("release"/"grab")
+GRIP_HALF = 2.3    # rad: zum Greifen/Loslassen reicht halb offen (schneller auf und zu). Kalibrierknopf: kleiner = weiter auf
 HANDOVER = (300.0, 0.0, 200.0)        # mm: Übergabepose ohne gesehene Hand: geradeaus nach vorn zur Person
 # Ruhepose (rad, per Gelenkwinkel T:102): Oberarm senkrecht hoch, Unterarm senkrecht nach unten eingeklappt - steht
 # schmal neben dem Sockel und stört die Tischkamera nicht (Konrad 05.12.). base, shoulder (+ = runter), elbow (+ = runter,
@@ -37,11 +38,13 @@ REST = (0.0, 0.0, 3.14)
 # Geschwindigkeiten (Firmware "spd", linear: 2x Wert = 2x so schnell; Beispiel dort 0.25). Jede Fahrt der Firmware
 # beschleunigt und bremst sanft (Bezier). Tragend begrenzt man die Beschleunigung, sonst rutscht das Werkzeug raus:
 # langsam losreißen, dann zügig.
-SPEED = 0.6        # leer / zügige Fahrten
-SPEED_DOWN = 0.3   # aufs Werkzeug absenken
-SPEED_LIFT = 0.12  # die ersten LIFT_MM mit Werkzeug
-SPEED_CARRY = 0.4  # mit Werkzeug weiter
-LIFT_MM = 40.0
+# "Maxen" (Konrad 05.12.): Werte über 1 lassen die Firmware Zwischenschritte überspringen, die Servos fahren dann so
+# schnell sie können. Schwingt oder verliert er Werkzeuge, hier zuerst SPEED_CARRY und SPEED_LIFT zurücknehmen
+SPEED = 3.0        # leer / ohne Werkzeug
+SPEED_DOWN = 1.0   # aufs Werkzeug absenken
+SPEED_LIFT = 0.6   # die ersten LIFT_MM mit Werkzeug
+SPEED_CARRY = 1.5  # mit Werkzeug weiter
+LIFT_MM = 25.0
 MOVE_TIMEOUT = 8.0  # s
 SETTLE = 0.2       # s unten zur Ruhe kommen, bevor der Greifer schließt
 GRIP_WAIT = 1.5    # s höchstens fürs Zugreifen; fertig, sobald der Greifer stillsteht
@@ -147,13 +150,13 @@ class RoArm:
         """Motoren fest (True) oder locker (False): locker lässt sich der Arm von Hand führen."""
         self.send(T=210, cmd=1 if on else 0)
 
-    def grip(self, closed, wait=True):
-        self.t = GRIP_CLOSED if closed else GRIP_OPEN
+    def grip(self, closed, wait=True, opening=GRIP_HALF):
+        self.t = GRIP_CLOSED if closed else opening
         self.send(T=106, cmd=self.t, spd=0, acc=0)
         if not wait:
             return
         if not closed:
-            time.sleep(0.6)
+            time.sleep(0.6 if opening <= GRIP_OPEN + 0.1 else 0.35)
             return
         # Zu: warten, bis der Greifer stillsteht (am Werkzeug oder ganz zu), statt immer die volle Zeit
         end, last = time.monotonic() + GRIP_WAIT, None
@@ -205,12 +208,12 @@ class RoArm:
         """In die Ruhepose (aus dem Kamerabild). Greifer bleibt, wie er ist."""
         self.s.reset_input_buffer()
         b, sh, el = REST
-        self.send(T=102, base=b, shoulder=sh, elbow=el, hand=self.t, spd=0, acc=10)
+        self.send(T=102, base=b, shoulder=sh, elbow=el, hand=self.t, spd=0, acc=0)  # spd/acc 0 = so schnell es geht
         self.wait()
 
     def release(self):
         self.grip(False, wait=False)
-        time.sleep(0.4)  # erst loslassen, dann wegziehen
+        time.sleep(0.25)  # erst loslassen, dann wegziehen
         self.rest()
 
     def close(self):
@@ -264,14 +267,14 @@ def selftest():
     assert arm.pick(250, -40) is True
     moves = [(c["x"], c["y"], c["z"], c["t"]) for c in arm.s.sent if c["T"] == 104]
     grips = [c["cmd"] for c in arm.s.sent if c["T"] == 106]
-    assert moves == [(250, -40, Z_ABOVE, GRIP_OPEN), (250, -40, Z_GRAB, GRIP_OPEN),
+    assert moves == [(250, -40, Z_ABOVE, GRIP_HALF), (250, -40, Z_GRAB, GRIP_HALF),
                      (250, -40, Z_GRAB + LIFT_MM, GRIP_CLOSED), (250, -40, Z_ABOVE, GRIP_CLOSED)], moves
     speeds = [c["spd"] for c in arm.s.sent if c["T"] == 104]
     assert speeds == [SPEED, SPEED_DOWN, SPEED_LIFT, SPEED_CARRY], "erst vorsichtig, dann schneller anheben"
-    assert grips == [GRIP_OPEN, GRIP_CLOSED]
+    assert grips == [GRIP_HALF, GRIP_CLOSED]
     arm.release()
     cmds = [c for c in arm.s.sent if c["T"] != 105]  # Positionsabfragen dazwischen ignorieren
-    assert cmds[-2]["cmd"] == GRIP_OPEN and cmds[-1]["T"] == 102 and cmds[-1]["elbow"] == REST[2], cmds[-3:]
+    assert cmds[-2]["cmd"] == GRIP_HALF and cmds[-1]["T"] == 102 and cmds[-1]["elbow"] == REST[2], cmds[-3:]
     assert not any(c["T"] == 100 for c in arm.s.sent), "keine langsame Grundstellung im Ablauf"
     p, dt = arm.settle((250, -40, Z_ABOVE), timeout=1.0)  # FakeSerial meldet die zuletzt befohlene Position
     assert dt is not None and p[:2] == (250, -40), (p, dt)

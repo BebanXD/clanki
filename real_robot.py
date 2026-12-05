@@ -1069,9 +1069,9 @@ elif __name__ == "__main__":
     assert track((0.0, 0.8), room) is None
     assert track((0.0, 2.5), room + [(0.0, 2.5)]) is None  # weit weg: das kann die Kamera
     # Hand -> Übergabepunkt. Kamera 40 cm vor / 20 cm links der Arm-Basis, schaut quer nach rechts:
-    # Hand mittig im Bild, Körper 0,85 m weg (Hand 0,6 m) -> vom Arm aus vorn-rechts, in die Reichweite geklemmt
+    # Hand mittig im Bild, Hand 0,6 m vor der Kamera -> vom Arm aus vorn-rechts, in die Reichweite geklemmt
     from types import SimpleNamespace
-    fake = SimpleNamespace(_hand=((640, 480), (960, 1280), time.monotonic()), person=lambda: (0.0, 0.85))
+    fake = SimpleNamespace(_hand=((640, 480), (960, 1280), time.monotonic()), person=lambda: (0.0, 0.6 + HAND_AHEAD))
     x, y, z = RealRobot.hand_target(fake)
     assert x > 0 and y < 0 and abs(math.hypot(x, y) - REACH[1] * 1000) < 1, (x, y, z)
     assert abs(math.degrees(math.atan2(y, x)) + 45) < 2, (x, y)  # (0,4 | 0,2 - 0,6) = 45° nach rechts

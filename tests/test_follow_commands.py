@@ -1,12 +1,10 @@
 import json
-import threading
 import unittest
 from copy import deepcopy
 from html.parser import HTMLParser
 from http.client import HTTPConnection
-from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from elevenlabs import PromptAgentApiModelOutput
 
@@ -108,20 +106,12 @@ class DriveSettingsHTTPTest(unittest.TestCase):
         self.robot = FakeRobot()
         self.brain = Brain(self.robot)
         self.abort = Mock()
-        # Den echten Handler auf Loopback testen. Die Kamera-Threads bleiben aus.
-        with (patch.object(ThreadingHTTPServer, "__init__", autospec=True, return_value=None) as create,
-              patch("real_robot.threading.Thread")):
-            serve(self.robot, 0, brain=self.brain, abort=self.abort)
-        handler = create.call_args.args[2]
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        worker = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": .01})
-        worker.start()
+        self.server = serve(self.robot, 0, brain=self.brain, abort=self.abort, host="::1")
         self.addCleanup(self.server.server_close)
-        self.addCleanup(worker.join)
         self.addCleanup(self.server.shutdown)
 
     def request(self, method, path, body=None):
-        conn = HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+        conn = HTTPConnection("::1", self.server.server_port, timeout=3)
         try:
             conn.request(method, path, json.dumps(body) if body is not None else None,
                          {"Content-Type": "application/json"})

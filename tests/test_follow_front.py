@@ -1,4 +1,5 @@
 import math
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -15,6 +16,9 @@ class FrontCameraFollowTest(unittest.TestCase):
         # Echte Auswahl, Distanzfusion und Ablaufsteuerung; nur Sensoren und Räder ersetzen.
         self.robot = RealRobot.__new__(RealRobot)
         self.robot.arm = "home"
+        self.robot.vision_mode = "auto"
+        self.robot._vision_lock = threading.Lock()
+        self.robot._front_seen_at = 0.0
         self.robot._busy_until = 0
         self.robot.drive = Mock()
         self.robot.scan = lambda: [(angle / 10, 5.0) for angle in range(-30, 31)]

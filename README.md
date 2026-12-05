@@ -31,6 +31,20 @@ uv run sim.py              # Simulation, Steuerung per Tastatur
 
 Wer Fahrbasis/Tisch/Arm baut, implementiert nur die Methoden aus `Robot` in `robot.py`.
 
+## Werkzeuge vor dem Greifen ausrichten
+
+Ein Werkzeug liegt greifbereit, wenn seine Längsachse radial zur Arm-Basis verläuft. Beide Enden dürfen zur Basis zeigen. Die Standardtoleranz beträgt **12°**. In der Befehlskonsole (`uv run run.py --sim`) lässt sie sich pro Auftrag zwischen 0° und 90° wählen.
+
+| Befehl | Verhalten |
+|---|---|
+| `align-all 15` | Prüft die erkannten Werkzeuge und richtet jedes mit mehr als 15° Abweichung auf dem Tisch aus. |
+| `check-tool ratchet 8` | Prüft nur die Ratsche, richtet sie bei Bedarf aus und lässt sie liegen. |
+| `bring ratchet 8` | Führt dieselbe Prüfung aus und greift bei der Person am zuletzt erkannten Greifpunkt, sobald die Ratsche innerhalb von 8° liegt. |
+
+Die [Animation](docs/tool-alignment.gif) zeigt eine um 90° verdrehte Ratsche. Im Modell stützt die rechte Backe ein Werkzeugende ab. Die linke Backe schwenkt auf einem Kreisbogen von links nach rechts. Nach jedem Stoß von höchstens 24° bestimmt Clanki die Lage neu. Wenn sich das Werkzeug kaum dreht oder die Kamera seine Längsachse nicht erkennt, bricht Clanki den Griff ab. Beim Sammelauftrag meldet er das betroffene Werkzeug und prüft das nächste. Die Tischkamera unterscheidet im vorhandenen Werkzeugsatz ein Exemplar pro Werkzeug-ID.
+
+Im Fenster von `uv run sim.py` holt **4** die anfangs quer liegende Ratsche. **Umschalt+1** bis **Umschalt+6** verdrehen einzelne Werkzeuge um 30°. **Umschalt+A** richtet den Tisch mit der Standardtoleranz aus. Die Simulation nimmt freien Platz und einen festen Stützkontakt an. Auf dem Pi liefert die kalibrierte Tischkamera die gemessene Lage. Die Ausrichtbewegung am echten RoArm erfordert noch eine kalibrierte Ansteuerung.
+
 ## ElevenLabs-Agent einrichten
 
 Key holen (meldet dich im Browser an und schreibt ihn nach `.env`), dann Agent anlegen:
@@ -115,14 +129,39 @@ uv run vision.py --cam 2             # andere Kamera
 uv run vision.py --cam pi0           # Pi-Kameramodul (pi0/pi1)
 uv run vision.py --cam 'udp://0.0.0.0:5000?overrun_nonfatal=1&fifo_size=500000'   # Stream von woanders
 uv run vision.py --image foto.jpg
-uv run vision.py calib               # 4 Marken auf dem Tisch anklicken -> calib.json
+uv run vision.py calib               # 4 Marken aus Armsicht anklicken -> calib.json
 ```
 
 Werkzeuge anlernen: Fotos mit `s` im Live-Fenster machen (Werkzeuge jedes Mal anders hinlegen), dann
 `uv run vision.py teach snaps/*.jpg` und je Werkzeug hineinklicken (`c` = nicht im Bild). Vorlagen landen in
 `models/tool-refs.npz` und werden ergänzt. Voraussetzung: heller, ruhiger Tisch, Werkzeuge berühren sich nicht
 und liegen nicht am Bildrand. Knöpfe oben in `table.py` (`DARK_DIFF`, `SAT_MIN`, `MIN_SIM` …).
-Kalibrierknöpfe Person: `PERSON_CONF`, `CAM_HFOV`, `PERSON_K`; Tisch: `TABLE_MARKS` (Lage der 4 Marken in Arm-Koordinaten, nachmessen!).
+Kalibrierknöpfe Person: `PERSON_CONF`, `CAM_HFOV`, `PERSON_K`.
+
+### Tischkamera und Greifer einmessen
+
+Im Clanki-Webmenü **Einmessen & Feinjustierung** (`/armcal`) liegen Livebild und kartesische Draufsicht nebeneinander. Der Ursprung liegt an der Arm-Basis. **+X** zeigt nach vorn, **+Y** nach links. Alle Maße im Menü sind Millimeter.
+
+1. Vom Arm aus in dieser Reihenfolge messen und im Bild anklicken: **rechts oben → links oben → links unten → rechts unten**. „Oben“ bezeichnet die vom Arm entfernte Tischkante. Die Armkoordinaten pro Ecke lassen sich eintippen oder direkt am geführten Arm übernehmen. Bei umgekehrtem Kamerablick die Ansicht horizontal oder vertikal spiegeln.
+2. Die radiale Krümmung so justieren, dass die Gitterlinien an bekannten geraden Kanten auch *zwischen* den vier Marken stimmen. Mit einem zusätzlichen Prüfpunkt an einer bekannten Stelle die angezeigten X/Y-Werte vergleichen. Vier Eckpunkte allein bestimmen die Linsenkrümmung nicht.
+3. Kamera-X/Y sowie Kamera- und Tischhöhe über demselben Boden eintragen, sobald sie gemessen sind. Leere X/Y-Felder verwenden zunächst die Mitte der eingemessenen Fläche. Die vier Marken reichen für Punkte auf dem Tisch. Für die Projektion oberhalb des Tisches braucht das Modell beide Höhen.
+4. Versatz, Backenseite und Greifhöhe am Prüfpunkt einstellen. **Einmessung speichern** übernimmt das Kameramodell und die Mechanik gemeinsam. Der Greiftest im selben Menü verwendet die gespeicherten Werte und bewegt den Arm erst beim ausdrücklich ausgelösten Test.
+
+Die Kameraansicht zeigt das Rohbild mit dem projizierten Modell. Die Werkzeugerkennung arbeitet mit dem entsprechend entzerrten Bild. Frühere `calib.json`-Dateien bleiben lesbar. In der automatischen Einmessung zeigt der Editor aus der Abbildung errechnete Referenzpunkte, bis vier echte Tischmarken gesetzt werden.
+
+### Sperrvolumen und Greifer
+
+Unter **Einmessen & Feinjustierung → Sperrzonen** eine Zone benennen und die äußersten Punkte im Arm-Koordinatensystem in mm erfassen. Zwei diagonal gegenüberliegende Ecken reichen aus. Aus den kleinsten und größten X-, Y- und Z-Werten aller Punkte entsteht ein achsenparalleler Quader. Draufsicht und Seitenansicht zeigen seine Ausdehnung.
+
+- **Armposition hinzufügen** übernimmt die gemessene Position. Zum Führen den Arm festhalten und die Motoren lösen. Bei aktiven Zonen zum Wiederfestsetzen in die angezeigte Freigabeposition zurückführen.
+- **Punkt langsam anfahren** fährt einen eingegebenen Punkt ausdrücklich über die gespeicherten Grenzen an. **Punkt neu messen** übernimmt anschließend die tatsächliche Position. **Sperrzonen und Greifer speichern** aktiviert den Entwurf dauerhaft in `calib.json`. Kameramarken und Kamerahöhe werden dafür nicht benötigt.
+- **Greiferlänge, Außenbreite, Höhe und Abstand** bestimmen die Hülle zur Kollisionsprüfung. Die Maße müssen den montierten Greifer einschließlich überstehender Teile abdecken. **Öffnungsweite und zulässige Schräglage** bestimmen, welche Werkzeugquerschnitte die Greifprüfung akzeptiert.
+
+Der RoArm-Treiber prüft bei aktiven Zonen vor dem Senden die aktuelle Rückmeldung und den gesamten geplanten XYZ-Weg. Er prüft die Hüllen von Sockel, Oberarm, Unterarm und Greifer einschließlich des Zusatzabstands. Berührung einer Zone sperrt den Befehl. Ungeprüfte Gelenkfahrten bleiben bei aktiver Zone gesperrt. Die Prüfung gilt für Clanki-Befehle am serienmäßigen M2 im Greifermodus. Handführung, Befehle anderer Steuerungen, mechanisches Nachschwingen und die tatsächliche Kontaktkraft liegen außerhalb des Modells. Die Werkbankprüfung am konkreten Aufbau steht aus.
+
+Die Grenzen der Quader werden beim Laden oder Speichern einmal aus den Messpunkten ermittelt. Pro Fahrt deckt die Prüfung den Weg mit Abschnitten von höchstens 12 mm ab und vergleicht die zusammengefassten Gelenk- und Greiferhüllen mit den gespeicherten Quadern. Zusätzliche Lehrpunkte im selben Quader verursachen während der Fahrt keinen zusätzlichen Rechenaufwand. Für einen freien Weg von 119 mm dauerte die reine Geometrieprüfung auf einem AMD64-Entwicklungsrechner rund 0,13 ms bei einer Zone, 0,22 ms bei acht und 0,55 ms bei 32 Zonen (Python 3.12, Median aus sieben Reihen à 150 Aufrufen). Die USB-Rückmeldung kommt hinzu. Eine Zeitmessung auf dem Pi steht aus.
+
+Unter **Fahren** schließt **Greifen** die Backen an Ort und Stelle. **Loslassen** öffnet einen manuell geschlossenen Greifer wieder. Für **Fistbump anbieten** den leeren Greifer zunächst mit freien Backen schließen und der Kamera die Hand zeigen. Bei der Meldung **Fistbump bereit** kann die Person den stillstehenden Greifer antippen. Stopp, Handverlust oder Zeitablauf beenden das Angebot. Die Simulation zeigt zusätzlich eine kurze Annäherung mit Abstand.
 
 Webcam eines anderen Rechners übers Netz schicken (Empfänger: `--cam 'udp://[::]:5000?overrun_nonfatal=1&fifo_size=500000'`):
 

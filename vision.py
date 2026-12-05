@@ -1,6 +1,6 @@
 """Vision: Vorderkamera = Person (Hailo-8 auf dem Pi, sonst YOLOE), Tischkamera = Werkzeuge (table.py: OpenCV + DINOv2).
 
-  uv run vision.py [--cam N|pi0|pi1|URL | --image bild.jpg]   Live-Ansicht mit Overlay
+  uv run vision.py [--front | --table] [--cam N|pi0|pi1|URL | --image bild.jpg]   Live-Ansicht mit Overlay
   uv run vision.py calib [--cam N]                Tisch kalibrieren (4 Marken anklicken)
   uv run vision.py teach bild1.jpg bild2.jpg …    Werkzeuge anlernen (ins Werkzeug klicken)
   uv run vision.py test                           Selbsttest der Geometrie
@@ -17,7 +17,9 @@ from itertools import combinations
 import cv2
 import numpy as np
 
+from alignment import ToolPose
 from robot import TOOLS
+from table_calibration import TABLE_MARKS, TableCalibration, draft_from_record, record_from_draft
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CALIB = os.path.join(HERE, "calib.json")
@@ -28,10 +30,7 @@ HAILO_HEF = "/usr/share/hailo-models/yolov8s_h8.hef"  # Pi 5 + AI HAT+ (Hailo-8)
 CAM_HFOV = math.radians(70)  # Kalibrierknopf: horizontales Sichtfeld der Vorderkamera
 PERSON_K = 1.0  # Kalibrierknopf: Personen-Boxhöhe (Anteil Bildhöhe) × Abstand in m; grob, LiDAR ist genauer
 
-# Arm-Koordinaten (m) der 4 Marken auf dem Tisch, gemessen ab Arm-Basis, x nach vorn, y nach links.
-# Reihenfolge beim Anklicken: vorne-links, vorne-rechts, hinten-rechts, hinten-links (vom Arm aus gesehen).
-TABLE_MARKS = [(0.35, 0.15), (0.35, -0.15), (0.12, -0.15), (0.12, 0.15)]
-
+MIN_AXIS_RATIO = 1.2  # Kalibrierknopf: Mindestverhältnis Länge/Breite für die Ausrichtung
 
 POSE_HEF = "/usr/share/hailo-models/yolov8s_pose_h8.hef"  # Person + 17 Körperpunkte (Handgelenke!) auf dem Hailo
 KPT_CONF = 0.5  # Kalibrierknopf: Körperpunkt gilt als gesehen
@@ -336,13 +335,24 @@ def person_detector():
 class Vision:
     def __init__(self, cameras=("front", "table")):
         """Am Roboter je Kamera eine Instanz; beide zusammen nur zum Testen an einer Webcam."""
-        self.H, self.roi = load_calib()
+        self.reload_calib()
         self.person_detector = person_detector() if "front" in cameras else None
         if "table" in cameras:
             from table import ToolFinder
             self.tool_finder = ToolFinder()
         else:
             self.tool_finder = None
+
+    def reload_calib(self):
+        self.table_calibration = TableCalibration.from_record(_calibration_record())
+        self.H, self.roi = self.table_calibration.H, self.table_calibration.roi
+
+    def rectify_table(self, frame):
+        """Tischbild vor Erkennung und Anzeige genau einmal entzerren."""
+        return self.table_calibration.rectify(frame)
+
+    def table_point(self, corrected_xy, height_m=0.0):
+        return self.table_calibration.table_point(corrected_xy, height_m)
 
     def detect(self, frame, person_conf=PERSON_CONF):
         """-> [{name, conf, box, center, angle, poly}] in Pixeln. angle = Längsachse in rad."""
@@ -380,13 +390,20 @@ class Vision:
 
     def tools(self, dets):
         """Tischkamera: name -> (x, y) in Arm-Koordinaten (bestes Exemplar je Werkzeug)."""
-        best = {}
-        for d in sorted(dets, key=lambda d: d["conf"]):
-            if d["name"] not in ("person", "unknown"):
-                best[d["name"]] = d["center"]
         if self.H is None:
             return {}
-        return {n: to_table(self.H, c) for n, c in best.items()}
+        return {n: to_table(self.H, d["center"]) for n, d in _best_tools(dets).items()}
+
+    def tool_poses(self, dets) -> dict[str, ToolPose]:
+        """Tischlage mit messbarer Längsachse je Werkzeug (m, rad ab Arm-x, links positiv)."""
+        if self.H is None:
+            return {}
+        poses = {}
+        for name, det in _best_tools(dets).items():
+            pose = table_pose(self.H, det)
+            if pose is not None:
+                poses[name] = pose
+        return poses
 
     @staticmethod
     def person(dets, shape, dist=None):
@@ -397,6 +414,36 @@ class Vision:
 
 # --- Geometrie (ohne Modell testbar) ---
 GRASP_THICK = 0.8  # Kalibrierknopf: Greifpunkt-Kandidaten = Stellen mit mind. so viel der maximalen Dicke
+
+
+def _best_tools(dets):
+    """Bestes Exemplar je Werkzeug im selben Bild, bei Gleichstand wie beim Greiftest das erste."""
+    best = {}
+    for d in dets:
+        name = d["name"]
+        if name not in ("person", "unknown") and (name not in best or d["conf"] > best[name]["conf"]):
+            best[name] = d
+    return best
+
+
+def table_pose(H, det):
+    """Kontur aus dem entzerrten Bild auf den Tisch projizieren, dort Achse und Maße bestimmen."""
+    poly = det.get("poly")
+    if poly is None or len(poly) < 3:
+        return None
+    contour = np.asarray(poly, dtype=np.float32).reshape(-1, 1, 2)
+    if not np.isfinite(contour).all() or cv2.contourArea(contour) == 0:
+        return None
+    metric = cv2.perspectiveTransform(contour, H)
+    if not np.isfinite(metric).all() or cv2.contourArea(metric) == 0:
+        return None
+    center, (length, width), angle_deg = cv2.minAreaRect(metric)
+    if length < width:
+        length, width = width, length
+        angle_deg += 90
+    if width <= 0 or length < MIN_AXIS_RATIO * width:
+        return None
+    return ToolPose(*center, math.radians(angle_deg) % math.pi, length, width, to_table(H, det["center"]))
 
 
 def grasp(poly, at=None):
@@ -436,26 +483,32 @@ MAX_SKEW = math.radians(45)  # so schräg zur Armrichtung geht noch
 GRIP_MAX_MM = 60.0           # Öffnungsweite des Greifers (nachmessen!)
 
 
-def grasp_check(H, poly, center, angle):
+def grasp_check(H, poly, center, angle, *, max_opening_mm=GRIP_MAX_MM, max_skew_deg=math.degrees(MAX_SKEW)):
     """Kann der Greifer hier überhaupt zupacken? -> None, "skew" (zu schräg) oder "wide" (zu breit)."""
     p = np.array(to_table(H, center))
     q = np.array(to_table(H, (center[0] + 10 * math.cos(angle), center[1] + 10 * math.sin(angle))))
     radial = math.atan2(p[1], p[0])
     axis = math.atan2(*(q - p)[::-1])
-    if abs(math.remainder(axis - radial, math.pi)) > MAX_SKEW:
+    if abs(math.remainder(axis - radial, math.pi)) > math.radians(max_skew_deg):
         return "skew"
     # Breite quer zur Armrichtung durch den Greifpunkt, in mm auf dem Tisch
     mm = cv2.perspectiveTransform(np.float32(poly).reshape(-1, 1, 2), H).reshape(-1, 2) * 1000
     across = np.array([-math.sin(radial), math.cos(radial)])
-    inside = [cv2.pointPolygonTest(mm, tuple(map(float, p * 1000 + t * across)), False) >= 0 for t in range(-150, 151)]
-    if not inside[150]:
+    def inside(t):
+        return cv2.pointPolygonTest(mm, tuple(map(float, p * 1000 + t * across)), False) >= 0
+
+    if not inside(0):
         return None  # Greifpunkt knapp neben der Kontur (Rundung): nicht blockieren
-    lo = hi = 150
-    while lo > 0 and inside[lo - 1]:
+    lo = hi = 0
+    while inside(lo - 1):
         lo -= 1
-    while hi < 300 and inside[hi + 1]:
+        if -lo > max_opening_mm:
+            return "wide"
+    while inside(hi + 1):
         hi += 1
-    return "wide" if hi - lo > GRIP_MAX_MM else None
+        if hi - lo > max_opening_mm:
+            return "wide"
+    return None
 
 
 GRIP_DIFF = 35      # Graustufen: so viel Unterschied zum Bild vor dem Griff = Arm
@@ -541,12 +594,17 @@ def make_calib(pixels):
     return H
 
 
-def load_calib():
-    """-> (Homographie, Tischzone in Pixeln) oder (None, None)."""
+def _calibration_record():
     if not os.path.exists(CALIB):
-        return None, None
-    c = json.load(open(CALIB))
-    return np.array(c["H"], dtype=np.float64), c["pixels"]
+        return {}
+    with open(CALIB, encoding="utf-8") as file:
+        return json.load(file)
+
+
+def load_calib():
+    """-> (Homographie, Tischzone in entzerrten Pixeln) oder (None, None)."""
+    calib = TableCalibration.from_record(_calibration_record())
+    return calib.H, calib.roi
 
 
 # --- Kommandozeile ---
@@ -681,13 +739,16 @@ def draw(frame, dets, vision, main=None):
 
 
 def live(args):
-    vision, grab = Vision(), open_source(args)
+    cameras = ("front",) if "--front" in args else ("table",) if "--table" in args else ("front", "table")
+    vision, grab = Vision(cameras), open_source(args)
     os.makedirs(os.path.join(HERE, "snaps"), exist_ok=True)
     while True:
         frame = grab()
         if frame is None:
             break
         raw = frame.copy()
+        if "table" in cameras:
+            frame = vision.rectify_table(frame)
         t = time.perf_counter()
         dets = vision.detect(frame)
         draw(frame, dets, vision)
@@ -704,21 +765,29 @@ def live(args):
 
 
 def calib(args):
+    from calibration_web import read_record, write_record
     frame = open_source(args)()
+    size = (frame.shape[1], frame.shape[0])
+    previous, revision = read_record(CALIB)
+    draft = draft_from_record(previous, size)
     clicks = []
-    names = ["vorne-links", "vorne-rechts", "hinten-rechts", "hinten-links"]
+    names = ["oben rechts", "oben links", "unten links", "unten rechts"]
     cv2.namedWindow("Kalibrierung")
     cv2.setMouseCallback("Kalibrierung", lambda e, x, y, *_: e == cv2.EVENT_LBUTTONDOWN and clicks.append((x, y)))
     while len(clicks) < 4:
         img = frame.copy()
         for c in clicks:
             cv2.circle(img, c, 6, (0, 0, 255), -1)
-        cv2.putText(img, f"Klick Marke {names[len(clicks)]} {TABLE_MARKS[len(clicks)]}", (10, 25),
+        cv2.putText(img, f"Vom Arm: {names[len(clicks)]} {draft['arm_mm'][len(clicks)][:2]} mm", (10, 25),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
         cv2.imshow("Kalibrierung", img)
         if cv2.waitKey(30) & 0xFF == ord("q"):
             return
-    json.dump({"H": make_calib(clicks).tolist(), "pixels": clicks}, open(CALIB, "w"), indent=1)
+    draft["raw_pixels"] = clicks
+    record = record_from_draft(previous, draft, size)
+    if read_record(CALIB)[1] != revision:
+        raise ValueError("Einmessung wurde inzwischen geändert. Neue Einmessung laden.")
+    write_record(CALIB, record)
     print(f"gespeichert: {CALIB}")
 
 

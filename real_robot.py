@@ -701,11 +701,98 @@ def armcal_action(robot, action, query):
         ARMCAL.update(pairs=[], loose=False)
         return (f"Fertig: Tischhöhe {z_table:.0f} mm, Abweichung an den Kreuzen höchstens {err:.1f} mm. "
                 "Motoren wieder fest. Gespeichert in calib.json.")
+    if action == "auto":
+        if ARMCAL.get("auto"):
+            return "Läuft schon."
+        threading.Thread(target=autocal, args=(robot,), daemon=True).start()
+        return "Automatisch einmessen startet. Arm fährt gleich los, Bereich frei halten."
     if action == "reset":
         arm.torque(True)
         ARMCAL.update(pairs=[], arm=None, loose=False)
         return "Abgebrochen, Motoren wieder fest."
     return ""
+
+
+AUTOCAL_Z = 15.0    # mm über der Tischfläche fährt der Greifer beim automatischen Einmessen
+AUTOCAL_REACH = (130.0, 420.0)  # mm: nur Punkte in dieser Entfernung von der Arm-Basis anfahren
+
+
+def autocal(robot):
+    """Automatisch einmessen: Arm fährt ein 3x3-Raster ab, die Tischkamera findet jeweils die Greiferspitze
+    (Bild gegen Bild ohne Arm), daraus Ausgleichs-Homographie über alle Punkte. Tischhöhe bleibt aus der letzten
+    Einmessung (sieht die Kamera nicht). Läuft im Hintergrund; Fortschritt in ARMCAL["msg"]."""
+    import json
+    import cv2
+    import numpy as np
+    import roarm
+    import vision
+    a = robot.arm_dev
+    ARMCAL["auto"] = True
+    try:
+        c = json.load(open(vision.CALIB)) if os.path.exists(vision.CALIB) else {}
+        z_table = c.get("z_table_mm")
+        if z_table is None:
+            ARMCAL["msg"] = "Erst einmal von Hand einmessen: die Tischhöhe kann die Kamera nicht messen."
+            return
+        if c.get("arm_mm"):  # Raster im Bereich der letzten Einmessung, etwas nach innen
+            xy = np.array([p[:2] for p in c["arm_mm"]])
+            lo, hi = xy.min(0), xy.max(0)
+            lo, hi = lo + 0.15 * (hi - lo), hi - 0.15 * (hi - lo)
+        else:
+            lo, hi = np.array([150.0, -150.0]), np.array([350.0, 150.0])
+        targets = [(x, y) for x in np.linspace(lo[0], hi[0], 3) for y in np.linspace(lo[1], hi[1], 3)
+                   if AUTOCAL_REACH[0] <= math.hypot(x, y) <= AUTOCAL_REACH[1]]
+        v, grab = robot.table_source()
+        frames = []
+        with robot._arm_lock:
+            a.grip(True)
+            a.rest()
+            time.sleep(1.0)
+            before = grab().copy()
+            for k, (x, y) in enumerate(targets):
+                ARMCAL["msg"] = f"Automatisch einmessen: Punkt {k + 1} von {len(targets)} …"
+                a.move(x, y, z_table + AUTOCAL_Z)
+                time.sleep(0.8)
+                frames.append(grab().copy())
+            a.rest()
+            a.grip(False, wait=False)
+        # Arm-Sockel im Bild: aus der alten Einmessung, sonst wo der Arm in allen Bildern steht
+        if v.H is not None:
+            base = cv2.perspectiveTransform(np.float32([[[0, 0]]]), np.linalg.inv(v.H))[0, 0]
+        else:
+            masks = [vision.arm_mask(before, f) > 0 for f in frames]
+            ys, xs = np.nonzero(np.mean(masks, 0) > 0.8)
+            base = (xs.mean(), ys.mean()) if len(xs) else (0, 0)
+        pix, arm_xy, used = [], [], []
+        for (x, y), f in zip(targets, frames):
+            tip = vision.arm_tip_pixel(before, f, base)
+            if tip is None:
+                continue
+            r = math.hypot(x, y)  # gefahren wird die Greifermitte, sichtbar ist die Spitze davor
+            pix.append(tip)
+            arm_xy.append(((x + vision.TIP_AHEAD * 1000 * x / r) / 1000, (y + vision.TIP_AHEAD * 1000 * y / r) / 1000))
+            used.append([x, y, z_table])
+        if len(pix) < 6:
+            ARMCAL["msg"] = f"Nur {len(pix)} von {len(targets)} Punkten im Bild gefunden. Sieht die Kamera den Tisch?"
+            return
+        H, err = vision.fit_table(pix, arm_xy)
+        if H is None:
+            ARMCAL["msg"] = "Rechnung ging nicht. Bitte nochmal oder von Hand einmessen."
+            return
+        # Ablagezone: das abgefahrene Raster, 15 % größer
+        hull = cv2.convexHull(np.float32(pix)).reshape(-1, 2)
+        mid = hull.mean(0)
+        zone = [[float(v_) for v_ in mid + 1.15 * (p - mid)] for p in hull]
+        c.update({"H": H.tolist(), "pixels": zone, "arm_mm": used, "auto": True})
+        json.dump(c, open(vision.CALIB, "w"), indent=1)
+        v.H, v.roi = vision.load_calib()
+        good = sorted(err)[:max(1, len(err) - 1)]
+        ARMCAL["msg"] = (f"Fertig: {len(pix)} Punkte, Abweichung im Mittel {np.mean(good):.1f} mm, "
+                         f"höchstens {max(err):.1f} mm. Gespeichert in calib.json.")
+    except Exception as e:
+        ARMCAL["msg"] = f"Automatisch einmessen fehlgeschlagen: {e}"
+    finally:
+        ARMCAL["auto"] = False
 
 
 ARMTEST = {"msg": "", "running": False}
@@ -811,7 +898,13 @@ def armcal_page():
     loose = "" if ARMCAL["loose"] else (
         note("<b>Vorher den Arm festhalten</b>, er fällt sonst herunter!", warn=True)
         + '<div class=actions><a role=button class=contrast href="/armcal/loose">Motoren locker</a></div>')
-    return html("Arm einmessen", f"""<hgroup><h2>Arm einmessen</h2><p>Kreuz {k} von 4</p></hgroup>
+    auto = (f"""<meta http-equiv=refresh content=2><article class=pad aria-busy=true>{ARMCAL["msg"]}</article>"""
+            if ARMCAL.get("auto") else "")
+    return html("Arm einmessen", f"""{auto}<hgroup><h2>Arm einmessen</h2><p>Automatisch: der Arm fährt selbst 9 Punkte ab,
+die Kamera findet jeweils den Greifer (ca. 1 Minute, keine Kreuze nötig; Tischhöhe bleibt aus der letzten
+Einmessung). Oder von Hand mit 4 Kreuzen.</p></hgroup>
+<div class=actions><a role=button href="/armcal/auto">Automatisch einmessen</a></div>
+<h4>Von Hand: Kreuz {k} von 4</h4>
 <progress value="{n - 1}" max=4></progress>{note(ARMCAL["msg"])}{loose}
 <ol><li>Greiferspitze genau auf Kreuz {k} führen</li>
 <li><a role=button href="/armcal/arm">Arm-Position übernehmen</a></li>

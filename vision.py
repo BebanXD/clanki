@@ -288,6 +288,35 @@ def gripper_center(before, after, H, target, near=0.10):
     return tuple(float(v) for v in tip - TIP_AHEAD * u)
 
 
+def arm_mask(before, after):
+    """Was sich gegenüber dem Bild ohne Arm geändert hat (= der Arm), als Maske."""
+    g0 = cv2.GaussianBlur(cv2.cvtColor(before, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    g1 = cv2.GaussianBlur(cv2.cvtColor(after, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    return cv2.morphologyEx(((cv2.absdiff(g0, g1) > GRIP_DIFF) * 255).astype(np.uint8), cv2.MORPH_OPEN,
+                            np.ones((5, 5), np.uint8))
+
+
+def arm_tip_pixel(before, after, base_px):
+    """Greiferspitze im Bild: der geänderte Bildpunkt, der am weitesten vom Arm-Sockel (base_px) weg ist
+    (Mittel der äußersten 1 %). -> (x, y) Pixel oder None."""
+    ys, xs = np.nonzero(arm_mask(before, after))
+    if len(xs) < 50:
+        return None
+    d = np.hypot(xs - base_px[0], ys - base_px[1])
+    far = d >= np.percentile(d, 99)
+    return float(xs[far].mean()), float(ys[far].mean())
+
+
+def fit_table(pix, arm_xy):
+    """Pixel <-> Arm-Koordinaten (m) -> (Homographie, Abweichung je Punkt in mm). Ausgleich über alle Punkte,
+    grobe Ausreißer (Greifer falsch erkannt) per RANSAC raus."""
+    H, inl = cv2.findHomography(np.float32(pix), np.float32(arm_xy), cv2.RANSAC, 0.015)
+    if H is None:
+        return None, []
+    err = [math.dist(to_table(H, p), a) * 1000 for p, a in zip(pix, arm_xy)]
+    return H, err
+
+
 def bearing(px, width):
     return -(px - width / 2) / (width / 2) * CAM_HFOV / 2  # links positiv, wie im Robot-Vertrag
 
@@ -504,6 +533,16 @@ def selftest():
     assert choose_person([far_big, near_small], (480, 640))[0] is far_big
     lidar_m = lambda p: 0.8 if p[0] < 0 else 2.5  # LiDAR: rechts im Bild (Winkel < 0) steht jemand bei 0,8 m
     assert choose_person([far_big, near_small], (480, 640), lidar_m)[0] is near_small
+    # Automatisches Einmessen: Spitze = weitester geänderter Punkt vom Sockel; Umrechnung aus 9 Punkten
+    tip = arm_tip_pixel(before, after, (100, 200))
+    assert math.dist(tip, (400, 250)) < 12, tip
+    Hs = np.array([[1.2e-3, 1e-4, -0.1], [-2e-4, 1.1e-3, -0.25], [1e-6, 2e-6, 1.0]])
+    grid = [(x, y) for x in (100, 300, 500) for y in (80, 240, 400)]
+    arm_pts = [to_table(Hs, p) for p in grid]
+    noisy = [(x + (i % 3 - 1) * 1.5, y) for i, (x, y) in enumerate(grid)]
+    noisy[4] = (noisy[4][0] + 120, noisy[4][1])  # ein falsch erkannter Greifer
+    Hf, err = fit_table(noisy, arm_pts)
+    assert sorted(err)[-2] < 4 and max(err) > 50, err  # Ausreißer fällt auf, der Rest passt auf wenige mm
     # Personenrichtung: links im Bild = positiver Winkel
     assert bearing(0, 640) > 0 > bearing(640, 640) and bearing(320, 640) == 0
     print("ok")

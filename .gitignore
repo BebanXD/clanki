@@ -9,6 +9,7 @@ models/*
 !models/hey_clanki.onnx
 calib.json
 snaps/
+grasplog/
 wakeword/
 hailort.log
 calib_front.json

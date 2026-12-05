@@ -110,9 +110,10 @@ class Vision:
 GRASP_THICK = 0.8  # Kalibrierknopf: Greifpunkt-Kandidaten = Stellen mit mind. so viel der maximalen Dicke
 
 
-def grasp(poly):
+def grasp(poly, at=None):
     """Greifpunkt auf dem Werkzeug: unter den dicksten Stellen (meist der Griff) die dem Schwerpunkt nächste.
     Die Mitte des umschließenden Rechtecks läge bei L-förmigen Werkzeugen in der Luft.
+    at = schon bekannter Greifpunkt (angelernt, table.taught_grasp): dann nur noch der Winkel dort.
     Winkel = Längsachse des Werkzeugs rund um den Greifpunkt (der Greifer schließt quer dazu)."""
     pts = np.asarray(poly, dtype=np.float32).reshape(-1, 2)
     x0, y0 = np.floor(pts.min(0)) - 2
@@ -125,6 +126,8 @@ def grasp(poly):
     cx, cy = m["m10"] / m["m00"], m["m01"] / m["m00"]
     i = int(np.argmin((xs - cx) ** 2 + (ys - cy) ** 2))
     gx, gy = float(xs[i]), float(ys[i])
+    if at is not None:
+        gx, gy = at[0] - x0, at[1] - y0
     # Achse: Hauptrichtung der Werkzeugpixel in der Umgebung des Greifpunkts
     r = max(4 * dist.max(), 10)
     yy, xx = np.nonzero(mask)
@@ -132,6 +135,34 @@ def grasp(poly):
     cov = np.cov(np.stack([xx[near] - gx, yy[near] - gy]))
     vx, vy = np.linalg.eigh(cov)[1][:, -1]
     return (gx + x0, gy + y0), math.atan2(vy, vx) % math.pi
+
+
+# Greifer ohne drehbares Handgelenk, Backen schließen seitlich (quer zur Richtung Arm-Basis -> Greifpunkt):
+# das Werkzeug muss dort ungefähr in Armrichtung liegen und schmal genug sein. Kalibrierknöpfe:
+MAX_SKEW = math.radians(45)  # so schräg zur Armrichtung geht noch
+GRIP_MAX_MM = 60.0           # Öffnungsweite des Greifers (nachmessen!)
+
+
+def grasp_check(H, poly, center, angle):
+    """Kann der Greifer hier überhaupt zupacken? -> None, "skew" (zu schräg) oder "wide" (zu breit)."""
+    p = np.array(to_table(H, center))
+    q = np.array(to_table(H, (center[0] + 10 * math.cos(angle), center[1] + 10 * math.sin(angle))))
+    radial = math.atan2(p[1], p[0])
+    axis = math.atan2(*(q - p)[::-1])
+    if abs(math.remainder(axis - radial, math.pi)) > MAX_SKEW:
+        return "skew"
+    # Breite quer zur Armrichtung durch den Greifpunkt, in mm auf dem Tisch
+    mm = cv2.perspectiveTransform(np.float32(poly).reshape(-1, 1, 2), H).reshape(-1, 2) * 1000
+    across = np.array([-math.sin(radial), math.cos(radial)])
+    inside = [cv2.pointPolygonTest(mm, tuple(map(float, p * 1000 + t * across)), False) >= 0 for t in range(-150, 151)]
+    if not inside[150]:
+        return None  # Greifpunkt knapp neben der Kontur (Rundung): nicht blockieren
+    lo = hi = 150
+    while lo > 0 and inside[lo - 1]:
+        lo -= 1
+    while hi < 300 and inside[hi + 1]:
+        hi += 1
+    return "wide" if hi - lo > GRIP_MAX_MM else None
 
 
 def bearing(px, width):
@@ -280,6 +311,25 @@ def selftest():
     assert cv2.pointPolygonTest(np.float32(L), (gx, gy), False) > 0, (gx, gy)
     assert 200 <= gx <= 230 and abs(a - math.pi / 2) < 0.2, (gx, gy, a)
     assert abs(a - math.pi / 2) < 0.01, a
+    # angelernter Greifpunkt am Stiel des L: Punkt bleibt, Winkel folgt dem Stiel (waagerecht), nicht dem Griff
+    (gx, gy), a = grasp(L, at=(60, 5))
+    assert (gx, gy) == (60, 5) and min(a, math.pi - a) < 0.1, (gx, gy, a)
+    # Ausschnitt-Abbildung (für Greifpunkte): eine markierte Stelle landet im Ausschnitt an der berechneten Stelle
+    from table import crop
+    frame = np.full((300, 400, 3), 255, np.uint8)
+    tool = np.int32([[50, 200], [300, 80], [310, 100], [60, 220]]).reshape(-1, 1, 2)
+    cv2.fillPoly(frame, [tool], (60, 60, 60))
+    cv2.circle(frame, (250, 110), 4, (0, 0, 255), -1)
+    img, A = crop(frame, tool, transform=True)
+    px, py = (A @ (250, 110, 1.0)).round().astype(int)
+    assert img[py, px, 2] > 200 and img[py, px, 0] < 80, img[py, px]
+    # Greifbarkeit: Arm-Koordinaten = Pixel / 1000 (1 px = 1 mm), Arm-Basis bei (0, 0), Greifpunkt bei x = 300
+    H1 = np.diag([1e-3, 1e-3, 1.0])
+    stick = [(250, -5), (350, -5), (350, 5), (250, 5)]  # zeigt vom Arm weg, 10 mm breit
+    assert grasp_check(H1, stick, (300, 0), 0.0) is None
+    assert grasp_check(H1, stick, (300, 0), math.pi / 2) == "skew"  # quer zum Arm
+    block = [(270, -40), (330, -40), (330, 40), (270, 40)]  # 80 mm breit
+    assert grasp_check(H1, block, (300, 0), 0.0) == "wide"
     # Personenrichtung: links im Bild = positiver Winkel
     assert bearing(0, 640) > 0 > bearing(640, 640) and bearing(320, 640) == 0
     print("ok")

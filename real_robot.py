@@ -64,6 +64,7 @@ def load_front_calib():
 
 TABLE_SECONDS = 0.0  # so lange "fährt" der Tisch; 0, solange es keinen Hubtisch gibt (dann echte Rückmeldung)
 PICK_CHECK_M = 0.03  # liegt das Werkzeug nach dem Greifen noch so nah an der alten Stelle: daneben gegriffen
+GRASPLOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grasplog")  # jeder Greifversuch: Bilder + Daten
 PICK_OFFSET = [0.0, 0.0]  # mm (x vom Arm weg, y nach links): Korrektur fürs Greifen, aus calib.json
 
 
@@ -229,6 +230,9 @@ class RealRobot:
         log(f"Arm greift {name} bei ({x:.2f}, {y:.2f}) m")
         self.holding, self.arm = name, "holding"
         self._pick_xy, self._grip_ok = (x, y), True
+        # Was die Tischkamera vor dem Griff sah: daraus wird nach dem Griff gelernt (pick_ok)
+        dets = [d for d in self.table_dets if d["name"] == name]
+        self._attempt = (self.table_frame, max(dets, key=lambda d: d["conf"])) if dets else None
 
         def job(a):
             self._grip_ok = a.pick(x * 1000 + PICK_OFFSET[0], y * 1000 + PICK_OFFSET[1])
@@ -237,18 +241,66 @@ class RealRobot:
                 a.handover()  # gleich in Übergabepose: aus dem Kamerabild, und die Übergabe geht danach sofort
         self._arm_job(job, 2.5)
 
+    def grasp_problem(self, name):
+        """Vor dem Griff (nach tools()): kann der Greifer das Werkzeug dort packen? -> None, "skew", "wide"."""
+        import vision
+        dets = [d for d in self.table_dets if d["name"] == name]
+        H = self._table[0].H if self._table else None
+        if not dets or H is None:
+            return None
+        d = max(dets, key=lambda d: d["conf"])
+        return vision.grasp_check(H, d["poly"], d["center"], d["angle"])
+
     def pick_ok(self):
         """Hat das Greifen geklappt? Greifer nicht ganz zu UND das Werkzeug liegt nicht mehr an seiner Stelle
         (Tischkamera). Ohne echten Arm: ja."""
         if not self.arm_dev:
             return True
-        if not self._grip_ok:
-            return False
-        pos = self.tools().get(self.holding)
-        if pos is not None and math.dist(pos, self._pick_xy) < PICK_CHECK_M:
-            log(f"{self.holding} liegt noch da: daneben gegriffen")
-            return False
-        return True
+        ok = self._grip_ok
+        if ok:
+            pos = self.tools().get(self.holding)
+            if pos is not None and math.dist(pos, self._pick_xy) < PICK_CHECK_M:
+                log(f"{self.holding} liegt noch da: daneben gegriffen")
+                ok = False
+        if ok:
+            threading.Thread(target=self._learn, args=(self.holding, ok), daemon=True).start()
+        else:
+            self._learn(self.holding, ok)  # sofort: der nächste Versuch soll die Fehlstelle schon meiden
+        return ok
+
+    def _learn(self, name, ok):
+        """Aus dem Griff lernen: Greifstelle als gut/schlecht merken (nächster Versuch meidet Fehlstellen);
+        gelungen heißt auch, dass es wirklich dieses Werkzeug war -> Ausschnitt als neue Erkennungs-Vorlage.
+        Dazu Protokoll in grasplog/ (Bild davor/danach + Daten)."""
+        if not self._attempt or self._attempt[0] is None:
+            return
+        import json
+        import cv2
+        import table
+        frame, d = self._attempt
+        contour = d["poly"].astype("int32").reshape(-1, 1, 2)
+        try:
+            finder = self.table_source()[0].tool_finder
+            with self._detect_lock:
+                table.save_grasps([(frame, contour, name, d["center"], ok)], embed=finder.embed)
+                if ok:
+                    table.save_refs([(frame, contour, name)], embed=finder.embed)
+                finder.reload()
+            os.makedirs(GRASPLOG, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            cv2.imwrite(f"{GRASPLOG}/{stamp}-vorher.jpg", frame)
+            if self.table_frame is not None:
+                cv2.imwrite(f"{GRASPLOG}/{stamp}-nachher.jpg", self.table_frame)
+            fb = getattr(self.arm_dev, "last_fb", None) or {}
+            with open(f"{GRASPLOG}/versuche.jsonl", "a") as f:
+                f.write(json.dumps({"zeit": stamp, "werkzeug": name, "ok": ok, "greifer_ok": self._grip_ok,
+                                    "punkt_px": [round(v, 1) for v in d["center"]],
+                                    "winkel": round(d["angle"], 3), "gelernt_sim": d.get("grasp_sim"),
+                                    "arm_m": [round(v, 4) for v in self._pick_xy],
+                                    "greifer_t": fb.get("t"), "greifer_last": fb.get("torH")}) + "\n")
+            log(f"Gelernt aus Griff: {name} {'gut' if ok else 'daneben'}")
+        except Exception as e:
+            log(f"Lernen aus Griff fehlgeschlagen: {e}")
 
     def arm_handover(self):
         log("Arm reicht rüber")
@@ -557,26 +609,58 @@ def teach_page():
         for i, d in enumerate(TEACH.get("dets", []))) or "<p class=hint>Keine Teile auf dem Tisch gefunden.</p>"
     return html("Anlernen", f"""<hgroup><h2>Werkzeuge anlernen</h2>
 <p>Jedes Teil richtig benennen, dann speichern. Hände oder Fremdes auf „ignorieren“.
-Am besten mehrmals mit anders hingelegten Werkzeugen.</p></hgroup>
-<div class=cams><article><img src="/teach.jpg" alt="Tischbild mit nummerierten Teilen"></article>
-<article class=pad><form method=post action="/teach">{rows}
+Am besten mehrmals mit anders hingelegten Werkzeugen. <b>Greifpunkt:</b> ins Bild klicken, wo der Greifer das
+Werkzeug packen soll (ein Klick je Werkzeug; nochmal klicken setzt ihn neu). Gut: Gelenk der Zange, Mitte vom Griff,
+bei L-Formen nahe der Ecke.</p></hgroup>
+<div class=cams><article style="position:relative"><img id=snap src="/teach.jpg" alt="Tischbild mit nummerierten Teilen"
+style="cursor:crosshair"><div id=dots></div></article>
+<article class=pad><form method=post action="/teach">{rows}<input type=hidden name=grasps id=grasps>
 <div class=actions><button>Vorlagen speichern</button>
-<a role=button class="secondary outline" href="/teach">neues Bild</a></div></form></article></div>""", here="/teach")
+<a role=button class="secondary outline" href="/teach">neues Bild</a></div></form></article></div>
+<script>
+const snap = document.getElementById("snap"), dots = document.getElementById("dots"), field = document.getElementById("grasps");
+const clicks = [];
+snap.addEventListener("click", e => {{
+  const r = snap.getBoundingClientRect();
+  clicks.push([Math.round((e.clientX - r.left) * snap.naturalWidth / r.width),
+               Math.round((e.clientY - r.top) * snap.naturalHeight / r.height)]);
+  field.value = clicks.map(c => c.join(",")).join(";");
+  const d = document.createElement("div");
+  d.style.cssText = `position:absolute;left:${{e.clientX - r.left + snap.offsetLeft - 7}}px;top:${{e.clientY - r.top + snap.offsetTop - 7}}px;` +
+    "width:14px;height:14px;border-radius:50%;background:#f33;border:2px solid #fff;pointer-events:none";
+  dots.appendChild(d);
+}});
+</script>""", here="/teach")
 
 
 def teach_save(robot, form):
     """Formular -> neue Vorlagen; die Erkennung nutzt sie sofort. -> Text fürs Ergebnis."""
     import numpy as np
     import table
+    import cv2
+    dets = TEACH.get("dets", [])
     items = [(TEACH["frame"], d["poly"].astype("int32").reshape(-1, 1, 2), form[str(i)])
-             for i, d in enumerate(TEACH.get("dets", [])) if form.get(str(i)) in TOOLS]
+             for i, d in enumerate(dets) if form.get(str(i)) in TOOLS]
+    # Greifpunkt-Klicks dem Teil zuordnen, in dem sie liegen; je Teil zählt der letzte Klick
+    clicked = {}
+    for c in filter(None, form.get("grasps", "").split(";")):
+        x, y = map(float, c.split(","))
+        for i, d in enumerate(dets):
+            if form.get(str(i)) in TOOLS and cv2.pointPolygonTest(d["poly"], (x, y), False) >= 0:
+                clicked[i] = (x, y)
+    grasps = [(TEACH["frame"], dets[i]["poly"].astype("int32").reshape(-1, 1, 2), form[str(i)], p, True)
+              for i, p in clicked.items()]
     if not items:
         return "Nichts ausgewählt, nichts gespeichert."
     finder = robot.table_source()[0].tool_finder
     with robot._detect_lock:
         counts = table.save_refs(items, embed=finder.embed)
-        finder.refs = np.load(table.REFS)
-    return f"Gespeichert: {len(items)} Vorlagen. Bestand: " + ", ".join(f"{n} {c}x" for n, c in counts.items())
+        gcounts = table.save_grasps(grasps, embed=finder.embed) if grasps else {}
+        finder.reload()
+    msg = f"Gespeichert: {len(items)} Vorlagen. Bestand: " + ", ".join(f"{n} {c}x" for n, c in counts.items())
+    if grasps:
+        msg += ". Greifpunkte: " + ", ".join(f"{n} {c}x" for n, c in gcounts.items())
+    return msg
 
 
 PAGE = html("Stream", """<div class=cams>

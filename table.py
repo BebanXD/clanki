@@ -10,6 +10,7 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REFS = os.path.join(HERE, "models/tool-refs.npz")
+GRASPS = os.path.join(HERE, "models/grasp-refs.npz")  # angelernte Greifpunkte: DINOv2-Merkmal der Bildstelle
 
 # Kalibrierknöpfe
 BG_MEDIAN = 21      # Median-Fenster auf 1/4-Bild (~84 px im Original), größer als das breiteste Werkzeug
@@ -21,6 +22,11 @@ MIN_SIM = 0.45      # darunter: "unknown"
 ZONE_MIN = 0.2      # helle Ablagefläche muss mindestens so viel vom Bild ausmachen, sonst ganzes Bild
 ZONE_MAX_SAT = 45   # Ablagefläche ist farblos (weiß/grau); Holz, Teppich usw. sind gesättigter
 ZONE_INSET = 15     # px; so weit wird ihr Rand eingezogen (Kante und Schatten zählen nicht als Werkzeug)
+GRASP_MIN_SIM = 0.5  # angelernte Greifstelle muss mindestens so ähnlich sein, sonst Formregel (vision.grasp)
+GRASP_NEG_W = 1.0    # Abzug für Ähnlichkeit zu Stellen, an denen ein Griff schon schiefging
+GRASP_DIST_W = 0.5   # nur Fehlgriffe bekannt: nahe an der Formregel bleiben (Abzug je Werkzeuglänge Abstand)
+MAX_REFS = 40        # Vorlagen je Werkzeug (automatisch gelernte kommen dazu, älteste fliegen raus)
+PATCH = 14           # DINOv2-Bildstück in px (224/14 = 16 x 16 Stücke je Ausschnitt)
 
 
 def find_zone(frame):
@@ -73,8 +79,9 @@ def segment(frame, roi=None, border=False):
     return [c for c in contours if MIN_AREA * area < cv2.contourArea(c) < MAX_AREA * area and (border or inside(c))]
 
 
-def crop(frame, contour, size=224):
-    """Werkzeug ausschneiden, Längsachse waagerecht drehen, Rest weiß, quadratisch auf size."""
+def crop(frame, contour, size=224, transform=False):
+    """Werkzeug ausschneiden, Längsachse waagerecht drehen, Rest weiß, quadratisch auf size.
+    transform=True: zusätzlich die 2x3-Abbildung Bild -> Ausschnitt (für Greifpunkte)."""
     (cx, cy), (w, h), a = cv2.minAreaRect(contour)
     if w < h:
         w, h, a = h, w, a + 90
@@ -87,8 +94,12 @@ def crop(frame, contour, size=224):
     side = int(max(w, h) * 1.1) + 2
     x0, y0 = int(cx - side / 2), int(cy - side / 2)
     pad = cv2.copyMakeBorder(rot, side, side, side, side, cv2.BORDER_CONSTANT, value=(255, 255, 255))
-    out = pad[y0 + side:y0 + 2 * side, x0 + side:x0 + 2 * side]
-    return cv2.resize(out, (size, size))
+    out = cv2.resize(pad[y0 + side:y0 + 2 * side, x0 + side:x0 + 2 * side], (size, size))
+    if not transform:
+        return out
+    A = M.copy()
+    A[:, 2] -= (x0, y0)
+    return out, A * (size / side)
 
 
 class Embedder:
@@ -102,26 +113,40 @@ class Embedder:
 
     def __call__(self, crops):
         """BGR-Ausschnitte -> normierte Merkmale (N, 384)."""
+        return self.features(crops)[0]
+
+    def features(self, crops):
+        """-> (Merkmal je Ausschnitt (N, 384), Merkmal je 14-px-Bildstück (N, 16, 16, 384)), normiert.
+        Beides aus demselben Durchlauf; das Gesamtmerkmal ist dasselbe wie model(x)."""
         if not crops:
-            return np.zeros((0, 384), np.float32)
+            return np.zeros((0, 384), np.float32), np.zeros((0, 16, 16, 384), np.float32)
         x = self.torch.from_numpy(np.stack([c[..., ::-1] for c in crops]).copy()).permute(0, 3, 1, 2).float() / 255
         with self.torch.no_grad():
-            f = self.model((x - self.mean) / self.std)
-        return self.torch.nn.functional.normalize(f, dim=-1).numpy()
+            f = self.model.forward_features((x - self.mean) / self.std)
+        norm = self.torch.nn.functional.normalize
+        n = crops[0].shape[0] // PATCH
+        return (norm(f["x_norm_clstoken"], dim=-1).numpy(),
+                norm(f["x_norm_patchtokens"], dim=-1).reshape(len(crops), n, n, -1).numpy())
 
 
 class ToolFinder:
     def __init__(self):
         self.embed = Embedder()
+        self.reload()
+
+    def reload(self):
+        """Vorlagen und Greifstellen neu laden (nach Anlernen oder Lernen aus einem Griff)."""
         self.refs = np.load(REFS) if os.path.exists(REFS) else None
+        self.grasps = np.load(GRASPS) if os.path.exists(GRASPS) else None
 
     def detect(self, frame, roi=None):
         """-> [{name, conf, box, center, angle, poly}] wie vision.Vision.detect."""
         from vision import grasp
         contours = segment(frame, roi)
-        crops = [crop(frame, c) for c in contours]
+        cut = [crop(frame, c, transform=True) for c in contours]
+        crops = [c for c, _ in cut]
         # Drehung um 180° ist nach dem Ausrichten noch offen: beide Lagen vergleichen, bessere zählt
-        feats = self.embed(crops + [cv2.rotate(c, cv2.ROTATE_180) for c in crops])
+        feats, patches = self.embed.features(crops + [cv2.rotate(c, cv2.ROTATE_180) for c in crops])
         out = []
         for i, c in enumerate(contours):
             name, sim = "unknown", 0.0
@@ -133,9 +158,48 @@ class ToolFinder:
             poly = c[:, 0, :].astype(np.float32)
             x, y, w, h = cv2.boundingRect(c)
             center, angle = grasp(poly)
-            out.append({"name": name, "conf": sim, "box": [x, y, x + w, y + h],
-                        "center": center, "angle": angle, "poly": poly})
+            taught = self.taught_grasp(name, c, cut[i][1], patches[i], patches[i + len(crops)], center)
+            if taught:
+                center, angle = grasp(poly, at=taught[0])
+            out.append({"name": name, "conf": sim, "box": [x, y, x + w, y + h], "center": center, "angle": angle,
+                        "poly": poly, "grasp_sim": taught[1] if taught else None})
         return out
+
+    def taught_grasp(self, name, contour, A, patches, patches_180, fallback):
+        """Gelernte Greifstelle im Bild wiederfinden. Jedes Bildstück auf dem Werkzeug bekommt eine Note:
+        Ähnlichkeit zu guten Stellen (angeklickt oder gelungener Griff) minus Ähnlichkeit zu Stellen, an denen
+        ein Griff schiefging. Gibt es nur Fehlgriffe, bleibt er nahe der Formregel (fallback), meidet aber die
+        Fehlstelle. Beide 180°-Lagen. Klappt auch bei aufgeklappter Zange oder L-Form: gesucht wird nach dem
+        Aussehen der Stelle, nicht nach ihrer Lage. -> ((x, y), Ähnlichkeit zu guten Stellen) oder None."""
+        g = self.grasps
+        if g is None:
+            return None
+        mine = g["names"] == name
+        pos, neg = g["feats"][mine & g["ok"]], g["feats"][mine & ~g["ok"]]
+        if not len(pos) and not len(neg):
+            return None
+        n = patches.shape[0]
+        size = n * PATCH
+        Ainv = cv2.invertAffineTransform(A)
+        length = max(cv2.minAreaRect(contour)[1]) or 1.0
+        grid = (np.stack(np.meshgrid(np.arange(n), np.arange(n)), -1).reshape(-1, 2) + 0.5) * PATCH  # (x, y)
+        best = None
+        for maps, flip in ((patches, False), (patches_180, True)):
+            P = maps.reshape(n * n, -1)
+            pts = (size - grid if flip else grid) @ Ainv[:, :2].T + Ainv[:, 2]  # Bildstück-Mitten im Bild
+            sim = (P @ pos.T).max(1) if len(pos) else np.zeros(n * n)
+            score = sim - (GRASP_NEG_W * (P @ neg.T).max(1) if len(neg) else 0)
+            if not len(pos):
+                score = score - GRASP_DIST_W * np.hypot(*(pts - fallback).T) / length
+            on = np.array([cv2.pointPolygonTest(contour, (float(x), float(y)), False) >= 0 for x, y in pts])
+            if not on.any():
+                continue
+            k = int(np.argmax(np.where(on, score, -np.inf)))  # bestes Bildstück, das auf dem Werkzeug liegt
+            if best is None or score[k] > best[2]:
+                best = (tuple(map(float, pts[k])), float(sim[k]), float(score[k]))
+        if best is None or (len(pos) and best[1] < GRASP_MIN_SIM):
+            return None
+        return best[0], best[1]
 
 
 def teach(images, names):
@@ -166,6 +230,42 @@ def teach(images, names):
     save_refs(items)
 
 
+def save_grasps(items, embed=None):
+    """[(frame, kontur, name, (x, y), gut)] -> Merkmal der Bildstelle an GRASPS anhängen. gut = angeklickt oder
+    gelungener Griff; schlecht = Fehlgriff (wird künftig gemieden). -> Anzahl guter Greifstellen je Name."""
+    embed = embed or Embedder()
+    feats, names, oks = [], [], []
+    for frame, contour, name, (x, y), ok in items:
+        img, A = crop(frame, contour, transform=True)
+        _, patches = embed.features([img])
+        n = patches.shape[1]
+        px, py = A @ (x, y, 1.0)
+        i, j = int(np.clip(py // PATCH, 0, n - 1)), int(np.clip(px // PATCH, 0, n - 1))
+        feats.append(patches[0, i, j])
+        names.append(name)
+        oks.append(bool(ok))
+    feats, names, oks = np.array(feats, np.float32), np.array(names), np.array(oks)
+    if os.path.exists(GRASPS):
+        old = np.load(GRASPS)
+        feats, names = np.concatenate([old["feats"], feats]), np.concatenate([old["names"], names])
+        oks = np.concatenate([old["ok"], oks])
+    keep = _newest(names, MAX_REFS)
+    np.savez(GRASPS, feats=feats[keep], names=names[keep], ok=oks[keep])
+    names, oks = names[keep], oks[keep]
+    return {str(n): int(((names == n) & oks).sum()) for n in dict.fromkeys(names)}
+
+
+def _newest(names, limit):
+    """Indizes, die bleiben: je Name die letzten limit Einträge (Reihenfolge bleibt)."""
+    # ponytail: Werkzeug-Vorlagen sind doppelt (0° + 180° je Bild), daher dort 2 * limit übergeben
+    keep, seen = [], {}
+    for i in range(len(names) - 1, -1, -1):
+        seen[names[i]] = seen.get(names[i], 0) + 1
+        if seen[names[i]] <= limit:
+            keep.append(i)
+    return np.array(sorted(keep), int)
+
+
 def ref_feats(items, embed):
     """[(frame, kontur, name)] -> (merkmale, namen); jede Vorlage auch um 180° gedreht."""
     crops = [crop(f, c) for f, c, _ in items]
@@ -180,6 +280,8 @@ def save_refs(items, keep=True, embed=None):
     if keep and os.path.exists(REFS):  # bestehende Vorlagen behalten, neue dazu
         old = np.load(REFS)
         feats, names = np.concatenate([old["feats"], feats]), np.concatenate([old["names"], names])
+    idx = _newest(names, 2 * MAX_REFS)
+    feats, names = feats[idx], names[idx]
     np.savez(REFS, feats=feats, names=names)
     counts = {str(n): int((names == n).sum()) // 2 for n in dict.fromkeys(names)}
     print("Vorlagen:", counts, "->", REFS)

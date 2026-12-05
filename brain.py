@@ -24,7 +24,7 @@ NAMES = {"screwdriver": "den Schraubenzieher", "wrench": "den Ringmaulschlüssel
          "ratchet": "die Ratsche", "pump_pliers": "die Wasserpumpenzange", "pliers": "die Kombizange"}
 # Meldungen spricht der Roboter selbst; mehrere Fassungen, damit er nicht immer dasselbe sagt
 LINES = {
-    "gone": ["{T} liegt nicht mehr auf dem Tisch.", "Hm, {t} ist weg. Hat das jemand mitgenommen?"],
+    "gone": ["Ich finde {t} nicht mehr auf dem Tisch.", "Hm, wo ist {t} hin? Hat das jemand mitgenommen?"],
     "lost": ["Ich finde dich nicht. Wo bist du?", "Wo steckst du denn? Ich seh dich nicht.",
              "Ruf nochmal, ich hab dich aus den Augen verloren."],
     "here": ["Bin da.", "Da bin ich.", "Zur Stelle."],
@@ -36,6 +36,10 @@ LINES = {
                "Okay, dann nicht. Ruf mich, wenn du's doch brauchst."],
     "handover": ["Hier, bitte.", "Bitte schön.", "Da hast du's.", "Einmal frisch geliefert."],
     "retry": ["Daneben, nochmal.", "Hoppla, abgerutscht. Nochmal.", "Moment, das krieg ich gleich."],
+    "skew": ["Ich krieg {t} so schräg nicht zu fassen. Leg das Werkzeug bitte so, dass es von meinem Arm weg zeigt.",
+             "So schräg krieg ich {t} nicht zu fassen. Dreh das Werkzeug bitte Richtung Arm."],
+    "wide": ["Mein Greifer passt da nicht um {t}. Leg das Werkzeug bitte anders hin.",
+             "Da passt mein Greifer nicht drum. Kannst du {t} anders hinlegen?"],
     "failed": ["Ich krieg das Ding nicht zu fassen. Leg es mir bitte etwas anders hin.",
                "Klappt nicht, das rutscht mir immer weg. Kannst du es anders hinlegen?"],
 }
@@ -108,6 +112,12 @@ class Brain:
                 if pos is None:  # in der Zwischenzeit weggenommen oder nicht mehr erkannt
                     name = NAMES.get(self.tool, self.tool)
                     self._say("gone", t=name, T=name[0].upper() + name[1:])
+                    self._to("IDLE")
+                    return
+                problem = r.grasp_problem(self.tool) if hasattr(r, "grasp_problem") else None
+                if problem:  # so kann der Greifer nicht zupacken: lieber Bescheid sagen als blind greifen
+                    name = NAMES.get(self.tool, self.tool)
+                    self._say(problem, t=name, T=name[0].upper() + name[1:])
                     self._to("IDLE")
                     return
                 self.tries += 1
@@ -316,6 +326,14 @@ if __name__ == "__main__":
     run(60, until=lambda: brain.state == "IDLE")
     assert brain.state == "IDLE" and said[-1] in LINES["failed"] and robot.arm == "home", said
     del robot.pick_ok
+    # Werkzeug liegt quer: nicht greifen, Bescheid sagen
+    robot.grasp_problem = lambda name: "skew"
+    robot.on_table["wrench"] = (0.2, 0.0)
+    said.clear()
+    brain.bring("wrench")
+    run(30, until=lambda: brain.state == "IDLE")
+    assert said and said[-1] in [l.format(t=NAMES["wrench"]) for l in LINES["skew"]] and robot.arm == "home", said
+    del robot.grasp_problem
 
     robot.person_pos = [1.0, 5.0]
     brain.come()

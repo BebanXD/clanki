@@ -141,7 +141,7 @@ class RoArm:
 
     def holding(self):
         """Hält der Greifer etwas? Leer geht er ganz zu (t ≈ 3.135); ohne Rückmeldung: ja annehmen."""
-        m = self.feedback()
+        m = self.last_fb = self.feedback()  # fürs Protokoll (Greiferwinkel, Last)
         return m is None or m.get("t") is None or m["t"] < EMPTY_T
 
     def home(self):

@@ -11,9 +11,9 @@ cp deploy/clanki.service ~/.config/systemd/user/clanki.service
 if [ ! -f ~/.config/clanki.env ]; then
     speaker=$(bluetoothctl devices Paired 2>/dev/null | awk '/JBL|Speaker|Charge|Boom/{print $2; exit}')
     cat > ~/.config/clanki.env <<ENV
-# Kamera-Quellen: pi0/pi1 = Flachbandkabel, 0/1/… = USB (/dev/videoN)
+# Kamera-Quellen: pi0/pi1 = Flachbandkabel, USB per festem Namen /dev/v4l/by-id/… (Nummern /dev/videoN verschieben sich)
 CLANKI_FRONT_CAM=pi0
-CLANKI_TABLE_CAM=0
+CLANKI_TABLE_CAM=$(ls /dev/v4l/by-id/*-video-index0 2>/dev/null | head -1)
 # Bluetooth-Lautsprecher (MAC), leer = keiner
 CLANKI_SPEAKER=$speaker
 ENV

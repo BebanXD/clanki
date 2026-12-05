@@ -205,11 +205,19 @@ def open_source(args):
     if src.startswith("pi"):  # Pi-Kameramodul am Flachbandkabel: pi0 / pi1
         from picamera2 import Picamera2
         cam = Picamera2(int(src[2:]))
-        cam.configure(cam.create_video_configuration(main={"size": (1280, 720), "format": "RGB888"}))
+        # Sensormodus mit dem vollen Bildfeld: sonst nimmt picamera2 für 1280x720 einen beschnittenen
+        # 1080p-Modus und vom 120°-Weitwinkel bleibt nur die Mitte (IMX219: 1640x1232 ist voll, gebinnt)
+        full = [m for m in cam.sensor_modes if m["crop_limits"][2:] == cam.sensor_resolution]
+        mode = min(full, key=lambda m: m["size"][0] * m["size"][1] if m["size"][0] >= 1280 else 1e12, default=None)
+        size = (1280, round(1280 * mode["size"][1] / mode["size"][0] / 2) * 2) if mode else (1280, 720)
+        cam.configure(cam.create_video_configuration(main={"size": size, "format": "RGB888"},
+                                                     sensor={"output_size": mode["size"]} if mode else {}))
         cam.start()
         return cam.capture_array  # "RGB888" liegt als BGR im Speicher, passt direkt für OpenCV
     if src.isdigit():
         cap = cv2.VideoCapture(int(src))
+    elif src.startswith("/dev/"):  # fester Name (/dev/v4l/by-id/…): Nummern verschieben sich mit Flachbandkameras
+        cap = cv2.VideoCapture(src, cv2.CAP_V4L2)
     else:  # Stream-URL: nicht puffern, geduldig warten, bis der Sender läuft
         os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "fflags;nobuffer|flags;low_delay")
         wait = [cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 30 * 60_000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 30 * 60_000]

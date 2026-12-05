@@ -878,16 +878,29 @@ def background_of(scans):
 def fit_front(samples, outlier_deg=8.0):
     """[(x im Bild -1..1 links +, Boxhöhe/Bildhöhe, LiDAR-Winkel rad, LiDAR-Abstand m)]
     -> (Sichtfeld °, Verdrehung °, Abstandsfaktor) per Ausgleichsgerade winkel = k·x + b; None bei zu wenig Daten.
-    Ausreißer (Fehlzuordnungen) über outlier_deg werden nach einer ersten Anpassung verworfen."""
-    kept = list(samples)
-    while (fit := _fit_line(kept)) is not None:
-        k, b = fit[0] / 2, fit[1]
-        resid = [abs(math.degrees(s[2]) - (k * s[0] + b)) for s in kept]
-        worst = max(range(len(kept)), key=resid.__getitem__)
-        if resid[worst] <= outlier_deg:
-            return fit
-        kept.pop(worst)  # schlechtesten Punkt verwerfen, neu anpassen
-    return None
+    Robust (RANSAC): die Gerade durch zwei Messungen, zu der die meisten anderen passen (± outlier_deg),
+    dann Ausgleich nur über diese. Fehlzuordnungen (Möbel statt Person) kommen oft gehäuft vor und hatten
+    die alte Variante (schlechtesten Punkt verwerfen) mitgezogen."""
+    import itertools
+    if _fit_line(samples) is None:
+        return None
+    deg = [math.degrees(s[2]) for s in samples]
+    best, best_spots = [], 0
+    for i, j in itertools.combinations(range(len(samples)), 2):
+        dx = samples[j][0] - samples[i][0]
+        if abs(dx) < 0.3:
+            continue
+        k = (deg[j] - deg[i]) / dx
+        if k <= 0:  # links im Bild ist links vom Roboter: Steigung muss positiv sein
+            continue
+        b = deg[i] - k * samples[i][0]
+        inl = [s for s, d in zip(samples, deg) if abs(d - (k * s[0] + b)) <= outlier_deg]
+        # gezählt werden verschiedene Stellen, nicht Messungen: wer (oder ein Möbelstück) lange an einer Stelle
+        # steht, liefert viele gleiche Messungen und würde sonst die Gerade bestimmen
+        spots = len({(round(s[0], 1), round(math.degrees(s[2]))) for s in inl})
+        if spots > best_spots:
+            best, best_spots = inl, spots
+    return _fit_line(best)
 
 
 def _fit_line(samples):
@@ -980,6 +993,13 @@ elif __name__ == "__main__":
     assert fit_front(samples[:3]) is None
     bad = samples + [(0.5, 0.5, math.radians(-27.5), 2.9), (-0.3, 0.5, math.radians(-27.5), 2.9)]  # Möbel erwischt
     assert abs(fit_front(bad)[0] - 100) < 1e-6
+    # echte Messung 05.12. (120°-Kamera): 8x Möbel bei +52,5° am rechten Rand zogen die alte Anpassung auf 90°/+10,5°
+    real = [(.95, 52.5), (.95, 52.5), (.95, 52.5), (.92, 52.5), (.92, 52.5), (.92, 52.5), (.93, 52.5), (.92, 52.5),
+            (.91, 32.5), (.84, 32.5), (.85, 32.5), (-.09, 2.5), (-.93, -27.5), (-.91, -27.5), (.35, 17.5), (.85, 52.5),
+            (.86, 52.5), (.84, 37.5), (.62, 27.5), (.30, 17.5), (-.08, 2.5), (-.34, -2.5), (-.42, -7.5), (-.52, -7.5),
+            (-.13, -27.5), (-.14, -32.5), (-.92, -32.5), (-.82, -27.5), (-.76, -22.5), (-.70, -22.5), (-.63, -22.5)]
+    hfov, offset, _ = fit_front([(x, 0.5, math.radians(a), 2.0) for x, a in real])
+    assert 60 < hfov < 85 and abs(offset) < 6, (hfov, offset)
     # Person vor Möbeln: Hintergrund 3 m überall, Person bei +20° in 1,5 m, Möbel bei -27,5° immer 2,9 m
     furniture = to_bins([(15, 27.5, 2900)] + [(15, d, 3000) for d in range(0, 360, 5) if d not in (25, 30)])
     with_person = to_bins([(15, 340.0, 1500), (15, 27.5, 2900)] + [(15, d, 3000) for d in range(0, 360, 5) if d not in (25, 30, 340)])

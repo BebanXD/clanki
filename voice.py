@@ -22,7 +22,8 @@ WAKEWORD = os.environ.get("CLANKI_WAKEWORD") or (_OWN if os.path.exists(_OWN) el
     os.path.dirname(openwakeword.__file__), "resources/models/hey_jarvis_v0.1.onnx"))
 THRESHOLD = 0.5  # Kalibrierknopf: 0.3 wenn echte Stimmen überhört werden; "Hey Frankie" löst schon jetzt aus
 STOP_WORDS = ("stopp", "stop", "halt")
-# Wegschicken ohne Umweg übers Sprachmodell: Session sofort zu. "danke" allein heißt "nimm los", nicht "geh".
+# Wegschicken ohne Umweg übers Sprachmodell: Session sofort zu. Dazu kurze Danksagungen ("Danke Clanki"),
+# aber nicht "Danke, bring mir noch …".
 DISMISS = re.compile(r"\b(tschüss|tschüs|tschau|ciao|bye|das war'?s|das wär'?s|passt schon|schon gut|nichts mehr|"
                      r"brauch nichts|geh weg|hau ab|verschwinde|ruhe|sei still|klappe|bis später|bis dann|danke,? reicht)\b")
 # Begrüßung je Session neu ausgewürfelt (Agent: first_message = {{greeting}}), damit er nicht immer "Ja?" sagt
@@ -105,9 +106,10 @@ class Voice:
         low = text.lower()
         if any(w in low for w in STOP_WORDS):
             self.brain.stop()  # ohne Umweg übers Sprachmodell
-        if DISMISS.search(low):
+        thanks = re.search(r"\b(danke|dankeschön|merci)\b", low) and len(low.split()) <= 4
+        if DISMISS.search(low) or thanks:
             if self.brain.state == "HANDOVER" and "danke" in low:
-                self.brain.release()  # "Danke, tschüss" bei der Übergabe: hat das Werkzeug
+                self.brain.release()  # "Danke" bei der Übergabe: hat das Werkzeug
             self.log("(weggeschickt, warte auf Wake-Word)")
             conv = self.conv
             if conv:
@@ -170,12 +172,13 @@ if __name__ == "__main__":
     v = SimpleNamespace(brain=brain, log=lambda t: None, conv=SimpleNamespace(end_session=lambda: ended.append(1)))
     Voice._heard(v, "Stopp, sofort!")
     assert brain.q.queue[-1] == ("stop", None) and not ended
-    for text in ("Bring mir die Ratsche", "Danke!", "Hab's, danke", "Was ist das für ein Schraubenzieher?"):
+    for text in ("Bring mir die Ratsche", "Danke, und jetzt bring mir noch die Zange", "Was ist das für ein Schraubenzieher?"):
         Voice._heard(v, text)
     assert not ended, "normale Sätze dürfen die Session nicht beenden"
-    for text in ("Danke, das war's.", "Tschüss Clanki", "Passt schon.", "Ruhe jetzt!", "Brauch nichts mehr"):
+    for text in ("Danke, das war's.", "Tschüss Clanki", "Passt schon.", "Ruhe jetzt!", "Brauch nichts mehr",
+                 "Danke Clanky.", "Hab's, danke"):
         Voice._heard(v, text)
-    assert len(ended) == 5, ended
+    assert len(ended) == 7, ended
     brain.state = "HANDOVER"
     Voice._heard(v, "Danke, tschüss")
     assert brain.q.queue[-1] == ("release", None)

@@ -33,7 +33,8 @@ ratchet = Bit-Ratsche, pump_pliers = Wasserpumpenzange, pliers = Kombizange.
 5. Hinweise "[Status vom Roboter, schon gesagt]" hat der Roboter bereits selbst ausgesprochen: nicht wiederholen,
    nur als Wissen nutzen (z. B. wenn die Person nachfragt).
 6. Will die Person nichts mehr ("passt", "tschüss", "lass mich", "später") oder schweigt sie: kurz verabschieden
-   und end_call. Lieber einmal zu früh auflegen als nachhaken. Das Wake-Word holt dich jederzeit zurück."""
+   und end_call. Lieber einmal zu früh auflegen als nachhaken. Frag nie "Bist du noch da?". Das Wake-Word holt
+   dich jederzeit zurück."""
 
 
 def client_tool(name, description, param=None, param_description=None, values=None):
@@ -78,7 +79,8 @@ def main():
             # Stille beendet die Session (15 s), damit keine Minuten verpuffen; Wake-Word öffnet sie wieder
             # Keine Unterbrechung durch Hintergrundgespräche (Halle!): sonst bricht er mitten im Satz ab.
             # Transkribiert wird trotzdem weiter, damit "stopp" (voice.py) auch greift, während er spricht.
-            "turn": {"turn_eagerness": "normal", "silence_end_call_timeout": 15,
+            # turn_timeout > Stille-Ende: sonst fragt er nach 7 s "Bist du noch da?", statt still aufzulegen
+            "turn": {"turn_eagerness": "normal", "silence_end_call_timeout": 15, "turn_timeout": 20,
                      "transcribe_on_disabled_interruptions": True},
             "conversation": {"max_duration_seconds": 600,
                              "client_events": ["audio", "agent_response", "user_transcript",

@@ -45,6 +45,12 @@ class FollowAppearanceTest(unittest.TestCase):
             self.frame[30:57, x:x + 6] = 220
         self.assertFalse(matches_appearance(self.frame, self.person, "white_cap"))
 
+    def test_copper_hair_with_a_bright_highlight(self):
+        self.frame[33:55, 96:144] = (45, 93, 164)
+        self.frame[33:55, 116:125] = 220
+        self.assertTrue(matches_appearance(self.frame, self.person, "red_hair"))
+        self.assertFalse(matches_appearance(self.frame, self.person, "white_cap"))
+
     def test_clipped_or_tiny_head_and_non_person(self):
         self.frame[33:55, 96:144] = 230
         for box in ([60, -8, 180, 190], [95, 30, 102, 50], [60, 215, 180, 310]):

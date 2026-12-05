@@ -8,6 +8,7 @@ WHITE_S_MAX, WHITE_V_MIN = 58, 158
 RED_H_MAX, RED_H_MIN_WRAP = 17, 170  # Kupfer/Rot und Rot am anderen Ende des Farbkreises
 RED_S_MIN, RED_V_MIN = 96, 42
 MIN_COVERAGE, MIN_CONTRAST = 0.45, 0.18  # Anteil im Scheitel und Vorsprung vor dem Hintergrund
+MIN_PATCH = 1 / 3  # Kalibrierknopf: zusammenhängender Anteil; Strähnen/Schatten dürfen ihn unterbrechen
 
 
 def matches_appearance(frame, detection, appearance):
@@ -51,6 +52,7 @@ def matches_appearance(frame, detection, appearance):
     # Lamellen/Reflexe hinter einem zur Seite geneigten Kopf sind oft viele getrennte Flecken.
     center = mask[:, 12:36].astype(np.uint8)
     _, _, stats, _ = cv2.connectedComponentsWithStats(center)
-    crown = stats[1:, cv2.CC_STAT_AREA].max(initial=0) / center.size
+    patch = stats[1:, cv2.CC_STAT_AREA].max(initial=0) / center.size
+    crown = center.mean()
     background = (mask[:, :8].mean() + mask[:, -8:].mean()) / 2
-    return bool(crown >= MIN_COVERAGE and crown - background >= MIN_CONTRAST)
+    return bool(patch >= MIN_PATCH and crown >= MIN_COVERAGE and crown - background >= MIN_CONTRAST)

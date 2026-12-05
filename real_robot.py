@@ -314,15 +314,35 @@ def live(args):
     robot.stop()
 
 
-def lidar_match(scan, guess, window=math.radians(25), lo=0.6, hi=5.0):
-    """(winkel, distanz) des nächsten LiDAR-Objekts nahe der vermuteten Richtung, sonst None."""
-    hits = [(d, a) for a, d in scan if lo <= d <= hi and abs(math.remainder(a - guess, 2 * math.pi)) <= window]
-    return (min(hits)[1], min(hits)[0]) if hits else None
+def person_in_scan(scan, background, guess, window=math.radians(30), margin=0.85, lo=0.5):
+    """(winkel, distanz) des LiDAR-Sektors nahe guess, der deutlich näher als der Hintergrund ist
+    (dort steht die Person, nicht Möbel/Wand); der Richtung nach nächstgelegene Kandidat, sonst None."""
+    hits = [(abs(math.remainder(a - guess, 2 * math.pi)), a, d) for (a, d), (_, bg) in zip(scan, background)
+            if lo <= d < bg * margin and abs(math.remainder(a - guess, 2 * math.pi)) <= window]
+    return (min(hits)[1], min(hits)[2]) if hits else None
 
 
-def fit_front(samples):
+def background_of(scans):
+    """Hintergrund je Sektor = Median über alle Scans (die Person bewegt sich, Möbel nicht)."""
+    return [(scans[0][i][0], sorted(s[i][1] for s in scans)[len(scans) // 2]) for i in range(len(scans[0]))]
+
+
+def fit_front(samples, outlier_deg=8.0):
     """[(x im Bild -1..1 links +, Boxhöhe/Bildhöhe, LiDAR-Winkel rad, LiDAR-Abstand m)]
-    -> (Sichtfeld °, Verdrehung °, Abstandsfaktor) per Ausgleichsgerade winkel = k·x + b; None bei zu wenig Daten."""
+    -> (Sichtfeld °, Verdrehung °, Abstandsfaktor) per Ausgleichsgerade winkel = k·x + b; None bei zu wenig Daten.
+    Ausreißer (Fehlzuordnungen) über outlier_deg werden nach einer ersten Anpassung verworfen."""
+    kept = list(samples)
+    while (fit := _fit_line(kept)) is not None:
+        k, b = fit[0] / 2, fit[1]
+        resid = [abs(math.degrees(s[2]) - (k * s[0] + b)) for s in kept]
+        worst = max(range(len(kept)), key=resid.__getitem__)
+        if resid[worst] <= outlier_deg:
+            return fit
+        kept.pop(worst)  # schlechtesten Punkt verwerfen, neu anpassen
+    return None
+
+
+def _fit_line(samples):
     xs = [x for x, *_ in samples]
     if len(samples) < 8 or max(xs) - min(xs) < 0.8:
         return None
@@ -344,7 +364,7 @@ def calibrate(robot=None, seconds=25):
     import json
     import vision
     own = robot is None
-    robot, samples, end = robot or RealRobot(), [], time.monotonic() + seconds
+    robot, raw, samples, end = robot or RealRobot(), [], [], time.monotonic() + seconds
     print(f"{seconds} s: in 1,5–3 m Abstand langsam von ganz links nach ganz rechts gehen (gern auch zurück), "
           "sonst niemand im Bild.", flush=True)
     while time.monotonic() < end:
@@ -361,11 +381,15 @@ def calibrate(robot=None, seconds=25):
         x = -((x1 + x2) / 2 - w / 2) / (w / 2)  # links positiv, wie der LiDAR
         if y1 < 2 or y2 > h - 2:  # angeschnittene Person: Boxhöhe taugt nicht für den Abstand
             continue
-        m = lidar_match(robot.scan(), math.radians(x * FRONT_HFOV / 2 + FRONT_OFFSET))
+        raw.append((float(x), float((y2 - y1) / h), robot.scan()))
+        CAL_STATUS["text"] = f"Kalibrierung: noch {end - time.monotonic():.0f} s, {len(raw)} Bilder"
+    # Zuordnung erst hinterher: der Hintergrund (Möbel, Wände) ergibt sich aus allen Scans zusammen
+    background = background_of([sc for *_, sc in raw]) if raw else []
+    for x, hf, sc in raw:
+        m = person_in_scan(sc, background, math.radians(x * FRONT_HFOV / 2 + FRONT_OFFSET))
         if m:
-            samples.append((float(x), float((y2 - y1) / h), *m))
+            samples.append((x, hf, *m))
             print(f"  Bild {x:+.2f}  LiDAR {math.degrees(m[0]):+5.1f}° {m[1]:.2f} m", flush=True)
-        CAL_STATUS["text"] = f"Kalibrierung: noch {end - time.monotonic():.0f} s, {len(samples)} Messungen"
     if own:
         robot.stop()
     fit = fit_front(samples)
@@ -398,4 +422,12 @@ elif __name__ == "__main__":
     hfov, offset, k = fit_front(samples)
     assert abs(hfov - 100) < 1e-6 and abs(offset - 4) < 1e-6 and abs(k - 1.0) < 1e-9
     assert fit_front(samples[:3]) is None
+    bad = samples + [(0.5, 0.5, math.radians(-27.5), 2.9), (-0.3, 0.5, math.radians(-27.5), 2.9)]  # Möbel erwischt
+    assert abs(fit_front(bad)[0] - 100) < 1e-6
+    # Person vor Möbeln: Hintergrund 3 m überall, Person bei +20° in 1,5 m, Möbel bei -27,5° immer 2,9 m
+    furniture = to_bins([(15, 27.5, 2900)] + [(15, d, 3000) for d in range(0, 360, 5) if d not in (25, 30)])
+    with_person = to_bins([(15, 340.0, 1500), (15, 27.5, 2900)] + [(15, d, 3000) for d in range(0, 360, 5) if d not in (25, 30, 340)])
+    bg = background_of([furniture, furniture, with_person])
+    a, d = person_in_scan(with_person, bg, math.radians(-10))
+    assert abs(math.degrees(a) - 20) <= 2.5 and d == 1.5, (math.degrees(a), d)  # Sektor 17,5° oder 22,5°
     print("ok")

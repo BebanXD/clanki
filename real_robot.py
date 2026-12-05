@@ -54,6 +54,14 @@ class RealRobot:
         from lidar import Lidar
         load_front_calib()
         self.lidar = lidar or Lidar()
+        self.arm_dev = None
+        if not lidar:
+            try:
+                import roarm
+                self.arm_dev = roarm.find_port(exclude=[self.lidar.port])
+            except Exception as e:
+                log(f"RoArm-Suche: {e}")
+            log(f"RoArm an {self.arm_dev.s.port}" if self.arm_dev else "Kein RoArm gefunden, Arm bleibt Platzhalter")
         self.level, self.arm, self.holding = "low", "home", None
         self.v = self.w = 0.0
         self._busy_until = 0.0
@@ -145,17 +153,33 @@ class RealRobot:
     def arm_pick(self, name, x, y):
         log(f"Arm greift {name} bei ({x:.2f}, {y:.2f}) m")
         self.holding, self.arm = name, "holding"
-        self._hold(2.5)
+        self._arm_job(lambda a: a.pick(x * 1000, y * 1000), 2.5)
 
     def arm_handover(self):
         log("Arm reicht rüber")
         self.arm = "handover"
-        self._hold(1.5)
+        self._arm_job(lambda a: a.handover(), 1.5)
 
     def arm_release(self):
         log("Greifer auf, Arm in Ruhepose")
         self.holding, self.arm = None, "home"
-        self._hold(1.5)
+        self._arm_job(lambda a: a.release(), 1.5)
+
+    def _arm_job(self, job, fake_seconds):
+        """Echter Arm: Bewegung im Hintergrund, busy() bis fertig. Ohne Arm: so tun als ob."""
+        if not self.arm_dev:
+            self._hold(fake_seconds)
+            return
+        self._busy_until = float("inf")
+
+        def run():
+            try:
+                job(self.arm_dev)
+            except Exception as e:
+                log(f"Arm-Fehler: {e}")
+            finally:
+                self._busy_until = 0.0
+        threading.Thread(target=run, daemon=True).start()
 
     def busy(self):
         return time.monotonic() < self._busy_until

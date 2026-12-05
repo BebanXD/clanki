@@ -39,11 +39,12 @@ def to_bins(measures, offset=MOUNT_OFFSET):
     return [(bin_angle(i), best[i]) for i in range(BINS)]
 
 
-def find_port():
+def candidate_ports():
+    """Alle USB-Seriell-Ports; der RoArm hängt ggf. auch dran, darum wird jeder probiert."""
     ports = glob.glob("/dev/serial/by-id/*") or glob.glob("/dev/ttyUSB*")
     if not ports:
         sys.exit("Kein LiDAR gefunden (USB eingesteckt?)")
-    return ports[0]
+    return ports
 
 
 STOP, SCAN, GET_INFO, GET_HEALTH = b"\xa5\x25", b"\xa5\x20", b"\xa5\x50", b"\xa5\x52"
@@ -83,16 +84,21 @@ def request(s, cmd, size, tries=3):
 class Lidar:
     def __init__(self, port=None):
         import serial
-        port = port or find_port()
-        for baud in BAUDS:
-            s = serial.Serial(port, baud, timeout=1)
-            s.dtr = False  # A1: DTR low = Motor an; C1 ignoriert es
-            info = request(s, GET_INFO, 20)
-            if info:
+        found = None
+        for port in ([port] if port else candidate_ports()):
+            for baud in BAUDS:
+                s = serial.Serial(port, baud, timeout=1)
+                s.dtr = False  # A1: DTR low = Motor an; C1 ignoriert es
+                info = request(s, GET_INFO, 20)
+                if info:
+                    found = port
+                    break
+                s.close()
+            if found:
                 break
-            s.close()
         else:
-            sys.exit(f"LiDAR an {port} antwortet auf keiner Baudrate {BAUDS}")
+            sys.exit(f"Kein LiDAR antwortet (Baudraten {BAUDS})")
+        self.port = found
         # ponytail: A2/A3 brauchen zusätzlich einen PWM-Befehl für den Motor; nur C1 (+A1) getestet
         self.s, self.baud = s, baud
         self.info = {"model": info[0], "firmware": (info[2], info[1]), "hardware": info[3]}

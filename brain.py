@@ -4,21 +4,51 @@ Erst zur Person fahren, erst dort greifen und reichen: unterwegs hält der Arm n
 gegeben wird nur, wenn die Person wirklich da ist.
 
 `tick(dt)` läuft in der Hauptschleife. Befehle kommen aus anderen Threads
-(Voice) über die Methoden unten; die werfen nur in eine Queue.
+(Voice) über die Methoden unten. Bewegungsaufträge laufen über eine Queue.
 """
 import math
 import queue
 import random
+import threading
+import time
+from collections import deque
 
-from robot import TABLE_LEVELS
+from alignment import DEFAULT_TOLERANCE_DEG, axis_error, plan_nudge
+from direct_motion import DirectCommands
+from lidar import BINS, bin_angle
+from robot import DETECTION_FPS_DEFAULT, valid_scan
 
 V_MAX = 0.8        # m/s im Freien
 SLOW_FROM = 1.5    # ab hier bremsen (m, LiDAR vorn)
 STOP_AT = 0.4      # harte Stoppzone (m)
 ARRIVE_AT = 0.75   # Abstand zur Person bei Ankunft (m)
+FOLLOW_SPEED = 0.15  # m/s, Startwert des Temporeglers
+FOLLOW_LIMITS = {"speed": (0.05, 0.30), "detection_fps": (2, 8), "search_angle": (0.0, 180.0),
+                 "stop_distance": (0.6, 3.0)}
+FOLLOW_BRAKE_RANGE = 0.6  # Kalibrierknopf: ab diesem Abstand vor dem Haltepunkt linear verlangsamen (m)
+FOLLOW_STOP_MARGIN = 0.02  # Kalibrierknopf: innerhalb von 2 cm vor dem Haltepunkt stehen bleiben
+FOLLOW_REVERSE_TRIGGER = 0.10  # m unter dem Sollabstand, bevor ein neuer Rückzug beginnt
+REAR_STOP = 0.60  # m vom LiDAR bis zum Mindestabstand hinter der Basis
+LIDAR_HALF_BIN = math.pi / BINS
+# Rückraum bis zu beiden Seitenkanten, einschließlich Sektoren, die 90° berühren.
+REAR_SECTORS = tuple((i, bin_angle(i)) for i in range(BINS)
+                     if abs(bin_angle(i)) >= math.pi / 2 - LIDAR_HALF_BIN - 1e-9)
+FOLLOW_W_MAX = 1.0  # rad/s, Drehgrenze der Fahrbasis
+SEARCH_COMMAND_HORIZON = 0.75  # s: 0,5 s Basis-Watchdog plus Spielraum für Prüftakt und Regellatenz
+SEARCH_ANGLE_TOL = math.radians(0.20)  # Kalibrierknopf: unter dieser Restdrehung Räder ausschalten
+DEFAULT_FOLLOW = "white_cap"
+FOLLOW_NAMES = {"person": "der Person", "red_hair": "der Person mit roten Haaren",
+                "white_cap": "der Person mit weißer Kappe"}
+CAP_SEARCH_DELAY = 3.0  # s ohne Sichtung vor der Suchdrehung
+CAP_SEARCH_W = 0.30  # Kalibrierknopf: langsame Suche ohne sichtbares Ziel (rad/s)
+CAP_EDGE_W = 0.80    # Kalibrierknopf: maximale Drehgeschwindigkeit zur noch sichtbaren Kappe am Bildrand (rad/s)
+CAP_TURN_CLEARANCE = 0.60  # Kalibrierknopf: Mindestabstand rundum für die Drehung (m)
+CAP_EDGE = 0.50  # Kalibrierknöpfe in halben Bildbreiten: im äußeren Viertel zum Kopf drehen
+CAP_RECENTERED = 0.25  # bis er wieder im mittleren Viertel ist
+CAP_CENTER = 0.12  # nahe der Bildmitte zählt die letzte Bewegung für die Suchrichtung
+CAP_MOTION_MIN = 0.03  # kleinere Änderungen können Kamerazittern sein
 SEARCH_W = 0.6     # Drehgeschwindigkeit beim Suchen (rad/s)
 SEARCH_TIMEOUT = 15.0
-LOST_TIMEOUT = 4.0
 HALF_WIDTH = 0.4  # halbe Roboterbreite + Sicherheitsabstand (m)
 NAMES = {"screwdriver": "den Schraubenzieher", "wrench": "den Ringmaulschlüssel", "t_wrench": "den T-Schlüssel",
          "ratchet": "die Ratsche", "pump_pliers": "die Wasserpumpenzange", "pliers": "die Kombizange"}
@@ -47,6 +77,8 @@ LINES = {  # Clänki ist immer den Tränen nahe (Stimme "Clänki weinerlich")
     "failed": ["Ich... ich schaff es einfach nicht... legst du es mir anders hin?",
                "Es rutscht mir immer weg... ich bin so ungeschickt... kannst du es anders hinlegen?"],
 }
+MAX_NUDGES = 8  # Kalibrierknopf: höchstens so viele Stöße pro Werkzeug
+MIN_PROGRESS_DEG = 0.25  # Kalibrierknopf: kleinste messbare Verbesserung nach einem Stoß
 PICK_TRIES = 3  # Greifversuche, bevor er aufgibt
 DROP_TRIES = 2  # so oft nach einem Herunterfallen neu greifen
 RELEASE_DELAY = 1.0  # s nach dem Ankommen an der Hand, bevor auf "danke" losgelassen wird (zugreifen lassen)
@@ -54,100 +86,516 @@ RELEASE_DELAY = 1.0  # s nach dem Ankommen an der Hand, bevor auf "danke" losgel
 STUCK_AFTER = 6.0  # s ohne Fortschritt
 PROGRESS = 0.15    # m: so viel näher zählt als Fortschritt
 WAIT_FOR_PERSON = 60.0  # s warten, dass die Person herkommt, dann aufgeben
+FIST_WAIT_SECONDS = 2.0
+FIST_OFFER_SECONDS = 8.0  # Kalibrierknopf: danach endet das Angebot an Ort und Stelle
 
 
-class Brain:
-    def __init__(self, robot, say=print):
+FACE_TURN_AT = 0.25  # Kalibrierknopf: rad/s ab denen die Anzeige eine Kurve zeigt
+FACE_LOST_AFTER = 0.3  # s; kurze Lücken der Erkennung überspringen
+FACE_STOP_TIME = 1.2  # s
+FACE_SLEEP_AFTER = 45.0  # s ohne Bewegung, Befehl oder Gespräch
+FACE_REACTION_TIMES = {  # s
+    "happy": 1.8, "excited": 1.6, "curious": 3.0, "surprised": 0.7,
+    "confused": 2.0, "disappointed": 2.6, "light_on": 1.8, "worried": 2.0, "fistbump": 1.5,
+}
+FACE_STATUS = {
+    "gone": "confused", "lost": "disappointed", "here": "excited",
+    "blocked": "worried", "stuck": "worried", "giveup": "disappointed", "dropped": "surprised",
+    "retry": "confused", "skew": "confused", "wide": "confused", "failed": "disappointed",
+}
+
+
+NAVIGATION_GOALS = frozenset(("come", "bring", "follow"))
+VISION_COMMANDS = NAVIGATION_GOALS | {"check_tool", "align_all"}
+VISION_MISSIONS = frozenset(("FIND_PERSON", "DRIVE", "FOLLOW", "PICK", "HANDOVER", "ALIGN", "FIST_WAIT", "FISTBUMP"))
+VISION_OFF_MESSAGE = "Die Bilderkennung ist aus. Schalte sie im Stream auf Auto oder Ein."
+
+
+class Brain(DirectCommands):
+    def __init__(self, robot, say=print, *, clock=time.monotonic):
         self.robot = robot
         self.say = say  # Meldungen an den Nutzer (Voice-Agent oder print)
         self.q = queue.Queue()
         self.state = "IDLE"
-        self.goal = None  # "bring" | "come"
+        self.goal = None  # "bring" | "come" | "follow"
         self.timer = 0.0
         self.cmd = (0.0, 0.0)
-        self.last = None
+        self._control_lock = threading.RLock()
+        self._follow_settings = dict(speed=FOLLOW_SPEED, detection_fps=DETECTION_FPS_DEFAULT,
+                                     search_angle=180.0, stop_distance=1.5, target=DEFAULT_FOLLOW)
+        self._target_revision = self._active_revision = 0
+        self._stop_pending = None
+        self.operator_status = ""
+        self._stop_generation = 0
+        self._last_nudge = None
+        self._clock = clock
+        self._face_lock = threading.Lock()
+        self._mechanism_face = None  # nur im Hauptthread gesetzt
+        self._reaction, self._reaction_until = None, 0.0
+        self._stopped_until = 0.0
+        self._awake_at = clock()
+        self._listening = False
+        self._speaking_until = 0.0
+        self._local_speaking = False
+
+    @property
+    def face(self):
+        """Aktueller Animationsname für die Anzeige in der Hauptschleife."""
+        with self._face_lock:
+            now = self._clock()
+            stopped = now < self._stopped_until
+            reaction = self._reaction if now < self._reaction_until else None
+            sleepy = now - self._awake_at >= FACE_SLEEP_AFTER
+            listening = self._listening
+            speaking = self._local_speaking or now < self._speaking_until
+
+        if self.state == "IDLE" and (motion := self._manual_face()):
+            return motion
+        if stopped:
+            return "stopped"
+        if self.state == "DIRECT":
+            return self._motion_face
+        if self.state == "FISTBUMP":
+            return "fistbump"
+        if self._mechanism_face:
+            return self._mechanism_face
+        if self.state == "FIND_PERSON" or (self.state in ("DRIVE", "FOLLOW") and self.search_rate):
+            return "searching"
+        if self.state == "FOLLOW":
+            return self._drive_face(*self.cmd) or "idle"
+        if self.state == "DRIVE":
+            if self.stuck > STUCK_AFTER or self.timer > FACE_LOST_AFTER:
+                return "worried"
+            return self._drive_face(*self.cmd) or "stopped"
+        if reaction:
+            return reaction
+        if speaking:
+            return "speaking"
+        if self.robot.arm == "handover":
+            return "holding"
+        if listening:
+            return "listening"
+        return "sleepy" if sleepy and self.state == "IDLE" else "idle"
+
+    @staticmethod
+    def _drive_face(v, w):
+        if abs(w) >= FACE_TURN_AT or (v == 0 and w != 0):
+            return "turn_left" if w > 0 else "turn_right"
+        if v != 0:
+            return "forward" if v > 0 else "reverse"
+        return None
+
+    def _manual_face(self):
+        # Die Browsersteuerung fährt direkt. Der Base-Watchdog kann schon gestoppt haben,
+        # bevor robot.v und robot.w wieder auf Null gesetzt werden.
+        base = getattr(self.robot, "base", None)
+        if base is not None and not base.moving:
+            return None
+        return self._drive_face(getattr(self.robot, "v", 0), getattr(self.robot, "w", 0))
 
     def _say(self, key, **kw):
+        if face := FACE_STATUS.get(key):
+            self._react(face)
         self.say(random.choice(LINES[key]).format(**kw))
 
     # --- Befehle (thread-sicher) ---
-    def bring(self, tool):
-        seen = self.robot.tools(max_age=5)  # gemerkte Erkennung: Antwort im Gespräch sofort statt nach 1–2 s
-        if tool not in seen:
-            return f"{tool} liegt nicht auf dem Tisch. Ich sehe: {', '.join(seen) or 'nichts'}."
-        self.q.put(("bring", tool))
-        return f"Okay, ich hole {tool}."
+    def _vision_off(self):
+        return getattr(self.robot, "vision_mode", "auto") == "off"
+
+    def bring(self, tool, tolerance_deg=DEFAULT_TOLERANCE_DEG):
+        return self._request_alignment("bring", tool, tolerance_deg)
+
+    def check_tool(self, name, tolerance_deg=DEFAULT_TOLERANCE_DEG):
+        return self._request_alignment("check_tool", name, tolerance_deg)
+
+    def align_all(self, tolerance_deg=DEFAULT_TOLERANCE_DEG):
+        return self._request_alignment("align_all", None, tolerance_deg)
+
+    def _tool_interlock(self, expected_held=None):
+        if self.robot.arm == "blocked":
+            return "Armauftrag gesperrt. Greifer prüfen und mit Loslassen vor Ort öffnen."
+        if getattr(self.robot, "manual_grip", False):
+            return "Manueller Griff aktiv. Vor dem Werkzeugauftrag Loslassen wählen."
+        if self.robot.holding is not None and self.robot.holding != expected_held:
+            return "Der Greifer hält bereits ein Werkzeug."
+        return None
+
+    def _request_alignment(self, action, name, tolerance_deg):
+        generation = self._stop_generation
+        if self._vision_off():
+            return VISION_OFF_MESSAGE
+        try:
+            degrees = float(tolerance_deg)
+        except (ValueError, TypeError, OverflowError):
+            degrees = math.nan
+        if isinstance(tolerance_deg, bool) or not 0 <= degrees <= 90:
+            return "Bitte eine Toleranz zwischen 0 und 90 Grad angeben."
+        if reason := self._tool_interlock():
+            return reason
+        if action != "align_all":
+            seen = self.robot.tools(max_age=5)
+            if name not in seen:
+                self.show_confusion()
+                return f"{name} liegt nicht auf dem Tisch. Ich sehe: {', '.join(seen) or 'nichts'}."
+        if not self._queue_if_current(generation, action, (name, degrees)):
+            return "Werkzeugauftrag durch Stopp verworfen."
+        if action == "bring":
+            return f"Okay, ich hole {name}."
+        return f"Ich prüfe {name or 'alle Werkzeuge'} mit {degrees:g} Grad Toleranz."
 
     def come(self):
+        generation = self._stop_generation
+        if self._vision_off():
+            return VISION_OFF_MESSAGE
         if self.robot.arm == "handover":  # Arm ausgestreckt mit Werkzeug: nicht losfahren (Hintergrund-"komm her")
             return "Ich halte dir das Werkzeug schon hin. Sag 'lass los', wenn du es hast."
-        self.q.put(("come", None))
+        if self.robot.arm != "home" or self.robot.busy():
+            return "Ich kann erst mit ruhendem Arm in Ruhepose fahren."
+        if not self._queue_if_current(generation, "come", None):
+            return "Fahrbefehl durch Stopp verworfen."
         return "Ich komme."
 
-    def set_table(self, level):
-        if level not in TABLE_LEVELS:
-            return f"Unbekannte Höhe. Möglich: {', '.join(TABLE_LEVELS)}."
-        self.q.put(("table", level))
-        return "Okay."
+    def follow(self, appearance=None):
+        generation = self._stop_generation
+        if self._vision_off():
+            return VISION_OFF_MESSAGE
+        if appearance is not None and (not isinstance(appearance, str) or appearance not in FOLLOW_NAMES):
+            return f"Unbekanntes Merkmal. Möglich: {', '.join(FOLLOW_NAMES)}."
+        if self.robot.arm != "home" or self.robot.busy():
+            return "Folgen geht nur mit ruhendem Arm in Ruhepose."
+        with self._control_lock:
+            if generation != self._stop_generation or self._stop_pending:
+                return "Folgeauftrag durch Stopp verworfen."
+            if appearance is None:
+                appearance = self._follow_settings["target"]
+            else:
+                self.set_follow_settings(target=appearance)
+            self.q.put(("follow", appearance))
+        return f"Ich folge {FOLLOW_NAMES[appearance]}."
+
+    @property
+    def follow_settings(self):
+        with self._control_lock:
+            return self._follow_settings.copy()
+
+    def set_follow_settings(self, **updates):
+        for key, value in updates.items():
+            if key == "target":
+                if not isinstance(value, str) or value not in FOLLOW_NAMES:
+                    raise ValueError(f"Unbekanntes Ziel: {value}")
+                continue
+            if key not in FOLLOW_LIMITS:
+                raise ValueError(f"Unbekannter Folgeregler: {key}")
+            lo, hi = FOLLOW_LIMITS[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not lo <= value <= hi:
+                raise ValueError(f"{key} muss eine Zahl von {lo} bis {hi} sein.")
+            if key == "detection_fps":
+                if int(value) != value:
+                    raise ValueError(f"Die Erkennungsrate muss ganzzahlig zwischen {lo} und {hi} sein.")
+                updates[key] = int(value)
+            else:
+                updates[key] = float(value)
+        with self._control_lock:
+            if "target" in updates and updates["target"] != self._follow_settings["target"]:
+                self._target_revision += 1
+                if self.goal in NAVIGATION_GOALS:
+                    self._brake_now()
+            if "detection_fps" in updates:
+                self.robot.detection_fps = updates["detection_fps"]
+            self._follow_settings.update(updates)
+            return self._follow_settings.copy()
+
+    def set_light(self, enabled):
+        if type(enabled) is not bool:
+            return "Armlampe konnte nicht geschaltet werden. Bitte Licht ein oder aus angeben."
+        try:
+            self.robot.set_arm_light(enabled)
+        except (ValueError, RuntimeError, OSError) as exc:
+            self.show_confusion()
+            return f"Armlampe konnte nicht geschaltet werden. {exc}"
+        if enabled:
+            self._react("light_on")
+        else:
+            with self._face_lock:
+                if self._reaction == "light_on":
+                    self._reaction_until = 0.0
+        return "Einschaltbefehl für die Armlampe gesendet." if enabled else "Ausschaltbefehl für die Armlampe gesendet."
+
+    set_arm_light = set_light
 
     def release(self):
-        if self.robot.arm != "handover" and self.state != "HANDOVER":
+        generation = self._stop_generation
+        if self.state in ("FIST_WAIT", "FISTBUMP") or self.robot.arm == "blocked" or (
+                self.state == "IDLE" and self.robot.holding is None and getattr(self.robot, "manual_grip", False)):
+            return self.open_grip()
+        parked_holding = self.state == "IDLE" and self.robot.arm == "holding"
+        if self.robot.arm != "handover" and self.state != "HANDOVER" and not parked_holding:
             return "Ich halte gerade nichts hin, da gibt es nichts loszulassen."  # ehrlich, sonst behauptet der Agent es
-        self.q.put(("release", None))
+        if not self._queue_if_current(generation, "release", None):
+            return "Loslassen durch Stopp verworfen."
         return "Lasse los."
 
+    def grip(self):
+        return self._request_operator("grip")
+
+    def open_grip(self):
+        return self._request_operator("open")
+
+    def fistbump(self):
+        return self._request_operator("fistbump")
+
+    def _request_operator(self, action):
+        generation = self._stop_generation
+        if action == "fistbump" and self._vision_off():
+            return VISION_OFF_MESSAGE
+        if self.robot.holding is not None:
+            return "Der Greifer hält ein Werkzeug. Bei der Übergabe Loslassen verwenden."
+        if self.state != "IDLE" and not (self.state in ("FIST_WAIT", "FISTBUMP") and action == "open"):
+            return "Der Roboter hat einen laufenden Auftrag."
+        if self.robot.arm == "blocked" and action != "open":
+            return "Armposition prüfen. Erst mit Loslassen den Greifer an Ort und Stelle öffnen."
+        if not self._queue_if_current(generation, action, generation):
+            return "Greiferbefehl durch Stopp verworfen."
+        return "Fistbump angefragt." if action == "fistbump" else "Greiferbefehl angefragt."
+
+    def _operator_message(self, message):
+        self.operator_status = message
+        self.say(message)
+
+    def _finish_fistbump(self, message):
+        if self.state == "FISTBUMP":
+            self.robot.end_fistbump()
+        self._to("IDLE")
+        self._operator_message(message)
+
+    def _offer_fistbump(self, generation):
+        r = self.robot
+        if generation != self._stop_generation or self._vision_off():
+            self._finish_fistbump("Fistbump abgebrochen.")
+            return
+        if r.holding is not None or r.busy() or r.v or r.w or r.arm == "blocked":
+            self._finish_fistbump("Arm oder Fahrbasis ist belegt. Bedienbefehl verworfen.")
+            return
+        self._react("fistbump")
+        try:
+            r.offer_fistbump()
+        except (ValueError, RuntimeError, OSError) as exc:
+            if generation == self._stop_generation and (not isinstance(exc, ValueError) or r.arm == "blocked"):
+                self.show_confusion()
+            self._finish_fistbump(str(exc))
+            return
+        if generation != self._stop_generation or self._vision_off():
+            r.end_fistbump()
+            self._finish_fistbump("Fistbump abgebrochen.")
+            return
+        self._to("FISTBUMP")
+        self._fist_ready = False
+        self._offer_deadline = time.monotonic() + FIST_OFFER_SECONDS
+        self.operator_status = "Fistbump wird vorbereitet."
+
     def stop(self):
-        self._drive(0, 0)  # sofort, nicht erst im nächsten tick
-        self.q.put(("stop", None))
+        with self._control_lock:
+            self._stop_generation += 1
+            enqueue_stop = not self._stop_pending
+            self._stop_pending = "stop"
+            try:
+                self._brake_now()
+            finally:
+                if enqueue_stop:
+                    self.q.put(("stop", None))
+        self._show_stopped()
         return "Gestoppt."
 
+    def drive_manually(self, v, w):
+        """Manuelle Fahrt übernimmt die Basis, bevor der alte Auftrag erneut senden kann."""
+        with self._control_lock:
+            if self._stop_pending == "stop":
+                return
+            self._stop_generation += 1
+            enqueue_stop = not self._stop_pending
+            self._stop_pending = "manual"
+            if enqueue_stop:
+                self.q.put(("stop", None))
+                if self.goal == "bring":
+                    self.robot.set_follow_appearance(None)
+            self.robot.drive(v, w)
+
+    def _queue_if_current(self, generation, cmd, arg):
+        # Eine vor Stopp begonnene Prüfung darf danach keinen Auftrag nachreichen.
+        with self._control_lock:
+            if generation != self._stop_generation or self._stop_pending:
+                return False
+            self.q.put((cmd, arg))
+            return True
+
+    def _drain_commands(self):
+        while True:
+            try:
+                cmd, arg = self.q.get_nowait()
+            except queue.Empty:
+                return
+            if cmd == "stop" or not self._stop_pending:
+                self._handle(cmd, arg)
+
+    def _brake_now(self):
+        self._drive(0, 0)
+        if self.goal == "bring":
+            self.robot.set_follow_appearance(None)  # Ziel auch für einen bereits laufenden Arm-Thread entziehen
+
     def describe(self):
+        if self._vision_off():
+            return VISION_OFF_MESSAGE
+        self._react("curious")
         tools = ", ".join(self.robot.tools(max_age=5)) or "keine Werkzeuge"
         p = self.robot.person()
-        person = f"eine Person in {p[1]:.1f} m" if p else "keine Person"
+        if p:
+            person = f"eine Person in {p[1]:.1f} m"
+        else:
+            person = "keine Person" if getattr(self.robot, "front_active", True) else "Personenerkennung pausiert"
         return f"Auf dem Tisch: {tools}. Vorne: {person}. Zustand: {self.state}."
+
+    def show_confusion(self):
+        self._react("confused")
+
+    def set_listening(self, active):
+        with self._face_lock:
+            if active != self._listening:
+                now = self._clock()
+                if (active and self.state == "IDLE" and self._mechanism_face is None
+                        and now - self._awake_at >= FACE_SLEEP_AFTER):
+                    self._reaction = "surprised"
+                    self._reaction_until = now + FACE_REACTION_TIMES["surprised"]
+                self._awake_at = now
+            self._listening = active
+            if not active:
+                self._speaking_until = 0.0
+
+    def speak_audio(self, seconds):
+        """Die Wiedergabedauer der neuen Audioblöcke addieren; 0 bei Unterbrechung."""
+        with self._face_lock:
+            if seconds > 0 and self._listening:
+                self._speaking_until = max(self._clock(), self._speaking_until) + seconds
+            else:
+                self._speaking_until = 0.0
+
+    def set_local_speaking(self, active):
+        with self._face_lock:
+            self._local_speaking = active
+            self._awake_at = self._clock()
+
+    def _react(self, face):
+        with self._face_lock:
+            self._reaction = face
+            self._awake_at = self._clock()
+            self._reaction_until = self._awake_at + FACE_REACTION_TIMES[face]
+
+    def _keep_awake(self):
+        with self._face_lock:
+            self._awake_at = self._clock()
+
+    def _show_stopped(self):
+        with self._face_lock:
+            self._awake_at = self._clock()
+            self._stopped_until = self._awake_at + FACE_STOP_TIME
+            self._reaction_until = 0.0
 
     # --- Hauptschleife ---
     def tick(self, dt):
-        while not self.q.empty():
-            self._handle(*self.q.get())
+        if self._mechanism_face and not self.robot.busy():
+            self._mechanism_face = None
+            self._keep_awake()
+        if self.state == "IDLE" and self._manual_face():
+            self._keep_awake()
+        if reason := getattr(self.robot, "arm_error", None):
+            self.robot.arm_error = None
+            self.stop()
+            if self.state == "FISTBUMP":
+                self.robot.end_fistbump()
+            elif self.state in ("ALIGN", "PICK"):
+                self.robot.cancel_nudge()
+            self._to("IDLE")
+            self.say(f"Armauftrag abgebrochen: {reason}")
+            return
+        self.timer += dt  # gehört zum bisherigen Zustand; ein neuer Auftrag beginnt jetzt bei null
+        if self.state in ("FOLLOW", "FIND_PERSON", "DRIVE"):
+            # Während des letzten Zeitintervalls galt der vorige Befehl; Pausen und Randkorrekturen zählen nicht.
+            self.search_swept += abs(self.search_rate) * dt
+            self.search_rate = 0.0
+        self._drain_commands()
         r = self.robot
-        self.timer += dt
+        if self.state in VISION_MISSIONS and self._vision_off():
+            if self.state in ("FIST_WAIT", "FISTBUMP"):
+                self._finish_fistbump(VISION_OFF_MESSAGE)
+            else:
+                if self.state in ("ALIGN", "PICK"):
+                    r.cancel_nudge()
+                self._to("IDLE")
+            return
+        if self.goal in NAVIGATION_GOALS and self._active_revision != self._target_revision:
+            if self.goal == "follow":
+                self._start_navigation("follow")
+            else:
+                self._to("IDLE")
+                return
+        on_tool_approach = self.goal == "bring" and self.state in ("FIND_PERSON", "DRIVE")
+        if on_tool_approach or self.state in ("ALIGN", "PICK"):
+            expected_held = self.tool if self.state == "PICK" and r.arm == "holding" else None
+            if reason := self._tool_interlock(expected_held):
+                r.cancel_nudge()
+                self._drive(0, 0)
+                self._to("IDLE")
+                self.say(reason)
+                return
         if getattr(r, "dropped", False):  # Greifer ging leer zu (RealRobot._watch_grip)
             r.dropped = False
-            if self.state == "HANDOVER" and self.offered is not None:
-                self._to("RELEASE")  # an der Hand leer: die Person hat es genommen
-                return
-            if self.state in ("PICK", "HANDOVER") and self.goal == "bring":
+            if self.state in ("PICK", "HANDOVER", "RELEASE") and self.goal == "bring":
+                taken = self.state == "HANDOVER" and self.offered is not None
+                if self.state == "RELEASE" or taken or not self._recipient_ready():
+                    # Nachweislich leer: nur noch in Ruhepose zurück, auch wenn die Person schon weitergeht.
+                    self.release_to_recipient = False
+                    self._to("RELEASE")
+                    return
                 r.arm_release()
                 self.drops += 1
                 if self.drops > DROP_TRIES:
+                    self._mechanism_face = "disappointed"
                     self._say("failed")
                     self._to("IDLE")
                 else:
+                    self._mechanism_face = "surprised"
                     self._say("dropped")
                     self._to("PICK")  # neu erkennen, neu greifen
                 return
+        if self.state in ("PICK", "HANDOVER") and self.goal == "bring" and not self._recipient_ready():
+            self._to("IDLE")
+            self._say("lost")
+            return
 
-        if self.state == "PICK" and not r.busy():
-            if r.level != "grab":
-                r.table("grab")
-            elif r.arm != "holding":
-                # 1. Versuch: Erkennung der letzten 5 s reicht (Tisch fährt mit, Werkzeuge liegen noch da); danach frisch
-                pos = r.tools(max_age=5 if self.tries == 0 else 0).get(self.tool)
-                if pos is None:  # in der Zwischenzeit weggenommen oder nicht mehr erkannt
-                    name = NAMES.get(self.tool, self.tool)
-                    self._say("gone", t=name, T=name[0].upper() + name[1:])
-                    self._to("IDLE")
-                    return
-                problem = r.grasp_problem(self.tool) if hasattr(r, "grasp_problem") else None
-                if problem:  # so kann der Greifer nicht zupacken: lieber Bescheid sagen als blind greifen
-                    name = NAMES.get(self.tool, self.tool)
-                    self._say(problem, t=name, T=name[0].upper() + name[1:])
-                    self._to("IDLE")
-                    return
-                self.tries += 1
-                r.arm_pick(self.tool, *pos)
+        if self.state == "DIRECT":
+            self._tick_motion(dt)
+
+        elif self.state == "FIST_WAIT":
+            if self.timer >= FIST_WAIT_SECONDS:
+                self._finish_fistbump("Fistbump abgebrochen. Kein aktuelles Bild der Vorderkamera.")
+            elif r.front_ready():
+                self._offer_fistbump(self._fist_generation)
+
+        elif self.state == "FISTBUMP":
+            if self.timer >= FIST_OFFER_SECONDS or time.monotonic() >= self._offer_deadline:
+                self._finish_fistbump("Fistbump-Angebot beendet. Der Greifer bleibt an Ort und Stelle.")
+            else:
+                try:
+                    ready = r.fistbump_ready()
+                except (ValueError, RuntimeError, OSError) as exc:
+                    self._finish_fistbump(f"Fistbump beendet. {exc}")
+                else:
+                    if ready and not self._fist_ready:
+                        self._fist_ready = True
+                        self._operator_message("Fistbump bereit. Der Greifer steht still. Du kannst ihn sanft antippen.")
+
+        elif self.state == "PICK" and not r.busy():
+            if r.arm != "holding":
+                self._align_tool(self.tool, pickup=True)
             elif hasattr(r, "pick_ok") and not r.pick_ok():  # Greifer leer oder Werkzeug liegt noch da
                 r.arm_release()  # aufmachen, Arm aus dem Bild; danach neu erkennen und nochmal greifen
                 if self.tries >= PICK_TRIES:
@@ -156,123 +604,415 @@ class Brain:
                 else:
                     self._say("retry")
             else:
-                r.table("handover")
                 self._to("HANDOVER")
 
-        elif self.state == "FIND_PERSON":
-            if r.person():
-                self._to("DRIVE")
-            elif self.timer > SEARCH_TIMEOUT:
-                self._drive(0, 0)
-                self._say("lost")
-                self._to("IDLE")
+        elif self.state == "ALIGN" and not r.busy():
+            if self._align_names is None:
+                self._align_names = deque(r.tools())
+                if not self._align_names:
+                    self.say("Ich sehe keine Werkzeuge auf dem Tisch.")
+                    self._to("IDLE")
             else:
-                self._drive(0, SEARCH_W)
+                self._align_tool(self._align_names[0], pickup=False)
 
-        elif self.state == "DRIVE":
-            p = r.person()
-            if p:
-                self.last, self.timer = p, 0.0
-            else:
-                # Person kurz aus dem Bild (z. B. beim Ausweichen): letzte Position mit eigener Bewegung fortschreiben
-                v, w = self.cmd
-                self.last = (self.last[0] - w * dt, self.last[1] - v * dt)
-                if self.timer > LOST_TIMEOUT:
-                    self._drive(0, 0)
-                    self._to("FIND_PERSON")
-                    return
-            bearing, dist = self.last
-            if dist < self.best - PROGRESS:
-                self.best, self.stuck = dist, 0.0
-            else:
-                self.stuck += dt
-            if hasattr(r, "route"):  # Karte vorhanden: um Hindernisse/Sackgassen herum planen statt direkt drauf zu
-                bearing = r.route(bearing, dist)
-            if dist <= ARRIVE_AT:
-                self._drive(0, 0)
-                if p is None:
-                    self._to("FIND_PERSON")
-                elif self.goal == "come":
-                    self._say("here")
-                    self._to("IDLE")
-                else:
-                    self._to("PICK")  # erst jetzt greifen, die Person steht ja da
-                return
-            if self.stuck > STUCK_AFTER:
-                self._drive(0, 0)
-                if self.goal == "come":
-                    self._say("blocked")
-                    self._to("IDLE")
-                elif not self.waiting:
-                    self.waiting = True
-                    self._say("stuck")
-                elif self.stuck > STUCK_AFTER + WAIT_FOR_PERSON:
-                    self._say("giveup")
-                    self._to("IDLE")
-                return  # stehen bleiben; kommt die Person nah genug, geht es oben mit PICK weiter
-            self._drive(*self._steer(bearing, dist))
+        elif self.state in ("FOLLOW", "FIND_PERSON", "DRIVE"):
+            self._navigate(dt)
 
         elif self.state == "HANDOVER" and not r.busy():
             if r.arm == "holding":
-                r.arm_handover()
+                with self._control_lock:
+                    if self._recipient_ready():
+                        r.arm_handover()
+                        self._mechanism_face = "offering"
             elif self.offered is None:  # Arm ist an der Hand: erst jetzt "Hier, bitte"
                 self._say("handover")
                 self.offered = self.timer
             elif self.release_wanted and self.timer - self.offered >= RELEASE_DELAY:
+                self.release_to_recipient = True
                 self._to("RELEASE")  # "danke" kam (auch schon unterwegs): jetzt, wo man zugreifen konnte
 
         elif self.state == "RELEASE" and not r.busy():
             if r.arm != "home":
-                r.arm_release()
-            elif r.level != "low":
-                r.table("low")
+                with self._control_lock:
+                    if self._stop_pending:
+                        return
+                    check = self.goal == "bring" and self.release_to_recipient
+                    if check and not self._recipient_ready():
+                        self._to("IDLE")
+                    else:
+                        r.arm_release(require_recipient=check)
+                        self._mechanism_face = "releasing"
             else:
                 self._to("IDLE")
+                self._react("happy")
 
-    def _steer(self, bearing, dist):
+    def _recipient_ready(self):
+        if (self.goal != "bring" or self._stop_pending or self._vision_off()
+                or self._active_revision != self._target_revision or self.robot.follow_ambiguous()):
+            return False
+        recipient = self.robot.follow_person()
+        return recipient is not None and 0 < recipient[1] <= ARRIVE_AT and valid_scan(self.robot.scan())
+
+    def _start_navigation(self, goal):
+        with self._control_lock:
+            self._drive(0, 0)
+            target = self._follow_settings["target"]
+            self.robot.set_follow_appearance(target, lock_target=goal != "follow")
+            self._active_revision = self._target_revision
+            self.goal = goal
+        self.recentering = self.search_complete = False
+        self.last_offset, self.search_direction = None, 1.0  # ohne erste Sichtung links suchen
+        self.search_rate = self.search_swept = 0.0
+        self.release_to_recipient = False
+        self.come_point = None
+        self._to("FOLLOW" if goal == "follow" else "FIND_PERSON")
+
+    def _search(self, settings):
+        r = self.robot
+        remaining = math.radians(settings["search_angle"]) - self.search_swept
+        if self.timer >= CAP_SEARCH_DELAY and remaining <= SEARCH_ANGLE_TOL:
+            self.search_complete = True
+        if self.goal != "follow" and (r.follow_ambiguous() or self.search_complete or self.timer >= SEARCH_TIMEOUT):
+            self._to("IDLE")
+            self._say("lost")
+        elif self.search_complete or self.timer < CAP_SEARCH_DELAY or not r.follow_search_ready():
+            self._drive(0, 0)
+        else:
+            rate = min(CAP_SEARCH_W * settings["speed"] / FOLLOW_SPEED, remaining / SEARCH_COMMAND_HORIZON)
+            self._follow_turn(math.copysign(rate, self.search_direction), r.scan())
+            self.search_rate = self.cmd[1]
+
+    def _navigate(self, dt):
+        r = self.robot
+        if r.arm != "home" or r.busy():
+            self._to("IDLE")
+            return
+        settings = self.follow_settings
+        speed = settings["speed"]
+        turn_scale = speed / FOLLOW_SPEED
+        p = r.follow_person()
+        if p is None:
+            self._search(settings)
+            return
+
+        bearing, dist = p
+        offset = r.follow_image_offset()
+        if offset is None or not -1 <= offset <= 1 or not math.isfinite(bearing) or not 0 < dist < math.inf:
+            self._search(settings)
+            return
+        scan = r.scan()
+        if not valid_scan(scan):
+            self._drive(0, 0)
+            return
+        if self.state == "FIND_PERSON":
+            self._to("DRIVE")
+        self.timer = self.search_swept = 0.0
+        self.search_complete = False
+        self._remember_follow_side(offset)
+        if self.goal == "follow":
+            gap = dist - settings["stop_distance"]
+            margin = FOLLOW_STOP_MARGIN if self.cmd[0] < 0 else FOLLOW_REVERSE_TRIGGER
+            if dist < settings["stop_distance"] - margin:
+                # Erst Abstand schaffen, auch wenn die nahe Person am Bildrand steht.
+                self._back_away(-gap, speed)
+                return
+            threshold = CAP_RECENTERED if self.recentering else CAP_EDGE
+            self.recentering = abs(offset) >= threshold
+            if self.recentering:
+                self._follow_turn(CAP_EDGE_W * turn_scale * offset, scan)
+                return
+            if gap <= FOLLOW_STOP_MARGIN:
+                self._drive(0, 0)
+                return
+            approach_speed = speed * min(1.0, gap / FOLLOW_BRAKE_RANGE)
+        else:
+            if self.goal == "come":
+                x, y, yaw = r.pose()
+                if self.come_point is None:
+                    self.come_point = x + dist * math.cos(yaw + bearing), y + dist * math.sin(yaw + bearing)
+                dx, dy = self.come_point[0] - x, self.come_point[1] - y
+                bearing, dist = math.remainder(math.atan2(dy, dx) - yaw, 2 * math.pi), math.hypot(dx, dy)
+            if dist <= ARRIVE_AT:
+                self._drive(0, 0)
+                if self.goal == "come":
+                    self._to("IDLE")
+                    self._say("here")
+                else:
+                    self._to("PICK")
+                return
+            if self._stuck(dist, dt):
+                return
+            approach_speed = speed
+        if hasattr(r, "route"):
+            bearing = r.route(bearing, dist)
+        v, w = self._steer(bearing, dist, scan)
+        v = min(v, approach_speed)
+        w = max(-FOLLOW_W_MAX, min(FOLLOW_W_MAX, w * turn_scale))
+        if v == 0:
+            self._follow_turn(w, scan)
+        else:
+            self._drive(v, w)
+
+    def _back_away(self, deficit, speed):
+        scan = self.robot.measured_scan()
+        if len(scan) != BINS:
+            self._drive(0, 0)
+            return
+        room = deficit
+        for i, sector in REAR_SECTORS:
+            angle, distance = scan[i]
+            if not (abs(angle - sector) <= LIDAR_HALF_BIN + 1e-9 and 0 < distance < math.inf):
+                room = 0  # keine verlässliche Sicht in diesen Teil des Rückraums
+                break
+            # Die kürzeste Messung kann irgendwo im 5°-Sektor liegen.
+            off_axis = math.pi - abs(angle)  # 0 = gerade nach hinten
+            lateral = distance * math.sin(max(0, off_axis - LIDAR_HALF_BIN))
+            if lateral <= HALF_WIDTH:
+                behind = distance * math.cos(min(math.pi / 2, off_axis + LIDAR_HALF_BIN))
+                room = min(room, behind - REAR_STOP)
+                if room <= FOLLOW_STOP_MARGIN:
+                    room = 0  # Auch vor einem Hindernis vollständig zum Stillstand kommen.
+                    break
+        self._drive(-0.5 * speed * max(0.0, min(1.0, room / FOLLOW_BRAKE_RANGE)), 0)
+
+    def _stuck(self, dist, dt):
+        if dist < self.best - PROGRESS:
+            self.best, self.stuck = dist, 0.0
+        else:
+            self.stuck += dt
+        if self.stuck <= STUCK_AFTER:
+            return False
+        self._drive(0, 0)
+        if self.goal == "come":
+            self._to("IDLE")
+            self._say("blocked")
+        elif not self.waiting:
+            self.waiting = True
+            self._say("stuck")
+        elif self.stuck > STUCK_AFTER + WAIT_FOR_PERSON:
+            self._to("IDLE")
+            self._say("giveup")
+        return True
+
+    def _follow_turn(self, w, scan):
+        clear = valid_scan(scan) and all(d > CAP_TURN_CLEARANCE for _, d in scan)
+        self._drive(0, max(-FOLLOW_W_MAX, min(FOLLOW_W_MAX, w)) if clear else 0)
+
+    def _remember_follow_side(self, offset):
+        direction = offset  # links im Kamerabild ist positiv, unabhängig von der LiDAR-Kalibrierung
+        if abs(offset) < CAP_CENTER and self.last_offset is not None:
+            direction = offset - self.last_offset
+            if abs(direction) < CAP_MOTION_MIN:
+                return
+        self.last_offset = offset
+        if direction:
+            self.search_direction = direction
+
+    def _align_tool(self, name, *, pickup):
+        r = self.robot
+        pose = r.tool_poses().get(name)
+        if not self.q.empty() or self._vision_off():  # Stopp oder neuer Auftrag während der Kameraaufnahme
+            return
+        if reason := self._tool_interlock():
+            self._to("IDLE")
+            self.say(reason)
+            return
+        if pose is None:
+            if pickup and name not in r.tools(max_age=5):
+                tool = NAMES.get(name, name)
+                self._say("gone", t=tool, T=tool[0].upper() + tool[1:])
+                self._to("IDLE")
+                return
+            self._alignment_result(name, "Lage nicht messbar. Bitte Sicht und Tischkalibrierung prüfen.")
+            return
+
+        nudge = plan_nudge(pose, self._tolerance_deg)
+        error = abs(math.degrees(axis_error(pose)))
+        if nudge is None:
+            if not pickup:
+                self._alignment_result(name, f"liegt mit {error:.1f}° innerhalb der Toleranz.", aligned=True)
+                return
+            # Auch an einem radial liegenden Werkzeug kann die angelernte Greifstelle zu breit oder schräg sein.
+            problem = r.grasp_problem(name) if hasattr(r, "grasp_problem") else None
+            if not self.q.empty():
+                return
+            if problem == "unmeasured":
+                self._alignment_result(name, "Greifpunkt nicht sicher messbar.")
+                return
+            if problem:
+                tool = NAMES.get(name, name)
+                self._say(problem, t=tool, T=tool[0].upper() + tool[1:])
+                self._to("IDLE")
+                return
+            with self._control_lock:
+                if not self._recipient_ready():
+                    return
+                picked = r.arm_pick(name, *(pose.grasp_xy or (pose.x, pose.y)))
+            if picked is False:
+                self._alignment_result(name, "Greiffreigabe veraltet. Bitte Werkzeug und Einmessung neu prüfen.")
+                return
+            self._mechanism_face = "picking"
+            self.tries += 1
+            self._last_nudge, self._nudges = None, 0
+            return
+        if self._nudges >= MAX_NUDGES:
+            self._alignment_result(name, f"nach {self._nudges} Stößen noch {error:.1f}° Abweichung.")
+        elif self._last_nudge and self._last_nudge.progress_deg(pose) < MIN_PROGRESS_DEG:
+            self._alignment_result(name, f"keine ausreichende Verbesserung, noch {error:.1f}° Abweichung.")
+        else:
+            with self._control_lock:
+                if self._stop_pending or self._vision_off() or (pickup and not self._recipient_ready()):
+                    return
+                nudging = r.arm_nudge(name, nudge)
+            if nudging:
+                self._last_nudge = nudge
+                self._nudges += 1
+            else:
+                self._alignment_result(name, f"{error:.1f}° Abweichung. Bitte das Werkzeug radial zur Arm-Basis legen.")
+
+    def _alignment_result(self, name, message, aligned=False):
+        self.say(f"{name}: {message}")
+        self._last_nudge, self._nudges = None, 0
+        if self.goal == "bring":
+            self._to("IDLE")
+            return
+        self._align_failed += int(not aligned)
+        self._align_names.popleft()
+        if not self._align_names:
+            if self.goal == "align_all":
+                self.say(f"Tisch geprüft. Werkzeuge außerhalb der Toleranz oder ungeprüft: {self._align_failed}.")
+            self._to("IDLE")
+
+    def _steer(self, bearing, dist, scan):
         # Lokal reaktiv (freier Korridor Richtung bearing); den groben Weg plant robot.route() auf der Karte
-        scan = self.robot.scan()
         need = min(dist - 0.3, SLOW_FROM)
 
-        def clearance(tgt):  # wie weit ist ein roboterbreiter Korridor in Richtung tgt frei?
-            hits = [d * math.cos(a - tgt) for a, d in scan
-                    if math.cos(a - tgt) > 0 and abs(d * math.sin(a - tgt)) < HALF_WIDTH]
-            return min(hits, default=99.0)
+        # Jenseits dieser konservativen Grenze kann ein Echo nicht im Bremskorridor liegen.
+        nearby = [(a, d) for a, d in scan if d <= SLOW_FROM + HALF_WIDTH]
 
-        free = [a for a, _ in scan if clearance(a) >= need]
-        if not free:
+        def clearance(angle, stop_below):
+            nearest = SLOW_FROM
+            for a, d in nearby:
+                delta = a - angle
+                cosine = math.cos(delta)
+                forward = d * cosine
+                if cosine > 0 and forward < nearest and abs(d * math.sin(delta)) < HALF_WIDTH:
+                    nearest = forward
+                    if nearest < stop_below:  # Für diese Entscheidung genügt schon das erste Hindernis.
+                        break
+            return nearest
+
+        # Stabile Sortierung: bei gleichem Winkelfehler gilt wie bisher die Scanreihenfolge.
+        for target, echo_dist in sorted(scan, key=lambda ray: abs(ray[0] - bearing)):
+            if echo_dist >= need and clearance(target, need) >= need:
+                break
+        else:
             return 0.0, SEARCH_W
-        target = min(free, key=lambda a: abs(a - bearing))
-        ahead = clearance(0.0)
+        ahead = clearance(0.0, STOP_AT)
         v = V_MAX * max(0.0, min(1.0, (ahead - STOP_AT) / (SLOW_FROM - STOP_AT)))
         v *= max(0.0, math.cos(target))  # erst drehen, dann fahren
         return v, max(-1.5, min(1.5, 1.5 * target))
 
-    def _drive(self, v, w):
-        self.cmd = (v, w)
-        self.robot.drive(v, w)
+    def _drive(self, v, w, *, direct=False):
+        with self._control_lock:
+            if self._stop_pending == "manual":
+                # Die Warteschlange räumt nur den alten Auftrag auf; das Steuerkreuz hat die Basis übernommen.
+                self.cmd = (0.0, 0.0)
+                return
+            cancelled = (
+                self._stop_pending
+                or (direct and self.state != "DIRECT")
+                or (self.goal in NAVIGATION_GOALS and self._active_revision != self._target_revision)
+            )
+            requested = (0.0, 0.0) if cancelled else (v, w)
+            # Ausschließlich der LiDAR-geprüfte Direktauftrag fährt ohne Kamerafreigabe.
+            vision_drive = None if direct else getattr(self.robot, "vision_drive", None)
+            if vision_drive is not None:
+                self.cmd = vision_drive(*requested)
+            else:
+                self.cmd = requested
+                self.robot.drive(*requested)
 
     def _handle(self, cmd, arg):
         r = self.robot
+        if self.state == "DIRECT" and cmd != "stop":
+            self.say("Ein Fahrbefehl läuft. Erst stoppen.")
+            return
+        if cmd == "motion":
+            self._begin_motion(arg)
+            return
+        if cmd in VISION_COMMANDS and self._vision_off():
+            return
+        if self.state in ("FIST_WAIT", "FISTBUMP"):
+            if cmd in ("stop", "open"):
+                self._finish_fistbump("Fistbump abgebrochen. Der Greifer bleibt an Ort und Stelle.")
+            else:
+                self._operator_message("Der Fistbump läuft. Zum Beenden Stopp drücken.")
+                return
+        if cmd in ("bring", "check_tool", "align_all"):
+            if reason := self._tool_interlock():
+                self.say(reason)
+                return
+        if self.state in ("ALIGN", "PICK") and (cmd == "stop" or cmd in VISION_COMMANDS):
+            r.cancel_nudge()
         if cmd == "stop":
-            self._drive(0, 0)
-            self._to("IDLE")
-        elif cmd == "bring":
-            self.goal, self.tool, self.drops = "bring", arg, 0
-            self._to("FIND_PERSON")
-        elif cmd == "come":
-            self.goal = "come"
-            self._to("FIND_PERSON")
-        elif cmd == "table":
-            r.table(arg)
+            with self._control_lock:
+                self._drive(0, 0)
+                self._to("IDLE")
+                self._stop_pending = None
+        elif cmd in ("fistbump", "grip", "open"):
+            if arg != self._stop_generation:
+                return
+            if (self.state != "IDLE" or r.holding is not None or r.busy() or r.v or r.w
+                    or (r.arm == "blocked" and cmd != "open")):
+                self._operator_message("Arm oder Fahrbasis ist belegt. Bedienbefehl verworfen.")
+                return
+            if cmd == "fistbump":
+                if self._vision_off():
+                    self._operator_message(VISION_OFF_MESSAGE)
+                elif getattr(r, "front_ready", lambda: True)():
+                    self._offer_fistbump(arg)
+                else:
+                    self._fist_generation = arg
+                    self.operator_status = "Fistbump wartet auf die Vorderkamera."
+                    self._to("FIST_WAIT")
+                return
+            try:
+                self._operator_message(r.operator_grip(cmd == "grip"))
+            except (ValueError, RuntimeError, OSError) as exc:
+                self._operator_message(str(exc))
+        elif cmd in VISION_COMMANDS:
+            if r.arm != "home" or r.busy():
+                return
+            if cmd in ("bring", "check_tool", "align_all"):
+                self.tool, self._tolerance_deg = arg
+                self._last_nudge, self._nudges = None, 0
+            if cmd in NAVIGATION_GOALS:
+                if cmd == "bring":
+                    self.drops = 0
+                self._start_navigation(cmd)
+            else:
+                self._drive(0, 0)
+                if self.goal in NAVIGATION_GOALS:
+                    r.set_follow_appearance(None)
+                self.goal = cmd
+                self._align_failed = 0
+                self._align_names = None if cmd == "align_all" else deque([self.tool])
+                self._to("ALIGN")
         elif cmd == "release" and self.state == "HANDOVER":
             self.release_wanted = True
-        elif cmd == "release" and r.arm == "handover":  # Übergabe wurde unterbrochen, Arm hält noch hin
+        elif cmd == "release" and (r.arm == "handover" or (self.state == "IDLE" and r.arm == "holding")):
             self._drive(0, 0)
             self._to("RELEASE")
 
     def _to(self, state):
+        if state == "IDLE" and self.goal is not None:
+            self._drive(0, 0)
+            if self.goal in NAVIGATION_GOALS:
+                self.robot.set_follow_appearance(None)
+            self.goal = None
         self.state, self.timer = state, 0.0
+        self._keep_awake()
         if state == "DRIVE":
             self.best, self.stuck, self.waiting = math.inf, 0.0, False
         if state == "PICK":
@@ -314,7 +1054,7 @@ if __name__ == "__main__":
     assert brain.state == "HANDOVER" and robot.holding == "pliers", "nicht schon unterwegs loslassen"
     run(10, until=lambda: brain.state == "IDLE")
     assert any(s in LINES["handover"] for s in said), said
-    assert brain.state == "IDLE" and robot.holding is None and robot.level == "low"
+    assert brain.state == "IDLE" and robot.holding is None
 
     # Übergabe unterbrochen (Hintergrund-"komm her" vor dem Fix): "lass los" muss trotzdem loslassen
     assert "nichts loszulassen" in brain.release()
@@ -341,7 +1081,9 @@ if __name__ == "__main__":
     assert brain.state == "IDLE" and robot.holding is None, brain.state
     del robot.dropped
 
-    robot.person_pos = [7.5, 0.5]  # hinter dem Roboter
+    # Gerade außerhalb des Bilds auf der Suchseite. Die Suchfahrt ist auf maximal 180° begrenzt.
+    direction = robot.th + math.radians(55)
+    robot.person_pos = [robot.x + 1.8 * math.cos(direction), robot.y + 1.8 * math.sin(direction)]
     brain.come()
     run(60, until=lambda: brain.state == "IDLE")
     assert said[-1] in LINES["here"], said
@@ -390,6 +1132,7 @@ if __name__ == "__main__":
     run(60, until=lambda: brain.state == "IDLE")
     assert brain.state == "IDLE" and said[-1] in LINES["failed"] and robot.arm == "home", said
     del robot.pick_ok
+    run(3, until=lambda: not robot.busy())  # nach dem letzten Fehlgriff den Arm fertig parken lassen
     # Werkzeug liegt quer: nicht greifen, Bescheid sagen
     robot.grasp_problem = lambda name: "skew"
     robot.on_table["wrench"] = (0.2, 0.0)
@@ -406,4 +1149,114 @@ if __name__ == "__main__":
     brain.stop()
     run(0.1)
     assert brain.state == "IDLE" and robot.v == 0
+
+    # Beide Kopfmerkmale: fremde Person ignorieren, Abstand halten, beim Weitergehen wieder folgen.
+    robot = FakeRobot(clock=lambda: t[0])
+    brain = Brain(robot, say=said.append)
+    robot.person_pos = [3.0, 1.0]
+    for wanted, other in (("red_hair", "white_cap"), ("white_cap", "red_hair")):
+        robot.person_appearance = other
+        brain.follow(wanted)
+        run(0.1)
+        assert robot.person() and brain.state == "FOLLOW" and brain.cmd == (0, 0)
+        robot.person_appearance = wanted
+        run(0.1)
+        assert 0 < robot.v <= brain.follow_settings["speed"]
+        run(30)
+        assert brain.state == "FOLLOW" and brain.cmd == (0, 0)
+        assert abs(robot.person()[1] - brain.follow_settings["stop_distance"]) <= FOLLOW_STOP_MARGIN
+        robot.person_pos[0] += 1
+        run(0.1)
+        assert robot.v > 0
+        robot.person_appearance = other
+        run(0.05)
+        assert brain.cmd == (0, 0)
+
+    # Sichtung vorhanden, aber LiDAR veraltet oder der Weg direkt vor der Basis verstellt.
+    robot.person_appearance = "white_cap"
+    robot.scan = lambda: [(0.0, 0.0)]
+    run(0.1)
+    assert brain.cmd == (0, 0)
+    del robot.scan
+    robot.obstacles = [(robot.x + 0.4, robot.y, 0.12)]
+    run(0.05)
+    assert robot.v == 0
+    brain.stop()
+    run(0.05)
+    assert brain.state == "IDLE" and brain.cmd == (0, 0) and robot.follow_person() is None
+
+    brain.set_follow_settings(search_angle=15)
+    brain.follow("red_hair")
+    run(SEARCH_TIMEOUT + 0.1)
+    assert brain.state == "FOLLOW" and brain.cmd == (0, 0)
+    brain.follow("white_cap")
+    run(0.05)
+    brain.come()
+    run(0.05)
+    assert brain.state == "DRIVE" and robot.follow_person() is not None
+    robot.person_pos = [robot.x - 1, robot.y]  # gleich nach der ersten Sichtung aus dem Bild
+    run(0.05)
+    assert robot.person() is None and brain.cmd == (0, 0)
+    robot.arm = "handover"
+    assert "Ruhepose" in brain.follow("white_cap") and brain.q.empty()
+
+    # Stopp/Zielwechsel während das Tischbild rechnet: selbst im selben Takt darf kein Armauftrag mehr starten.
+    for action in ("stop", "target"):
+        robot = FakeRobot(clock=lambda: t[0])
+        robot.person_pos = [robot.x + 0.6, robot.y]
+        brain = Brain(robot, say=said.append)
+        brain.bring("ratchet")
+        brain.tick(0)
+        assert brain.state == "PICK"
+        observe_tool_poses = robot.tool_poses
+
+        def interrupted_tool_poses():
+            poses = observe_tool_poses()
+            if action == "stop":
+                brain.stop()
+            else:
+                brain.set_follow_settings(target="red_hair")
+            return poses
+
+        robot.tool_poses = interrupted_tool_poses
+        brain.tick(0.05)
+        brain.tick(0.05)
+        assert brain.state == "IDLE" and robot.holding is None and "ratchet" in robot.on_table
+
+    robot = FakeRobot(clock=lambda: t[0])
+    robot.person_pos = [robot.x + 0.6, robot.y]
+    brain = Brain(robot, say=said.append)
+    brain.bring("ratchet")
+    run(15, until=lambda: robot.holding is not None)
+    robot.person_pos = [robot.x - 2, robot.y]
+    run(3)
+    assert brain.state == "IDLE" and robot.arm == "holding" and robot.holding == "ratchet"
+    assert brain.release() == "Lasse los."
+    run(6, until=lambda: brain.state == "IDLE")
+    assert robot.arm == "home" and robot.holding is None
+
+    # Frühes Danke, dann fällt die letzte Bestätigung genau vor dem Öffnen weg.
+    for loss in ("person", "ambiguous", "lidar", "taken"):
+        robot = FakeRobot(clock=lambda: t[0])
+        robot.person_pos = [robot.x + 0.6, robot.y]
+        brain = Brain(robot, say=said.append)
+        brain.bring("ratchet")
+        run(15, until=lambda: brain.state == "HANDOVER")
+        brain.release()
+        run(10, until=lambda: brain.state == "RELEASE")
+        assert brain.state == "RELEASE" and robot.holding == "ratchet"
+        if loss == "ambiguous":
+            robot.follow_ambiguous = lambda: True
+        elif loss == "lidar":
+            robot.scan = lambda: [(0.0, 0.0)]
+        else:
+            robot.person_pos = [robot.x - 2, robot.y]
+        if loss == "taken":
+            robot.dropped = True  # Rückmeldung: Greifer ist tatsächlich bereits leer
+        run(6, until=lambda: brain.state == "IDLE")
+        if loss != "taken":
+            assert robot.holding == "ratchet" and robot.arm == "handover"
+            brain.release()  # ausdrücklich nach dem Abbruch, auch ohne automatische Zielfreigabe
+            run(6, until=lambda: brain.state == "IDLE")
+        assert robot.arm == "home" and robot.holding is None
     print("ok", said)

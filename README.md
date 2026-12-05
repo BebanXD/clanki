@@ -1,6 +1,6 @@
 # Clanki
 
-Fahrender Werkstatt-Companion, gebaut in einem 47-h-Robotik-Hackathon: *„Hey Clanki, bring mir die Ratsche“* → Clanki greift das Werkzeug vom Tisch, fährt zu dir, hebt den Tisch und reicht es dir.
+Fahrender Werkstatt-Companion, gebaut in einem 47-h-Robotik-Hackathon: *„Hey Clanki, bring mir die Ratsche“* → Clanki greift das Werkzeug vom Tisch, fährt zu dir und reicht es dir.
 
 Sprache → Ablaufsteuerung → Roboter. Bis die Hardware da ist, läuft alles gegen `FakeRobot` in einer 2D-Simulation.
 Hardware: Raspberry Pi 5 + AI HAT+ (Hailo-8), 2 × 120°-Kamera, LiDAR, Waveshare RoArm-M2. Warum was so ist: [`docs/entscheidungen.md`](docs/entscheidungen.md).
@@ -19,17 +19,39 @@ uv run sim.py              # Simulation, Steuerung per Tastatur
 | `brain.py` | Zustandsautomat; `uv run brain.py` = Selbsttest |
 | `sim.py` | 2D-Fenster; `uv run sim.py` (Tastatur), `--voice`, `--cam SRC` (echte Tischerkennung) |
 | `voice.py` | Wake-Word + ElevenLabs-Agent mit Client-Tools; `uv run voice.py` = Selbsttest ohne ElevenLabs |
-| `setup_agent.py` | legt den ElevenLabs-Agenten per API an |
+| `setup_agent.py` | konfiguriert den ElevenLabs-Agenten und seine Werkzeuge |
 | `vision.py` | Person (YOLOE), Live-Ansicht, Tisch-Kalibrierung; `uv run vision.py test` |
 | `table.py` | Werkzeuge: OpenCV trennt sie vom hellen Tisch, DINOv2 erkennt sie an angelernten Vorlagen |
 | `lidar.py` | RPLIDAR C1 → Robot-Scan (72 Sektoren, 0 = vorn, links +); `uv run lidar.py` = Live-Abstände |
-| `real_robot.py` | echter Roboter: LiDAR, Kameras; Fahrbasis/Tisch/Arm noch Platzhalter |
+| `real_robot.py` | echter Roboter: LiDAR, Kameras; Ansteuerung von Fahrbasis und Greifarm |
 | `slam.py` | Selbstortung nur mit dem LiDAR: Rasterkarte + eigene Position; `uv run slam.py test` (simulierter Raum) |
 | `base.py` | Fahrbasis: zwei STS3215-Bus-Servos als Antriebsräder (Radmodus, Notbremse ohne Befehl); `uv run base.py test` = Selbsttest |
 | `roarm.py` | Waveshare RoArm-M2 per USB (JSON, Befehle aus dem Firmware-Quelltext); `uv run roarm.py` = Arm suchen + Position |
 | `run.py` | Clanki auf dem Pi: `uv run run.py` (Tippbefehle) oder `--voice` |
 
-Wer Fahrbasis/Tisch/Arm baut, implementiert nur die Methoden aus `Robot` in `robot.py`.
+Wer Fahrbasis oder Greifarm anbinden will, implementiert nur die Methoden aus `Robot` in `robot.py`.
+
+## Werkzeuge vor dem Greifen ausrichten
+
+Ein Werkzeug liegt greifbereit, wenn seine Längsachse radial zur Arm-Basis verläuft. Beide Enden dürfen zur Basis zeigen. Die Standardtoleranz beträgt **12°**. In der Befehlskonsole (`uv run run.py --sim`) lässt sie sich pro Auftrag zwischen 0° und 90° wählen.
+
+| Befehl | Verhalten |
+|---|---|
+| `align-all 15` | Prüft die erkannten Werkzeuge und richtet jedes mit mehr als 15° Abweichung auf dem Tisch aus. |
+| `check-tool ratchet 8` | Prüft nur die Ratsche, richtet sie bei Bedarf aus und lässt sie liegen. |
+| `bring ratchet 8` | Führt dieselbe Prüfung aus und greift bei der Person am zuletzt erkannten Greifpunkt, sobald die Ratsche innerhalb von 8° liegt. |
+
+Die [Animation](docs/tool-alignment.gif) zeigt eine um 90° verdrehte Ratsche. Im Modell stützt die rechte Backe ein Werkzeugende ab. Die linke Backe schwenkt auf einem Kreisbogen von links nach rechts. Nach jedem Stoß von höchstens 24° bestimmt Clanki die Lage neu. Wenn sich das Werkzeug kaum dreht oder die Kamera seine Längsachse nicht erkennt, bricht Clanki den Griff ab. Beim Sammelauftrag meldet er das betroffene Werkzeug und prüft das nächste. Die Tischkamera unterscheidet im vorhandenen Werkzeugsatz ein Exemplar pro Werkzeug-ID.
+
+Im Fenster von `uv run sim.py` holt **4** die anfangs quer liegende Ratsche. **Umschalt+1** bis **Umschalt+6** verdrehen einzelne Werkzeuge um 30°. **Umschalt+A** richtet die Werkzeuge mit der Standardtoleranz aus. Die Simulation nimmt freien Platz und einen festen Stützkontakt an. Auf dem Pi liefert die kalibrierte Tischkamera die gemessene Lage. Die Ausrichtbewegung am echten RoArm erfordert noch eine kalibrierte Ansteuerung.
+
+## Direkte Sprachbefehle und Gesicht
+
+Clanki erkennt eindeutige Anweisungen im ElevenLabs-Transkript. „Links“ und „rechts“ drehen standardmäßig um 90°. „Vorwärts“ und „rückwärts“ fahren standardmäßig 25 cm. Winkel und Strecken werden aus der Fahrzeit geschätzt. „Stopp“ bricht den Auftrag ab. Clanki fährt nur, wenn der LiDAR den dafür nötigen Bereich als frei misst.
+
+In der Simulation starten die Pfeiltasten Direktfahrten. **L** schaltet die Armlampe und **B** startet den Fistbump.
+
+Die Gesichtsanzeige spielt 23 Emotes ab und zeichnet nur sichtbare Bildänderungen. Bei fehlender Hotspot-Verbindung erscheint ein rotes WLAN-Symbol.
 
 ## ElevenLabs-Agent einrichten
 
@@ -61,18 +83,55 @@ UV_PYTHON=/usr/bin/python3 uv sync
 Clanki komplett starten (Sprache, Stream unter `http://<pi>:8080`, Vollbild am Monitor):
 
 ```
-CLANKI_TABLE_CAM=0 uv run run.py --voice --http 8080 --full
+CLANKI_TABLE_CAM=0 uv run run.py --voice --http 8080 --face
 ```
 
 Autostart beim Hochfahren (startet nach Absturz neu): `deploy/install-autostart.sh`.
 Anhalten, z. B. für Tests von Hand: `systemctl --user stop clanki`; mitlesen: `journalctl --user -u clanki -f`.
-Geräte-Einstellungen (Kameras, Lautsprecher) in `~/.config/clanki.env`.
+Geräte-Einstellungen (Kameras, Lautsprecher) in `~/.config/clanki.env`. `CLANKI_WIFI_INTERFACE` wählt die WLAN-Schnittstelle (Standard `wlan0`). Mit `CLANKI_HOTSPOT_SSID` lässt sich die Anzeige auf einen bestimmten Hotspot einstellen.
+
+Beim Update die Gerätewerte, `.env`, Kameraeinmessungen und Werkzeugvorlagen übernehmen. `uv run setup_agent.py` aktualisiert die Sprachwerkzeuge des vorhandenen ElevenLabs-Agenten.
 
 Im Stream: „Clanki ansprechen“ (statt Wake-Word), „Kalibrierung starten“ (Kamera gegen LiDAR), „Werkzeuge anlernen“.
 Netzteil: offizielles 27-W-Pi-5-Netzteil oder Step-Down 5,1 V/≥5 A; Powerbanks/Hubs (5 V/3 A) führen unter Last zu Abstürzen.
 PCIe auf Gen 2 lassen (`dtparam=pciex1_gen=2`), mit Gen 3 fiel der Hailo aus.
 
 Die Personenerkennung nutzt dort automatisch den Hailo-8 (`yolov8s_h8.hef`, ~11 ms/Bild), die Werkzeugerkennung läuft auf der CPU (~1–2 s, nur auf Anfrage).
+
+### Zielperson wählen und fahren
+
+Nach dem Einschalten wartet Clanki auf einen Auftrag. Auf der Seite „Fahren“ (`http://<pi>:8080/drive`) zuerst die **Zielperson** wählen. „Weiße Kappe“ ist voreingestellt. „Alle Personen“ erlaubt die Auswahl einer Person unabhängig vom Kopfmerkmal, „Rote Haare (Test)“ sucht nach roten Haaren. **Komm her** fährt einmal zur erfassten Position der Zielperson. **Folgen** fährt ihr fortlaufend nach. Auch „Bring mir …“ verwendet die gewählte Zielperson. Die Auswahl gilt für Browser, Tippbefehle und Sprache.
+
+Auf der Fahrseite gelten **Tempo** (0,05–0,30 m/s, anfangs 0,15 m/s) und **maximaler Suchwinkel** (0–180°, anfangs 180°) für alle Zielauswahlen, auch bei „Komm her“ und „Bring mir …“. Das Steuerkreuz nutzt dasselbe Tempo. Der **Stoppabstand beim Folgen** (0,6–3,0 m, anfangs 1,5 m) legt den Abstand für die kontinuierliche Verfolgung fest. Clanki bremst bereits 60 cm vor diesem Abstand ab. Für „Komm her“ und die Werkzeugübergabe gilt weiterhin ein eigener Ankunftsabstand von 0,75 m. Änderungen gelten im laufenden Betrieb auch für andere geöffnete Fahrseiten.
+
+Beim **Folgen** fährt Clanki langsam gerade rückwärts, wenn die Person dem eingestellten Abstand um mehr als 10 cm zu nahe kommt. Die Rückfahrt endet am Sollabstand, bei einem Hindernis, fehlenden LiDAR-Messungen im Rückraum oder wenn Clanki die Zielperson verliert.
+
+Mit **Erkennungsrate** direkt neben **Tempo** stellst du ein, wie viele neue Bilder der Frontkamera Clanki pro Sekunde höchstens auswertet. Der Regler reicht von 2 bis 8 Bildern/s und startet bei 3. Er gilt für alle Zielpersonen und Aufträge. Bei 2 Bildern/s liegen mindestens 0,5 Sekunden zwischen zwei Auswertungen. Das spart Rechenarbeit, schnell bewegte Personen können sich zwischen den Bildern aber weiter bewegen. LiDAR und Fahrsteuerung behalten ihren eigenen Takt.
+
+| Tippbefehl | Sprachbefehl |
+|---|---|
+| `come` | „Komm her.“ |
+| `follow` oder `folge mir` | „Folge mir.“ (gewählte Zielperson) |
+| `follow person` | „Folge einer Person ohne bestimmtes Merkmal.“ |
+| `follow white_cap` | „Folge der Person mit der weißen Kappe.“ |
+| `follow red_hair` | „Folge der Person mit roten Haaren.“ |
+| `stop` | „Stopp!“ |
+
+Nach Übernahme der Änderungen den laufenden Pi-Dienst mit `systemctl --user restart clanki` neu starten. Wer Sprache nutzt, führt vorher einmal `uv run setup_agent.py` aus, damit der ElevenLabs-Agent den neuen Auftrag kennt.
+
+Für den ersten Fahrtest den Arm in Ruhepose bringen und in einer freien Fläche vor die Vorderkamera treten. Den passenden Auftrag wählen, ein paar Schritte zurückgehen und stehen bleiben. Mit den Startwerten soll Clanki mit höchstens 0,15 m/s nachfahren und bei etwa 1,5 m Abstand anhalten.
+
+Mit der weißen Kappe seitwärts gehen, bis der Kopf im äußeren Viertel des Bilds liegt. Clanki dreht sich bei freiem Platz auf der Stelle mit, auch wenn die Person schon in Halteabstand steht. Erst wenn die Kappe wieder im mittleren Viertel sichtbar ist, kann er weiter vorwärtsfahren.
+
+Zum Testen der Suche mit der Kappe links oder rechts aus dem Bild gehen. Clanki hält drei Sekunden an und dreht sich dann auf der Stelle zur zuletzt gesehenen Seite. Der eingestellte Suchwinkel begrenzt die Drehung. Bei 0° bleibt Clanki stehen. Sobald er die Person wieder zuordnen kann, folgt er ihr weiter. Bei mehreren möglichen Zielen, fehlenden aktuellen Kamerabildern oder ungenügendem Platz laut LiDAR bleibt er stehen. Ein veralteter LiDAR-Scan sperrt die Bewegung ebenfalls. „Stopp“ beendet das Folgen auch während der Suche.
+
+Ohne erste Sichtung beginnt die Suche links. Die Steuerung schätzt den gedrehten Winkel aus Drehbefehl und Zeit. Nach Ausschöpfen des Winkels wartet „Folgen“ im Stand. „Komm her“ und „Bring mir …“ brechen bei unklarer Zuordnung, erreichtem Suchwinkel oder nach 15 Sekunden ohne bestätigte Sichtung ab. Die Kamera gleicht die letzte Position und die Farbe der Kleidung am Oberkörper ab. Bei ähnlich gekleideten Personen an derselben Stelle kann die Zuordnung irren. Vor dem Ausstrecken des Arms muss die Zielperson erneut in Reichweite bestätigt sein.
+
+Clanki vergleicht die Helligkeit der Kappe mit ihrer Umgebung. Ist die Kappe kurz im Schatten, reicht nach einem klaren Treffer auch ein schwächerer Hinweis am Kopf derselben Person. Dafür muss die Kamera den Körper weiterhin eindeutig im aktuellen Bild erkennen. Ähnlich gefärbte Kopfbedeckungen können ebenfalls passen. Nach einer Unterbrechung kann auch eine andere Person mit demselben Merkmal zum Ziel werden.
+
+In der Simulation (`uv run sim.py`) startet **A** das Folgen einer Person mit beliebigem Kopfmerkmal, **F** wählt die weiße Kappe und **G** rote Haare. **C** fährt einmal zur erfassten Position der ausgewählten Person. Mit **M** wechselt die sichtbare Person das Merkmal. Die Person lässt sich mit gedrückter linker Maustaste bewegen, **S** stoppt den Versuch.
+
+Ohne Hardware prüfen `uv run python -m unittest discover -s tests` die Erkennung und die Befehle. `uv run brain.py` simuliert das Anfahren, Abstandhalten und Anhalten.
 
 ## Vision
 
@@ -82,14 +141,41 @@ uv run vision.py --cam 2             # andere Kamera
 uv run vision.py --cam pi0           # Pi-Kameramodul (pi0/pi1)
 uv run vision.py --cam 'udp://0.0.0.0:5000?overrun_nonfatal=1&fifo_size=500000'   # Stream von woanders
 uv run vision.py --image foto.jpg
-uv run vision.py calib               # 4 Marken auf dem Tisch anklicken -> calib.json
+uv run vision.py calib               # 4 Marken aus Armsicht anklicken -> calib.json
 ```
 
 Werkzeuge anlernen: Fotos mit `s` im Live-Fenster machen (Werkzeuge jedes Mal anders hinlegen), dann
 `uv run vision.py teach snaps/*.jpg` und je Werkzeug hineinklicken (`c` = nicht im Bild). Vorlagen landen in
 `models/tool-refs.npz` und werden ergänzt. Voraussetzung: heller, ruhiger Tisch, Werkzeuge berühren sich nicht
 und liegen nicht am Bildrand. Knöpfe oben in `table.py` (`DARK_DIFF`, `SAT_MIN`, `MIN_SIM` …).
-Kalibrierknöpfe Person: `PERSON_CONF`, `CAM_HFOV`, `PERSON_K`; Tisch: `TABLE_MARKS` (Lage der 4 Marken in Arm-Koordinaten, nachmessen!).
+Kalibrierknöpfe Person: `PERSON_CONF`, `CAM_HFOV`, `PERSON_K`.
+
+### Tischkamera und Greifer einmessen
+
+Im Clanki-Webmenü **Einmessen & Feinjustierung** (`/armcal`) liegen Livebild und kartesische Draufsicht nebeneinander. Der Ursprung liegt an der Arm-Basis. **+X** zeigt nach vorn, **+Y** nach links. Alle Maße im Menü sind Millimeter.
+
+1. Vom Arm aus in dieser Reihenfolge messen und im Bild anklicken: **rechts oben → links oben → links unten → rechts unten**. „Oben“ bezeichnet die vom Arm entfernte Tischkante. Die Armkoordinaten pro Ecke lassen sich eintippen oder direkt am geführten Arm übernehmen. Bei umgekehrtem Kamerablick die Ansicht horizontal oder vertikal spiegeln.
+2. Die radiale Krümmung so justieren, dass die Gitterlinien an bekannten geraden Kanten auch *zwischen* den vier Marken stimmen. Mit einem zusätzlichen Prüfpunkt an einer bekannten Stelle die angezeigten X/Y-Werte vergleichen. Vier Eckpunkte allein bestimmen die Linsenkrümmung nicht.
+3. Kamera-X/Y sowie Kamera- und Tischhöhe über demselben Boden eintragen, sobald sie gemessen sind. Leere X/Y-Felder verwenden zunächst die Mitte der eingemessenen Fläche. Die vier Marken reichen für Punkte auf dem Tisch. Für die Projektion oberhalb des Tisches braucht das Modell beide Höhen.
+4. Versatz, Backenseite und Greifhöhe am Prüfpunkt einstellen. **Einmessung speichern** übernimmt das Kameramodell und die Mechanik gemeinsam. Der Greiftest im selben Menü verwendet die gespeicherten Werte und bewegt den Arm erst beim ausdrücklich ausgelösten Test.
+
+Die Kameraansicht zeigt das Rohbild mit dem projizierten Modell. Die Werkzeugerkennung arbeitet mit dem entsprechend entzerrten Bild. Frühere `calib.json`-Dateien bleiben lesbar. In der automatischen Einmessung zeigt der Editor aus der Abbildung errechnete Referenzpunkte, bis vier echte Tischmarken gesetzt werden.
+
+### Sperrvolumen und Greifer
+
+Unter **Einmessen & Feinjustierung → Sperrzonen** eine Zone benennen und die äußersten Punkte im Arm-Koordinatensystem in mm erfassen. Zwei diagonal gegenüberliegende Ecken reichen aus. Aus den kleinsten und größten X-, Y- und Z-Werten aller Punkte entsteht ein achsenparalleler Quader. Draufsicht und Seitenansicht zeigen seine Ausdehnung.
+
+- **Armposition hinzufügen** übernimmt die gemessene Position. Zum Führen den Arm festhalten und die Motoren lösen. Bei aktiven Zonen zum Wiederfestsetzen in die angezeigte Freigabeposition zurückführen.
+- **Punkt langsam anfahren** fährt einen eingegebenen Punkt ausdrücklich über die gespeicherten Grenzen an. **Punkt neu messen** übernimmt anschließend die tatsächliche Position. **Sperrzonen und Greifer speichern** aktiviert den Entwurf dauerhaft in `calib.json`. Kameramarken und Kamerahöhe werden dafür nicht benötigt.
+- **Greiferlänge, Außenbreite, Höhe und Abstand** bestimmen die Hülle zur Kollisionsprüfung. Die Maße müssen den montierten Greifer einschließlich überstehender Teile abdecken. **Öffnungsweite und zulässige Schräglage** bestimmen, welche Werkzeugquerschnitte die Greifprüfung akzeptiert.
+
+Der RoArm-Treiber prüft bei aktiven Zonen vor dem Senden die aktuelle Rückmeldung und den gesamten geplanten XYZ-Weg. Er prüft die Hüllen von Sockel, Oberarm, Unterarm und Greifer einschließlich des Zusatzabstands. Berührung einer Zone sperrt den Befehl. Ungeprüfte Gelenkfahrten bleiben bei aktiver Zone gesperrt. Die Prüfung gilt für Clanki-Befehle am serienmäßigen M2 im Greifermodus. Handführung, Befehle anderer Steuerungen, mechanisches Nachschwingen und die tatsächliche Kontaktkraft liegen außerhalb des Modells. Die Werkbankprüfung am konkreten Aufbau steht aus.
+
+Die Grenzen der Quader werden beim Laden oder Speichern einmal aus den Messpunkten ermittelt. Pro Fahrt deckt die Prüfung den Weg mit Abschnitten von höchstens 12 mm ab und vergleicht die zusammengefassten Gelenk- und Greiferhüllen mit den gespeicherten Quadern. Zusätzliche Lehrpunkte im selben Quader verursachen während der Fahrt keinen zusätzlichen Rechenaufwand. Für einen freien Weg von 119 mm dauerte die reine Geometrieprüfung auf einem AMD64-Entwicklungsrechner rund 0,13 ms bei einer Zone, 0,22 ms bei acht und 0,55 ms bei 32 Zonen (Python 3.12, Median aus sieben Reihen à 150 Aufrufen). Die USB-Rückmeldung kommt hinzu. Eine Zeitmessung auf dem Pi steht aus.
+
+Unter **Fahren** schließt **Greifen** die Backen an Ort und Stelle. **Loslassen** öffnet einen manuell geschlossenen Greifer wieder. Für **Fistbump anbieten** den leeren Greifer zunächst mit freien Backen schließen und der Kamera die Hand zeigen. Bei der Meldung **Fistbump bereit** kann die Person den stillstehenden Greifer antippen. Stopp, Handverlust oder Zeitablauf beenden das Angebot. Die Simulation zeigt zusätzlich eine kurze Annäherung mit Abstand.
+
+Die **Armlampe** lässt sich auf der Fahrseite, in der Konsole mit `light on` und `light off` oder per Sprache schalten. Die Fahrseite zeigt den zuletzt über USB gesendeten Schaltbefehl.
 
 Webcam eines anderen Rechners übers Netz schicken (Empfänger: `--cam 'udp://[::]:5000?overrun_nonfatal=1&fifo_size=500000'`):
 

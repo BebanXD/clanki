@@ -1,0 +1,154 @@
+import math
+import unittest
+from unittest.mock import Mock
+
+from brain import Brain
+from robot import FakeRobot
+
+
+class ApproachSearchTest(unittest.TestCase):
+    def setUp(self):
+        self.time = 0.0
+        self.robot = FakeRobot(clock=lambda: self.time)
+        self.robot.x = self.robot.y = 3.0
+        self.robot.obstacles = []
+        self.brain = Brain(self.robot, say=lambda text: None)
+        self.brain.set_follow_settings(target="person", search_angle=20)
+
+    def tick(self, dt=.05):
+        self.robot.step(dt)
+        self.time += dt
+        self.brain.tick(dt)
+
+    def person_at(self, side, distance=2.0):
+        angle = self.robot.th + math.radians(side)
+        self.robot.person_pos = [self.robot.x + distance * math.cos(angle),
+                                 self.robot.y + distance * math.sin(angle)]
+
+    def start(self, action):
+        if action == "bring":
+            self.brain.bring("pliers")
+        else:
+            getattr(self.brain, action)()
+        self.brain.tick(0)
+
+    def check_exit(self, action, side):
+        self.person_at(side)
+        self.start(action)
+        self.tick()
+        self.assertGreater(self.robot.v, 0)
+        self.robot.person_pos = [20, 20]
+        self.tick()
+        self.assertEqual(self.brain.cmd, (0, 0))
+        stop_position = (self.robot.x, self.robot.y)
+        self.tick(2.90)
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.tick(.11)
+        self.assertEqual(self.robot.v, 0)
+        self.assertGreater(self.robot.w * side, 0)
+        self.assertEqual((self.robot.x, self.robot.y), stop_position)
+
+    def test_come_exit_left_then_find_same_person(self):
+        self.check_exit("come", 12)
+        self.person_at(7)
+        self.tick()
+        self.tick()
+        self.assertGreater(self.robot.v, 0)
+        self.assertNotEqual(self.brain.state, "IDLE")
+        self.brain.stop()
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.tick()
+        self.assertEqual(self.brain.state, "IDLE")
+
+    def test_bring_exit_right_then_abort_at_angle_limit(self):
+        self.check_exit("bring", -12)
+        for _ in range(260):
+            self.assertEqual(self.robot.v, 0)
+            self.assertLessEqual(self.robot.w, 0)
+            self.tick()
+        self.assertEqual(self.brain.state, "IDLE")
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.assertIn("pliers", self.robot.on_table)
+        self.assertEqual(self.robot.arm, "home")
+
+    def test_empty_start_waits_and_searches_without_forward_motion(self):
+        self.robot.person_pos = [20, 20]
+        self.start("come")
+        self.tick(2.99)
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.robot.scan = lambda: [(-math.pi, .2), (0, 4)]
+        self.tick(.02)
+        self.assertEqual(self.brain.cmd, (0, 0))
+        del self.robot.scan
+        self.tick()
+        self.assertEqual(self.robot.v, 0)
+        self.assertGreater(self.robot.w, 0)
+        self.brain.stop()
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.tick(8)
+        self.assertEqual(self.brain.state, "IDLE")
+
+    def test_substitute_near_gripper_cannot_take_tool(self):
+        self.check_exit("bring", 12)
+        self.person_at(0, .65)  # eine andere Person steht in Übergabereichweite
+        self.robot.follow_person = lambda: None
+        self.robot.follow_ambiguous = lambda: True
+        self.robot.arm_pick = Mock()
+        self.robot.arm_handover = Mock()
+        self.tick()
+        self.assertEqual(self.brain.state, "IDLE")
+        self.assertEqual(self.brain.cmd, (0, 0))
+        for _ in range(80):
+            self.tick()
+        self.robot.arm_pick.assert_not_called()
+        self.robot.arm_handover.assert_not_called()
+
+    def test_bring_rechecks_recipient_before_offering_tool(self):
+        self.person_at(0, .65)
+        self.start("bring")
+        for _ in range(200):
+            self.tick()
+            if self.robot.holding:
+                break
+        self.assertEqual(self.robot.holding, "pliers")
+        self.robot.follow_person = lambda: None
+        self.robot.follow_ambiguous = lambda: True
+        self.robot.arm_handover = Mock()
+        for _ in range(100):
+            self.tick()
+        self.assertEqual(self.brain.state, "IDLE")
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.robot.arm_handover.assert_not_called()
+
+    def test_come_keeps_world_destination_while_follow_updates(self):
+        self.robot.scan = lambda: [(math.radians(a), 5.0) for a in range(-180, 180, 5)]
+        for action in ("come", "follow"):
+            with self.subTest(action=action):
+                self.person_at(15, 3.0)
+                self.start(action)
+                self.brain.tick(.05)
+                for angle in range(15, -16, -1):
+                    self.person_at(angle, 3.0)
+                    self.brain.tick(.05)
+                if action == "come":
+                    self.assertGreater(self.robot.w, 0)  # erster Zielpunkt liegt weiter links
+                    self.robot.th += math.radians(18)  # Person bleibt am rechten Rand im Sichtfeld
+                    self.brain.tick(.05)
+                    self.assertLess(self.robot.w, 0)  # nach eigener Linksdrehung liegt er rechts
+                else:
+                    self.assertLess(self.robot.w, 0)  # dieselbe Person steht inzwischen rechts
+                self.brain.stop()
+                self.brain.tick(.05)
+
+    def test_changing_recipient_cancels_come_and_bring(self):
+        for action in ("come", "bring"):
+            with self.subTest(action=action):
+                self.brain.set_follow_settings(target="person")
+                self.person_at(0)
+                self.start(action)
+                self.brain.tick(.05)
+                self.brain.set_follow_settings(target="red_hair")
+                self.brain.tick(.05)
+                self.assertEqual(self.brain.state, "IDLE")
+                self.assertEqual(self.brain.cmd, (0, 0))
+                self.assertIn("pliers", self.robot.on_table)

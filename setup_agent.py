@@ -33,9 +33,8 @@ ratchet = Bit-Ratsche, pump_pliers = Wasserpumpenzange, pliers = Kombizange.
 4. "Stopp" oder Gefahr: sofort stop. This step is important.
 5. Hinweise "[Status vom Roboter, schon gesagt]" hat der Roboter bereits selbst ausgesprochen: nicht wiederholen,
    nur als Wissen nutzen (z. B. wenn die Person nachfragt).
-6. Will die Person nichts mehr ("passt", "tschüss", "lass mich", "später") oder schweigt sie: kurz verabschieden
-   und end_call. Lieber einmal zu früh auflegen als nachhaken. Frag nie "Bist du noch da?". Das Wake-Word holt
-   dich jederzeit zurück."""
+6. Will die Person nichts mehr ("passt", "tschüss", "lass mich", "später"): kurz verabschieden. Auflegen tut der
+   Roboter selbst, erst wenn die Übergabe fertig ist. Frag nie "Bist du noch da?"."""
 
 
 def client_tool(name, description, param=None, param_description=None, values=None):
@@ -72,9 +71,10 @@ def main():
                 "first_message": "{{greeting}}",  # voice.py würfelt die Begrüßung je Session aus
                 "dynamic_variables": {"dynamic_variable_placeholders": {"greeting": "Ja?"}},
                 # temperature: mehr Abwechslung in den Formulierungen; die Tool-Wahl bleibt trotzdem stabil
+                # kein end_call: der Agent legte bei "danke" auf, bevor das Werkzeug übergeben war; auflegen tut
+                # voice.py (Wegschicken, nach der Übergabe) bzw. das Stille-Ende
                 "prompt": {"prompt": PROMPT, "llm": "gemini-3.5-flash", "temperature": 0.9, "tools": TOOL_DEFS,
-                           "built_in_tools": {"end_call": {"name": "end_call", "description": "",
-                                                           "params": {"system_tool_type": "end_call"}}}},
+                           "built_in_tools": {"end_call": None}},
             },
             "tts": {"model_id": "eleven_v4_turbo"},
             # Stille beendet die Session (15 s), damit keine Minuten verpuffen; Wake-Word öffnet sie wieder
@@ -93,7 +93,8 @@ def main():
         a = kwargs["conversation_config"]["agent"]
         agents.update(existing, conversation_config={
             "agent": {"first_message": a["first_message"], "dynamic_variables": a["dynamic_variables"],
-                      "prompt": {"prompt": PROMPT, "temperature": a["prompt"]["temperature"]}},
+                      "prompt": {"prompt": PROMPT, "temperature": a["prompt"]["temperature"],
+                                 "built_in_tools": a["prompt"]["built_in_tools"]}},
             "turn": kwargs["conversation_config"]["turn"],
             "conversation": kwargs["conversation_config"]["conversation"]})
         print("Agent aktualisiert.")

@@ -132,6 +132,18 @@ class Voice:
             if conv:
                 conv.end_session()  # Roboter arbeitet weiter, nur das Gespräch ist zu
 
+    def _keep_alive(self, conv):
+        """Solange der Roboter an einem Auftrag arbeitet oder etwas hinhält: ElevenLabs "Nutzer ist da" melden,
+        damit das Stille-Ende (15 s) das Gespräch nicht mitten in der Übergabe beendet ("lass los" muss ankommen)."""
+        while self.conv is conv:
+            time.sleep(4)
+            busy = self.brain.state != "IDLE" or getattr(self.brain.robot, "arm", None) == "handover"
+            if busy and self.conv is conv:
+                try:
+                    conv.register_user_activity()
+                except Exception:
+                    return  # Gespräch ist schon zu
+
     def _end_after_handover(self, conv, timeout=30.0):
         end = time.monotonic() + timeout
         while self.brain.state in ("HANDOVER", "RELEASE") and time.monotonic() < end:
@@ -156,6 +168,7 @@ class Voice:
                     callback_user_transcript=self._heard,
                 )
                 self.conv.start_session()
+                threading.Thread(target=self._keep_alive, args=(self.conv,), daemon=True).start()
                 self.conv.wait_for_session_end()
                 self.log("Session beendet, warte auf Wake-Word.")
             except Exception as e:  # Mikro kurz belegt, Netz weg …: nicht still sterben, gleich nochmal

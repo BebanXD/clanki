@@ -2,8 +2,9 @@
 
 Fahrender Werkstatt-Companion, gebaut in einem 47-h-Robotik-Hackathon: *„Hey Clanki, bring mir die Ratsche“* → Clanki greift das Werkzeug vom Tisch, fährt zu dir, hebt den Tisch und reicht es dir.
 
-Sprache → Ablaufsteuerung → Roboter. Bis die Hardware da ist, läuft alles gegen `FakeRobot` in einer 2D-Simulation.
-Hardware: Raspberry Pi 5 + AI HAT+ (Hailo-8), 2 × 120°-Kamera, LiDAR, Waveshare RoArm-M2. Warum was so ist: [`docs/entscheidungen.md`](docs/entscheidungen.md).
+Sprache → Ablaufsteuerung → Roboter. In der 2D-Simulation übernimmt `FakeRobot` die Bewegungen. Auf dem Raspberry Pi laufen LiDAR und Kameras, die automatische Steuerung von Fahrbasis, Hub und Arm steht noch aus.
+
+In der [Werkstatt-Kurzanleitung](docs/werkstatt.md) stehen der Schnellstart, die manuellen USB-Steuerungen für den RoArm-M2-S und die Feetech-Servos sowie die Druckteile für Räder und Hub. Die [Projektentscheidungen](docs/entscheidungen.md) erklären die Architektur rund um den Raspberry Pi 5 mit AI HAT+ (Hailo-8).
 
 ## Loslegen
 

@@ -74,6 +74,8 @@ class Brain:
         return f"Okay, ich hole {tool}."
 
     def come(self):
+        if self.robot.arm == "handover":  # Arm ausgestreckt mit Werkzeug: nicht losfahren (Hintergrund-"komm her")
+            return "Ich halte dir das Werkzeug schon hin. Sag 'lass los', wenn du es hast."
         self.q.put(("come", None))
         return "Ich komme."
 
@@ -84,8 +86,10 @@ class Brain:
         return "Okay."
 
     def release(self):
+        if self.robot.arm != "handover" and self.state != "HANDOVER":
+            return "Ich halte gerade nichts hin, da gibt es nichts loszulassen."  # ehrlich, sonst behauptet der Agent es
         self.q.put(("release", None))
-        return "Okay."
+        return "Lasse los."
 
     def stop(self):
         self._drive(0, 0)  # sofort, nicht erst im nächsten tick
@@ -242,6 +246,9 @@ class Brain:
             r.table(arg)
         elif cmd == "release" and self.state == "HANDOVER":
             self.release_wanted = True
+        elif cmd == "release" and r.arm == "handover":  # Übergabe wurde unterbrochen, Arm hält noch hin
+            self._drive(0, 0)
+            self._to("RELEASE")
 
     def _to(self, state):
         self.state, self.timer = state, 0.0
@@ -287,6 +294,14 @@ if __name__ == "__main__":
     run(10, until=lambda: brain.state == "IDLE")
     assert any(s in LINES["handover"] for s in said), said
     assert brain.state == "IDLE" and robot.holding is None and robot.level == "low"
+
+    # Übergabe unterbrochen (Hintergrund-"komm her" vor dem Fix): "lass los" muss trotzdem loslassen
+    assert "nichts loszulassen" in brain.release()
+    robot.arm, robot.holding, brain.state = "handover", "pliers", "DRIVE"
+    assert "schon hin" in brain.come() and brain.q.empty(), "mit ausgestrecktem Arm nicht losfahren"
+    assert brain.release() == "Lasse los."
+    run(10, until=lambda: brain.state == "IDLE")
+    assert robot.holding is None and robot.arm == "home", (robot.holding, robot.arm)
 
     robot.person_pos = [7.5, 0.5]  # hinter dem Roboter
     brain.come()

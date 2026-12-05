@@ -116,7 +116,8 @@ class Voice:
         # Das Mikro hängt oft Hintergrundgespräche davor: nur der letzte Satz zählt
         last = ([s for s in re.split(r"[.!?…]+", low) if s.strip()] or [""])[-1]
         thanks = re.search(r"\b(danke|dankeschön|merci)\b", last) and len(last.split()) <= 4
-        if self.brain.state == "HANDOVER" and RELEASE.search(last):
+        offering = self.brain.state == "HANDOVER" or getattr(self.brain.robot, "arm", None) == "handover"
+        if offering and RELEASE.search(last):
             self.brain.release()
         if DISMISS.search(last) or thanks:
             conv = self.conv

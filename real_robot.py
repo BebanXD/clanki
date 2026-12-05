@@ -323,9 +323,10 @@ class RealRobot:
             fb = getattr(self.arm_dev, "last_fb", None) or {}
             with open(f"{GRASPLOG}/versuche.jsonl", "a") as f:
                 f.write(json.dumps({"zeit": stamp, "werkzeug": name, "ok": ok, "greifer_ok": self._grip_ok,
-                                    "punkt_px": [round(v, 1) for v in d["center"]],
-                                    "winkel": round(d["angle"], 3), "gelernt_sim": d.get("grasp_sim"),
-                                    "arm_m": [round(v, 4) for v in self._pick_xy],
+                                    "punkt_px": [round(float(v), 1) for v in d["center"]],
+                                    "winkel": round(float(d["angle"]), 3),
+                                    "gelernt_sim": None if d.get("grasp_sim") is None else round(float(d["grasp_sim"]), 3),
+                                    "arm_m": [round(float(v), 4) for v in self._pick_xy],
                                     "greifer_t": fb.get("t"), "greifer_last": fb.get("torH")}) + "\n")
             log(f"Gelernt aus Griff: {name} {'gut' if ok else 'daneben'}")
         except Exception as e:

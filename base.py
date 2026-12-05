@@ -20,6 +20,10 @@ STEPS_REV = 4096      # Servo-Schritte je Umdrehung
 MAX_STEPS = 2400      # Schritte/s, höchste Raddrehzahl
 ACC = 50              # Servo-Beschleunigung (0 = sofort)
 WATCHDOG = 0.5        # s ohne Fahrbefehl -> anhalten (Prozess hängt, Absturz)
+# Überlastschutz der Servos: ab Werk >80 % Last für 2 s -> nur noch 20 % Drehmoment. Der schwere Wagen braucht schon
+# geradeaus 50-77 % (gemessen 05.12.), in Kurven mehr -> blieb nach ein paar Metern liegen. Erst bei Blockieren (100 %).
+# Temperaturschutz bleibt an. Kalibrierknopf
+OVERLOAD = 100        # % Last, ab der der Schutz zählt (Register 36)
 
 
 def find_port():
@@ -60,6 +64,7 @@ class Base:
         for sid in (LEFT, RIGHT):
             self.write(sid, 55, [0])    # EEPROM entsperren
             self.write(sid, 33, [1])    # Modus 1 = Rad (Drehzahl)
+            self.write(sid, 36, [OVERLOAD])
             self.write(sid, 55, [1])
             self.write(sid, 41, [ACC])
             self.write(sid, 40, [1])    # Drehmoment an
@@ -88,11 +93,29 @@ class Base:
     def stop(self):
         self.set(0, 0)
 
+    def read(self, sid, addr, n):
+        with self.lock:
+            self.s.reset_input_buffer()
+            self.s.write(packet(sid, 2, [addr, n]))
+            time.sleep(0.003)
+            r = self.s.read(6 + n)
+        return r[5:5 + n] if len(r) >= 6 + n and r[:2] == b"\xff\xff" else None
+
     def _watchdog(self):
+        n = 0
         while True:
             time.sleep(0.1)
             if self.moving and time.monotonic() - self.last > WATCHDOG:
                 self.stop()
+            n += 1
+            if self.moving and n % 5 == 0:  # Schutz ausgelöst (Status ≠ 0)? Drehmoment neu an statt liegenzubleiben
+                for sid in (LEFT, RIGHT):
+                    st = self.read(sid, 65, 1)
+                    if st and st[0]:
+                        print(f"[base] Servo {sid} Schutz ausgelöst (Status {st[0]:08b}), schalte Drehmoment neu an",
+                              flush=True)
+                        self.write(sid, 40, [0])
+                        self.write(sid, 40, [1])
 
     def close(self):
         self.stop()
@@ -125,6 +148,10 @@ def selftest():
     left, right = wheel_steps(5.0, 1.0)
     assert max(abs(left), abs(right)) <= MAX_STEPS + 1e-6 and abs(left) < abs(right)
     assert s16(-800) == [0x20, 0x83] and s16(800) == [0x20, 0x03]
+    # Überlastschwelle wird beim Start gesetzt (Register 36), zwischen Entsperren und Sperren
+    b0 = Base("fake", serial_cls=FakeSerial)
+    writes = [(p[2], p[5], p[6]) for p in b0.s.sent if p[4] == 3]
+    assert (LEFT, 36, OVERLOAD) in writes and (RIGHT, 36, OVERLOAD) in writes, writes
     # Notbremse: ohne neuen Befehl hält die Basis von selbst an
     WATCHDOG = 0.2
     b = Base("fake", serial_cls=FakeSerial)

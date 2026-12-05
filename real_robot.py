@@ -18,14 +18,30 @@ FRONT_CAM = os.environ.get("CLANKI_FRONT_CAM", "pi0")
 TABLE_CAM = os.environ.get("CLANKI_TABLE_CAM", "pi1")
 # Kalibrierknopf: waagerechtes Sichtfeld der Vorderkamera in Grad; 120°-Weitwinkel (diagonal) ≈ 110° waagerecht
 FRONT_HFOV = float(os.environ.get("CLANKI_FRONT_HFOV", 110 if FRONT_CAM.startswith("pi") else 70))
+CALIB_FRONT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calib_front.json")  # aus `calibrate`
+FRONT_OFFSET = 0.0  # Grad; Verdrehung Kamera gegen LiDAR (links positiv), kommt aus calib_front.json
 PERSON_STALE = 0.5   # s; ältere Personenerkennung zählt nicht
 FUSE_WIDTH = math.radians(10)  # Kalibrierknopf: LiDAR-Sektor um die Kamera-Richtung, aus dem der Abstand kommt
 
 
-def fuse(bearing, cam_dist, scan, width=FUSE_WIDTH):
-    """Abstand zur Person: LiDAR in Kamera-Richtung (genau), sonst die grobe Kameraschätzung."""
-    near = [d for a, d in scan if abs(math.remainder(a - bearing, 2 * math.pi)) <= width / 2 and 0 < d < 8.0]
+def fuse(bearing, cam_dist, scan, width=FUSE_WIDTH, ratio=2.0):
+    """Abstand zur Person: LiDAR in Kamera-Richtung (genau), aber nur Echos, die grob zur Kameraschätzung
+    passen (Faktor ratio). Sonst stand etwas zwischen Roboter und Person -> grobe Kameraschätzung."""
+    near = [d for a, d in scan if abs(math.remainder(a - bearing, 2 * math.pi)) <= width / 2
+            and cam_dist / ratio <= d <= cam_dist * ratio]
     return min(near) if near else cam_dist
+
+
+def load_front_calib():
+    """calib_front.json (Sichtfeld, Verdrehung, Abstandsfaktor) übernehmen, falls vorhanden."""
+    global FRONT_HFOV, FRONT_OFFSET
+    import json
+    import vision
+    if os.path.exists(CALIB_FRONT):
+        c = json.load(open(CALIB_FRONT))
+        FRONT_HFOV, FRONT_OFFSET, vision.PERSON_K = c["hfov"], c["offset"], c["person_k"]
+        log(f"Kalibrierung geladen: Sichtfeld {FRONT_HFOV:.0f}°, Verdrehung {FRONT_OFFSET:+.1f}°, "
+            f"Abstandsfaktor {vision.PERSON_K:.2f}")
 
 
 def log(text):
@@ -35,6 +51,7 @@ def log(text):
 class RealRobot:
     def __init__(self, lidar=None):
         from lidar import Lidar
+        load_front_calib()
         self.lidar = lidar or Lidar()
         self.level, self.arm, self.holding = "low", "home", None
         self.v = self.w = 0.0
@@ -55,6 +72,7 @@ class RealRobot:
         if self._person is None or time.monotonic() - self._person_stamp > PERSON_STALE:
             return None
         bearing, cam_dist = self._person
+        bearing += math.radians(FRONT_OFFSET)
         return bearing, fuse(bearing, cam_dist, self.scan())
 
     def tools(self):
@@ -285,53 +303,76 @@ def live(args):
     robot.stop()
 
 
-def nearest_bearing(scan, lo=0.8, hi=3.0, max_angle=math.radians(70)):
-    """Winkel des nächsten Objekts vorn im Abstandsfenster (beim Messen: die Person, Umgebung frei halten)."""
-    hits = [(d, a) for a, d in scan if lo <= d <= hi and abs(a) <= max_angle]
-    return min(hits)[1] if hits else None
+def lidar_match(scan, guess, window=math.radians(25), lo=0.6, hi=5.0):
+    """(winkel, distanz) des nächsten LiDAR-Objekts nahe der vermuteten Richtung, sonst None."""
+    hits = [(d, a) for a, d in scan if lo <= d <= hi and abs(math.remainder(a - guess, 2 * math.pi)) <= window]
+    return (min(hits)[1], min(hits)[0]) if hits else None
 
 
-def fit_hfov(samples):
-    """[(x im Bild -1..1, LiDAR-Winkel)] -> waagerechtes Sichtfeld in Grad (Median über Punkte abseits der Mitte)."""
-    ratios = sorted(2 * math.degrees(a) / x for x, a in samples if abs(x) > 0.25 and a * x > 0)
-    return ratios[len(ratios) // 2] if ratios else None
+def fit_front(samples):
+    """[(x im Bild -1..1 links +, Boxhöhe/Bildhöhe, LiDAR-Winkel rad, LiDAR-Abstand m)]
+    -> (Sichtfeld °, Verdrehung °, Abstandsfaktor) per Ausgleichsgerade winkel = k·x + b; None bei zu wenig Daten."""
+    xs = [x for x, *_ in samples]
+    if len(samples) < 8 or max(xs) - min(xs) < 0.8:
+        return None
+    n, mx = len(samples), sum(xs) / len(samples)
+    ys = [math.degrees(a) for _, _, a, _ in samples]
+    my = sum(ys) / n
+    k = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2 for x in xs)
+    ks = sorted(d * h for _, h, _, d in samples)
+    return 2 * k, my - k * mx, ks[n // 2]
 
 
-def measure_fov(seconds=20):
-    """Person läuft in 1,5–2 m quer vor dem Roboter; Kamera-Bildposition gegen LiDAR-Winkel -> Sichtfeld."""
+def calibrate(seconds=25):
+    """Person läuft in 1,5–3 m quer vor dem Roboter: misst Sichtfeld, Verdrehung Kamera/LiDAR und Abstandsfaktor."""
+    import json
     robot, samples, end = RealRobot(), [], time.monotonic() + seconds
-    print(f"{seconds} s: in 1,5–2 m Abstand langsam von ganz links nach ganz rechts gehen, sonst niemand davor.", flush=True)
+    print(f"{seconds} s: in 1,5–3 m Abstand langsam von ganz links nach ganz rechts gehen (gern auch zurück), "
+          "sonst niemand im Bild.", flush=True)
     while time.monotonic() < end:
         time.sleep(0.15)
-        view, a = robot.front_view, nearest_bearing(robot.scan())
-        if not view or a is None:
+        view = robot.front_view
+        if not view:
             continue
         frame, dets, _ = view
         people = [d for d in dets if d["name"] == "person"]
-        if len(people) == 1:  # bei mehreren Personen ist die Zuordnung zum LiDAR unsicher
-            w = frame.shape[1]
-            x = -(people[0]["center"][0] - w / 2) / (w / 2)  # links positiv, wie der LiDAR
-            samples.append((x, a))
-            print(f"  Bild {x:+.2f}  LiDAR {math.degrees(a):+5.1f}°", flush=True)
-    hfov = fit_hfov(samples)
-    print(f"Sichtfeld waagerecht: {hfov:.0f}° (aus {len(samples)} Messungen) -> CLANKI_FRONT_HFOV={hfov:.0f}"
-          if hfov else "Zu wenige Messungen abseits der Bildmitte, nochmal mit mehr Seitenweg.", flush=True)
+        if len(people) != 1:  # bei mehreren Personen ist die Zuordnung zum LiDAR unsicher
+            continue
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = people[0]["box"]
+        x = -((x1 + x2) / 2 - w / 2) / (w / 2)  # links positiv, wie der LiDAR
+        if y1 < 2 or y2 > h - 2:  # angeschnittene Person: Boxhöhe taugt nicht für den Abstand
+            continue
+        m = lidar_match(robot.scan(), math.radians(x * FRONT_HFOV / 2 + FRONT_OFFSET))
+        if m:
+            samples.append((x, (y2 - y1) / h, *m))
+            print(f"  Bild {x:+.2f}  LiDAR {math.degrees(m[0]):+5.1f}° {m[1]:.2f} m", flush=True)
     robot.stop()
+    fit = fit_front(samples)
+    if not fit:
+        print(f"Zu wenige Messungen ({len(samples)}) oder zu wenig Seitenweg, nochmal.", flush=True)
+        return
+    hfov, offset, person_k = fit
+    json.dump({"hfov": hfov, "offset": offset, "person_k": person_k}, open(CALIB_FRONT, "w"), indent=1)
+    print(f"Sichtfeld {hfov:.0f}°, Verdrehung {offset:+.1f}°, Abstandsfaktor {person_k:.2f} "
+          f"({len(samples)} Messungen) -> {CALIB_FRONT}", flush=True)
 
 
-if __name__ == "__main__" and sys.argv[1:2] == ["fov"]:
-    measure_fov()
+if __name__ == "__main__" and sys.argv[1:2] == ["calibrate"]:
+    calibrate()
 elif __name__ == "__main__" and sys.argv[1:2] == ["live"]:
     live(sys.argv[2:])
 elif __name__ == "__main__":
     # Selbsttest der Abstands-Fusion (ohne Hardware)
     from lidar import to_bins
     scan = to_bins([(15, 358.0, 1200), (15, 2.0, 1250), (15, 90.0, 400)])  # Person ~vorn in 1,2 m, Wand rechts
-    assert abs(fuse(0.0, 3.0, scan) - 1.2) < 1e-9          # LiDAR schlägt die grobe Kameraschätzung
+    assert abs(fuse(0.0, 2.0, scan) - 1.2) < 1e-9          # LiDAR schlägt die grobe Kameraschätzung
     assert fuse(math.radians(45), 3.0, scan) == 3.0        # dort kein Echo -> Kameraschätzung
-    assert abs(fuse(math.radians(-90), 3.0, scan) - 0.4) < 1e-9
-    # Sichtfeld-Schätzung: 110°-Kamera, Person am halben Bildrand rechts = -27,5°
-    s110 = [(x, math.radians(x * 55)) for x in (-0.9, -0.5, -0.3, 0.1, 0.4, 0.8)]
-    assert abs(fit_hfov(s110) - 110) < 1e-6
-    assert fit_hfov([(0.1, 0.05)]) is None
+    assert abs(fuse(math.radians(-90), 0.6, scan) - 0.4) < 1e-9
+    assert fuse(0.0, 6.0, scan) == 6.0                     # 1,2 m passt nicht zu ~6 m: Hindernis davor, ignorieren
+    # Kalibrierung: 100°-Kamera, 4° verdreht, Person 1 m hoch im Bild bei Abstand 1/0,5 = 2 m -> Faktor 1,0
+    samples = [(x, 0.5, math.radians(x * 50 + 4), 2.0) for x in (-0.9, -0.6, -0.2, 0.1, 0.4, 0.7, 0.8, 0.95)]
+    hfov, offset, k = fit_front(samples)
+    assert abs(hfov - 100) < 1e-6 and abs(offset - 4) < 1e-6 and abs(k - 1.0) < 1e-9
+    assert fit_front(samples[:3]) is None
     print("ok")

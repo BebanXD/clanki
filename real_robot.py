@@ -384,6 +384,42 @@ def armcal_action(robot, action, query):
 
 ARMTEST = {"msg": "", "running": False}
 
+WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+CSS = """
+nav{padding-inline:1rem;border-bottom:1px solid var(--pico-muted-border-color);flex-wrap:wrap}
+nav ul{flex-wrap:wrap}
+nav a{white-space:nowrap}
+nav strong{font-size:1.2rem}
+main{padding-block:1rem}
+.cams{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:1rem}
+.cams article{margin:0;padding:0;overflow:hidden}
+.cams header{display:flex;justify-content:space-between;align-items:center;margin:0;padding:.5rem 1rem}
+.cams img{display:block;width:100%;background:#000}
+.pad{padding:1rem!important}
+.actions{display:flex;flex-wrap:wrap;gap:.75rem;margin-block:1rem;align-items:center}
+.actions [role=button],.actions button{margin:0}
+.msg{padding:.75rem 1rem;border-radius:var(--pico-border-radius);background:var(--pico-card-sectioning-background-color)}
+.warn{background:#5a1d1d;color:#ffd7d7}
+img.shot{width:100%;border-radius:var(--pico-border-radius)}
+.pixel{image-rendering:pixelated}
+.hint{color:var(--pico-muted-color)}
+"""
+
+
+def html(title, body, here=""):
+    """Seitenrahmen für alle Browser-Seiten: Pico.css (liegt in web/, geht ohne Internet) + Navigation."""
+    links = [("/", "Stream"), ("/teach", "Anlernen"), ("/armcal", "Einmessen"), ("/armtest", "Greiftest")]
+    nav = "".join(f'<li><a href="{u}"{" aria-current=page" if u == here else ""}>{t}</a></li>' for u, t in links)
+    return f"""<!doctype html><html lang=de data-theme=dark><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1"><title>{title} · Clanki</title>
+<link rel=stylesheet href="/pico.css"><style>{CSS}</style>
+<nav class=container-fluid><ul><li><strong>Clanki</strong></li></ul><ul>{nav}</ul></nav>
+<main class=container-fluid>{body}</main>"""
+
+
+def note(text, warn=False):
+    return f'<p class="msg{" warn" if warn else ""}">{text}</p>' if text else ""
+
 
 def _grab_table():
     import roarm
@@ -392,20 +428,21 @@ def _grab_table():
 
 def armtest_page(robot):
     tools = robot.tools() if robot.arm_dev else {}
-    links = " ".join(f'<a href="/armtest/{n}" style="color:#8f8;font-size:1.2em">{n}</a>' for n in tools) or \
-        "keine Werkzeuge erkannt (im Bereich der 4 Kreuze?)"
-    return f"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">
-<title>Greiftest</title><body style="margin:0;padding:8px;background:#111;color:#ddd;font-family:sans-serif">
-<h3>Greiftest</h3><p style="color:#ff8">{ARMTEST["msg"]}</p>
-<p>Clanki greift das Werkzeug, hebt es an, legt es an derselben Stelle ab und fährt in die Grundstellung.
-<b>Neben dem Arm bleiben</b>, notfalls Strom am Arm trennen.</p><p>{links}</p>
-<form action="/armtest/offset">Versatz beim Greifen (mm): vom Arm weg
-<input name=dx size=4 value="{PICK_OFFSET[0]:.0f}"> nach links <input name=dy size=4 value="{PICK_OFFSET[1]:.0f}">
-Greifhöhe über dem Tisch <input name=dz size=4 value="{_grab_table():.0f}">
-<button>speichern</button> <small>Greift er zu weit links, dy verkleinern (z. B. -20); zu weit vorn, dx verkleinern;
-zu hoch, Greifhöhe verkleinern.</small></form>
-<img src="/table" style="max-width:100%"><p><a href="/armtest" style="color:#aaa">neu erkennen</a> ·
-<a href="/" style="color:#aaa">zum Stream</a></p>"""
+    links = "".join(f'<a role=button href="/armtest/{n}">{n}</a>' for n in tools) or \
+        "<small class=hint>Keine Werkzeuge erkannt (liegen sie im Bereich der 4 Kreuze?)</small>"
+    busy = " aria-busy=true" if ARMTEST["running"] else ""
+    return html("Greiftest", f"""<hgroup><h2{busy}>Greiftest</h2>
+<p>Clanki greift das Werkzeug, hebt es an, legt es an derselben Stelle ab und fährt in die Grundstellung.</p></hgroup>
+{note("<b>Neben dem Arm bleiben</b>, notfalls Strom am Arm trennen.", warn=True)}{note(ARMTEST["msg"])}
+<div class=actions>{links}<a role=button class="secondary outline" href="/armtest">neu erkennen</a></div>
+<div class=cams><article><img src="/table" alt="Tischkamera"></article>
+<article class=pad><form action="/armtest/offset"><h4>Feinjustierung</h4>
+<div class=grid><label>vom Arm weg (mm)<input name=dx type=number value="{PICK_OFFSET[0]:.0f}"></label>
+<label>nach links (mm)<input name=dy type=number value="{PICK_OFFSET[1]:.0f}"></label>
+<label>Greifhöhe (mm)<input name=dz type=number value="{_grab_table():.0f}"></label></div>
+<small class=hint>Zu weit links: „nach links“ verkleinern (z. B. -20). Zu weit vorn: „vom Arm weg“ verkleinern.
+Zu hoch: Greifhöhe (über dem Tisch) verkleinern.</small><button style="margin-top:1rem">Speichern</button></form>
+</article></div>""", here="/armtest")
 
 
 def armtest_run(robot, name):
@@ -437,17 +474,19 @@ def armtest_run(robot, name):
 
 def armcal_page():
     n = len(ARMCAL["pairs"]) + 1
-    loose = ('<p><a href="/armcal/loose" style="color:#f88;font-size:1.2em">Motoren locker</a> '
-             '<b>Vorher den Arm festhalten, er fällt sonst herunter!</b></p>') if not ARMCAL["loose"] else ""
-    return f"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">
-<title>Arm einmessen</title><body style="margin:0;padding:8px;background:#111;color:#ddd;font-family:sans-serif">
-<h3>Arm einmessen: Kreuz {min(n, 4)} von 4</h3>
-<p style="color:#ff8">{ARMCAL["msg"]}</p>{loose}
-<p>1. Greiferspitze genau auf Kreuz {min(n, 4)} führen &nbsp; 2. <a href="/armcal/arm" style="color:#8f8;font-size:1.2em">Arm-Position übernehmen</a>
-&nbsp; 3. im Bild auf dasselbe Kreuz klicken</p>
-<img src="/armcal.jpg?{n}" style="max-width:100%;cursor:crosshair" onclick="var r=this.getBoundingClientRect();
+    k = min(n, 4)
+    loose = "" if ARMCAL["loose"] else (
+        note("<b>Vorher den Arm festhalten</b>, er fällt sonst herunter!", warn=True)
+        + '<div class=actions><a role=button class=contrast href="/armcal/loose">Motoren locker</a></div>')
+    return html("Arm einmessen", f"""<hgroup><h2>Arm einmessen</h2><p>Kreuz {k} von 4</p></hgroup>
+<progress value="{n - 1}" max=4></progress>{note(ARMCAL["msg"])}{loose}
+<ol><li>Greiferspitze genau auf Kreuz {k} führen</li>
+<li><a role=button href="/armcal/arm">Arm-Position übernehmen</a></li>
+<li>Im Bild auf dasselbe Kreuz klicken</li></ol>
+<img class=shot src="/armcal.jpg?{n}" alt="Tischbild" style="cursor:crosshair" onclick="var r=this.getBoundingClientRect();
 location='/armcal/click?x='+Math.round((event.clientX-r.left)*this.naturalWidth/r.width)+'&y='+Math.round((event.clientY-r.top)*this.naturalHeight/r.height)">
-<p><a href="/armcal/reset" style="color:#aaa">abbrechen / neu anfangen</a> · <a href="/" style="color:#aaa">zum Stream</a></p>"""
+<div class=actions><a role=button class="secondary outline" href="/armcal/reset">Abbrechen / neu anfangen</a></div>""",
+                here="/armcal")
 
 
 def teach_snapshot(robot):
@@ -466,16 +505,18 @@ def teach_snapshot(robot):
 
 def teach_page():
     rows = "".join(
-        f'<p>{i + 1}: <select name="{i}"><option value="">ignorieren</option>'
+        f'<label>Teil {i + 1} <small class=hint>(erkannt: {d["name"]}, {d["conf"]:.2f})</small>'
+        f'<select name="{i}"><option value="">ignorieren</option>'
         + "".join(f'<option{" selected" if t == d["name"] else ""}>{t}</option>' for t in TOOLS)
-        + f'</select> <small>erkannt: {d["name"]} {d["conf"]:.2f}</small></p>'
-        for i, d in enumerate(TEACH.get("dets", [])))
-    return f"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">
-<title>Clanki anlernen</title><body style="margin:0;padding:8px;background:#111;color:#ddd;font-family:sans-serif">
-<p>Jedes Teil mit dem richtigen Namen versehen, dann speichern. Falsch erkannte Teile korrigieren,
-Hände oder Fremdes auf „ignorieren“. Am besten mehrmals mit anders hingelegten Werkzeugen.</p>
-<img src="/teach.jpg" style="max-width:100%"><form method=post action="/teach">{rows}
-<button style="font-size:1.2em">Vorlagen speichern</button> <a href="/" style="color:#aaa">abbrechen</a></form>"""
+        + "</select></label>"
+        for i, d in enumerate(TEACH.get("dets", []))) or "<p class=hint>Keine Teile auf dem Tisch gefunden.</p>"
+    return html("Anlernen", f"""<hgroup><h2>Werkzeuge anlernen</h2>
+<p>Jedes Teil richtig benennen, dann speichern. Hände oder Fremdes auf „ignorieren“.
+Am besten mehrmals mit anders hingelegten Werkzeugen.</p></hgroup>
+<div class=cams><article><img src="/teach.jpg" alt="Tischbild mit nummerierten Teilen"></article>
+<article class=pad><form method=post action="/teach">{rows}
+<div class=actions><button>Vorlagen speichern</button>
+<a role=button class="secondary outline" href="/teach">neues Bild</a></div></form></article></div>""", here="/teach")
 
 
 def teach_save(robot, form):
@@ -493,17 +534,14 @@ def teach_save(robot, form):
     return f"Gespeichert: {len(items)} Vorlagen. Bestand: " + ", ".join(f"{n} {c}x" for n, c in counts.items())
 
 
-PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">
-<title>Clanki</title><body style="margin:0;background:#111;color:#ddd;font-family:sans-serif">
-<div style="display:flex;flex-wrap:wrap;gap:8px;padding:8px">
-<figure style="margin:0;flex:1 1 480px"><figcaption>Vorn</figcaption><img src="/front" style="width:100%"></figure>
-<figure style="margin:0;flex:1 1 480px"><figcaption>Tisch</figcaption><img src="/table" style="width:100%"></figure>
-<figure style="margin:0;flex:1 1 360px"><figcaption>Karte (<a href="/map/reset" style="color:#aaa">neu anfangen</a>)</figcaption>
-<img src="/map" style="width:100%;image-rendering:pixelated"></figure>
-</div><p style="padding:0 8px"><a href="/wake" style="color:#ff8;font-size:1.3em">Clanki ansprechen</a> ·
-<a href="/calibrate" style="color:#f8f">Kalibrierung starten</a>
-(25 s in 1,5–3 m Abstand quer vor dem Roboter gehen, sonst niemand im Bild)
-· <a href="/teach" style="color:#8f8">Werkzeuge anlernen</a> · <a href="/armcal" style="color:#8cf">Arm einmessen</a> · <a href="/armtest" style="color:#8cf">Greiftest</a></p>"""
+PAGE = html("Stream", """<div class=cams>
+<article><header><strong>Vorn</strong></header><img src="/front" alt="Vorderkamera"></article>
+<article><header><strong>Tisch</strong></header><img src="/table" alt="Tischkamera"></article>
+<article><header><strong>Karte</strong><a href="/map/reset" class=secondary>neu anfangen</a></header>
+<img class=pixel src="/map" alt="Karte"></article></div>
+<div class=actions><a role=button href="/wake">Clanki ansprechen</a>
+<a role=button class=secondary href="/calibrate">Kalibrierung starten</a>
+<small class=hint>25 s in 1,5–3 m Abstand quer vor dem Roboter gehen, sonst niemand im Bild</small></div>""", here="/")
 
 
 def serve(robot, port, wake=None):
@@ -567,6 +605,14 @@ def serve(robot, port, wake=None):
                 self.end_headers()
                 self.wfile.write(armtest_page(robot).encode())
                 return
+            if self.path == "/pico.css":  # Pico liegt im Repo: Seiten sehen auch ohne Internet gut aus
+                self.send_response(200)
+                self.send_header("Content-Type", "text/css")
+                self.send_header("Cache-Control", "max-age=86400")
+                self.end_headers()
+                with open(os.path.join(WEB, "pico.min.css"), "rb") as f:
+                    self.wfile.write(f.read())
+                return
             if self.path == "/wake" and wake:  # wie das Wake-Word, für laute Umgebungen
                 wake()
                 self.send_response(303)
@@ -628,9 +674,9 @@ def serve(robot, port, wake=None):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.end_headers()
-            self.wfile.write(f'<meta charset=utf-8><body style="background:#111;color:#ddd;font-family:sans-serif;'
-                             f'padding:8px"><p>{msg}</p><p><a href="/teach" style="color:#8f8">nochmal</a> · '
-                             f'<a href="/" style="color:#aaa">zum Stream</a></p>'.encode())
+            self.wfile.write(html("Anlernen", f"""<h2>Werkzeuge anlernen</h2>{note(msg)}
+<div class=actions><a role=button href="/teach">Nochmal</a>
+<a role=button class="secondary outline" href="/">Zum Stream</a></div>""", here="/teach").encode())
 
         def log_message(self, *args):
             pass

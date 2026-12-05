@@ -16,6 +16,7 @@ import time
 import cv2
 import numpy as np
 
+from alignment import ToolPose
 from robot import TOOLS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -29,6 +30,7 @@ PERSON_K = 1.0  # Kalibrierknopf: Personen-Boxhöhe (Anteil Bildhöhe) × Abstan
 # Arm-Koordinaten (m) der 4 Marken auf dem Tisch, gemessen ab Arm-Basis, x nach vorn, y nach links.
 # Reihenfolge beim Anklicken: vorne-links, vorne-rechts, hinten-rechts, hinten-links (vom Arm aus gesehen).
 TABLE_MARKS = [(0.35, 0.15), (0.35, -0.15), (0.12, -0.15), (0.12, 0.15)]
+MIN_AXIS_RATIO = 1.2  # Kalibrierknopf: Mindestverhältnis Länge/Breite für die Ausrichtung
 
 
 POSE_HEF = "/usr/share/hailo-models/yolov8s_pose_h8.hef"  # Person + 17 Körperpunkte (Handgelenke!) auf dem Hailo
@@ -204,13 +206,20 @@ class Vision:
 
     def tools(self, dets):
         """Tischkamera: name -> (x, y) in Arm-Koordinaten (bestes Exemplar je Werkzeug)."""
-        best = {}
-        for d in sorted(dets, key=lambda d: d["conf"]):
-            if d["name"] not in ("person", "unknown"):
-                best[d["name"]] = d["center"]
         if self.H is None:
             return {}
-        return {n: to_table(self.H, c) for n, c in best.items()}
+        return {n: to_table(self.H, d["center"]) for n, d in _best_tools(dets).items()}
+
+    def tool_poses(self, dets) -> dict[str, ToolPose]:
+        """Tischlage mit messbarer Längsachse je Werkzeug (m, rad ab Arm-x, links positiv)."""
+        if self.H is None:
+            return {}
+        poses = {}
+        for name, det in _best_tools(dets).items():
+            pose = table_pose(self.H, det)
+            if pose is not None:
+                poses[name] = pose
+        return poses
 
     @staticmethod
     def person(dets, shape, dist=None):
@@ -221,6 +230,32 @@ class Vision:
 
 # --- Geometrie (ohne Modell testbar) ---
 GRASP_THICK = 0.8  # Kalibrierknopf: Greifpunkt-Kandidaten = Stellen mit mind. so viel der maximalen Dicke
+
+
+def _best_tools(dets):
+    """Bestes Exemplar je Werkzeug, für Position und Achse dieselbe Erkennung verwenden."""
+    return {d["name"]: d for d in sorted(dets, key=lambda d: d["conf"])
+            if d["name"] not in ("person", "unknown")}
+
+
+def table_pose(H, det):
+    """Umriss auf die Tischebene projizieren und erst dort Mittelpunkt, Achse und Maße bestimmen."""
+    poly = det.get("poly")
+    if poly is None or len(poly) < 3:
+        return None
+    contour = np.asarray(poly, dtype=np.float32).reshape(-1, 1, 2)
+    if not np.isfinite(contour).all() or cv2.contourArea(contour) == 0:
+        return None
+    metric = cv2.perspectiveTransform(contour, H)
+    if not np.isfinite(metric).all() or cv2.contourArea(metric) == 0:
+        return None
+    center, (length, width), angle_deg = cv2.minAreaRect(metric)
+    if length < width:
+        length, width = width, length
+        angle_deg += 90
+    if width <= 0 or length < MIN_AXIS_RATIO * width:
+        return None
+    return ToolPose(*center, math.radians(angle_deg) % math.pi, length, width, to_table(H, det["center"]))
 
 
 def grasp(poly, at=None):

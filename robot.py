@@ -7,15 +7,35 @@ import math
 import time
 from typing import Protocol
 
+from alignment import Nudge, ToolPose
+
 TOOLS = ["screwdriver", "wrench", "t_wrench", "ratchet", "pump_pliers", "pliers"]
 TABLE_LEVELS = ["low", "grab", "handover"]
 
+# Simulationsmaße (m): Ablagepunkt, Länge und Breite kompakter Werkzeugmodelle.
+SIM_LAYOUT = {
+    "screwdriver": (0.17, -0.105, 0.100, 0.014),
+    "wrench":      (0.29, -0.105, 0.102, 0.020),
+    "t_wrench":    (0.17,  0.025, 0.083, 0.023),
+    "ratchet":     (0.29,  0.000, 0.095, 0.018),
+    "pump_pliers": (0.17,  0.105, 0.101, 0.024),
+    "pliers":      (0.29,  0.105, 0.092, 0.020),
+}
+SIM_NUDGE_SECONDS = 1.2  # Dauer eines Kontakthubs in der Animation
+
 
 class Robot(Protocol):
+    level: str
+    arm: str
+    holding: str | None
+
     def drive(self, v: float, w: float) -> None: ...  # m/s vorwärts, rad/s links
     def scan(self) -> list[tuple[float, float]]: ...  # LiDAR: [(winkel, distanz)], 0 = vorn
     def person(self) -> tuple[float, float] | None: ...  # Vorderkamera: (winkel, distanz) oder None
-    def tools(self, max_age: float = 0) -> dict[str, tuple[float, float]]: ...  # Tischkamera: name -> (x, y) in Arm-Koordinaten; max_age: so alt (s) darf ein gemerktes Ergebnis sein
+    def tools(self, max_age: float = 0) -> dict[str, tuple[float, float]]: ...  # Tischkamera: name -> (x, y) in Arm-Koordinaten
+    def tool_poses(self) -> dict[str, ToolPose]: ...  # neue Beobachtung für den nächsten Stoß/Griff
+    def arm_nudge(self, name: str, nudge: Nudge) -> bool: ...  # angenommen, Abschluss über busy()
+    def cancel_nudge(self) -> None: ...
     def table(self, level: str) -> None: ...  # einer von TABLE_LEVELS
     def arm_pick(self, name: str, x: float, y: float) -> None: ...
     def arm_handover(self) -> None: ...
@@ -45,9 +65,11 @@ class FakeRobot:
         self.v = self.w = 0.0
         self.person_pos = [6.0, 4.0]
         self.obstacles = [(4.0, 2.5, 0.4)]  # (x, y, radius)
-        self.on_table = {t: (0.15 + 0.04 * i, -0.15 + 0.06 * i) for i, t in enumerate(TOOLS)}
+        self.active_nudge = None
+        self.nudge_fraction = 0.0
+        self.reset_tools()
         self.level = "low"
-        self.arm = "home"  # home | holding | handover
+        self.arm = "home"  # home | aligning | holding | handover
         self.holding = None
         self._busy_until = 0.0
 
@@ -81,6 +103,12 @@ class FakeRobot:
     def tools(self, max_age=0):
         return dict(self.on_table)
 
+    def tool_poses(self):
+        if self.camera_table:
+            return {name: pose for name, pose in self._camera_poses.items() if name in self.on_table}
+        return {name: ToolPose(x, y, *self._tool_shapes[name]) for name, (x, y) in self.on_table.items()
+                if name in self._tool_shapes}
+
     def table(self, level):
         assert level in TABLE_LEVELS, level
         self.level = level
@@ -91,6 +119,23 @@ class FakeRobot:
         self.holding, self.arm = name, "holding"
         self._hold(2.5)
 
+    def arm_nudge(self, name, nudge):
+        if self.camera_table or self.busy() or self.arm != "home" or name not in self.tool_poses():
+            return False
+        self.active_nudge = (name, nudge)
+        self.nudge_fraction = 0.0
+        self.arm = "aligning"
+        self._hold(SIM_NUDGE_SECONDS)
+        self._nudge_end = self._busy_until
+        return True
+
+    def cancel_nudge(self):
+        if self.active_nudge is not None:
+            self._advance_nudge()
+            self.active_nudge = None
+            self.arm = "home"
+            self._busy_until = self.clock()
+
     def arm_handover(self):
         self.arm = "handover"
         self._hold(1.5)
@@ -100,13 +145,51 @@ class FakeRobot:
         self._hold(1.5)
 
     def busy(self):
+        self._advance_nudge()
         return self.clock() < self._busy_until
 
     # --- Simulation ---
+    def reset_tools(self):
+        self.camera_table = False
+        self.on_table = {}
+        self._tool_shapes = {}
+        for name, (x, y, length, width) in SIM_LAYOUT.items():
+            angle = math.atan2(y, x)
+            if name == "ratchet":
+                angle += math.pi / 2
+            self.on_table[name] = (x, y)
+            self._tool_shapes[name] = (angle, length, width)
+
+    def rotate_tool(self, name, delta):
+        if self.camera_table or name not in self.on_table or self.busy():
+            return
+        angle, length, width = self._tool_shapes[name]
+        self._tool_shapes[name] = ((angle + delta) % math.pi, length, width)
+
+    def observe_table(self, centers, poses):
+        """Kamera-Snapshot für die Simulation. Nur gemessene Achsen sind greifbar."""
+        self.camera_table = True
+        self.on_table = dict(centers)
+        self._camera_poses = dict(poses)
+
+    def _advance_nudge(self):
+        if self.active_nudge is None:
+            return
+        name, nudge = self.active_nudge
+        remaining = self._nudge_end - self.clock()
+        self.nudge_fraction = max(0.0, min(1.0, 1.0 - remaining / SIM_NUDGE_SECONDS))
+        pose = nudge.pose_at(self.nudge_fraction)
+        self.on_table[name] = (pose.x, pose.y)
+        self._tool_shapes[name] = (pose.angle, pose.length, pose.width)
+        if self.nudge_fraction == 1.0:
+            self.active_nudge = None
+            self.arm = "home"
+
     def _hold(self, s):
         self._busy_until = self.clock() + s
 
     def step(self, dt):
+        self._advance_nudge()
         nx = self.x + self.v * math.cos(self.th) * dt
         ny = self.y + self.v * math.sin(self.th) * dt
         r = self.RADIUS

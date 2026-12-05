@@ -174,6 +174,7 @@ class RealRobot:
         self.table_watchers = 0  # offene /table-Streams; nur dann läuft die teure Erkennung für die Anzeige
         self.front_view = None
         self.table_dets = []
+        self._alignment_frame = None  # zur Ausrichtung gehörende Aufnahme und Greifstelle für Griffprüfung/Lernen
         self._tools_cache = None  # (zeitpunkt, ergebnis) der letzten Erkennung
         threading.Thread(target=self._watch_front, daemon=True).start()
         from slam import Slam
@@ -207,7 +208,7 @@ class RealRobot:
         self._tools_cache = (time.monotonic(), found)
         return dict(found)
 
-    def _detect_tools(self):
+    def _observe_table(self):
         try:
             v, grab = self.table_source()
             frame = grab()
@@ -216,11 +217,29 @@ class RealRobot:
                 # Arm selbst aus der Erkennung rechnen - nur wenn er gerade über dem Tisch ist (nicht in Ruhepose)
                 v.arm_xy = (p[0] / 1000, p[1] / 1000) if p and self.arm != "home" and math.hypot(*p[:2]) > 80 else None
                 all_dets = v.detect(frame)
-            self.table_dets, self.table_frame = all_dets, frame  # Anzeige zeigt alles, auch "unknown"
-            dets = [d for d in all_dets if d["name"] in TOOLS]
-        except Exception as e:  # keine Kamera, kein Problem: dann liegt eben nichts auf dem Tisch
+                self.table_dets, self.table_frame = all_dets, frame
+            return v, frame, [d for d in all_dets if d["name"] in TOOLS]
+        except (Exception, SystemExit) as e:
             log(f"Tischkamera: {e}")
+            return None
+
+    def tool_poses(self):
+        observation = self._observe_table()
+        self._alignment_frame = observation
+        if observation is None:
             return {}
+        v, frame, dets = observation
+        self._tools_cache = time.monotonic(), self._positions(v, frame, dets)
+        return v.tool_poses(dets)
+
+    def _detect_tools(self):
+        observation = self._observe_table()
+        if observation is None:
+            return {}
+        return self._positions(*observation)
+
+    @staticmethod
+    def _positions(v, frame, dets):
         if v.H is not None:
             return v.tools(dets)
         # ponytail: Platzhalter-Abbildung ohne calib.json, bis die Tischmarken eingemessen sind
@@ -340,6 +359,14 @@ class RealRobot:
         self.level = level
         self._hold(TABLE_SECONDS)
 
+    def arm_nudge(self, name, nudge):
+        # ponytail: Die Kapselbewegung braucht kalibrierte Kontaktpunkte und eine geprüfte Tischhöhe am RoArm.
+        log(f"{name}: Ausrichtstoß am echten Arm noch nicht eingemessen.")
+        return False
+
+    def cancel_nudge(self):
+        pass  # Der reale Treiber startet bisher keinen Ausrichtstoß.
+
     def arm_pick(self, name, x, y):
         log(f"Arm greift {name} bei ({x:.2f}, {y:.2f}) m")
         self.holding, self.arm = name, "holding"
@@ -349,8 +376,10 @@ class RealRobot:
         if corr != (0.0, 0.0):
             log(f"Korrigiere um {corr[0] * 1000:+.0f} / {corr[1] * 1000:+.0f} mm (Kamera)")
         # Was die Tischkamera vor dem Griff sah: daraus wird nach dem Griff gelernt (pick_ok)
-        dets = [d for d in self.table_dets if d["name"] == name]
-        self._attempt = (self.table_frame, max(dets, key=lambda d: d["conf"])) if dets else None
+        frame, dets = self._alignment_frame[1:] if self._alignment_frame else (self.table_frame, self.table_dets)
+        self._alignment_frame = None
+        candidates = [d for d in dets if d["name"] == name]
+        self._attempt = (frame, max(candidates, key=lambda d: d["conf"])) if candidates else None
 
         def job(a):
             self._grip_ok = a.pick(*pick_mm(x + corr[0], y + corr[1]),
@@ -399,8 +428,13 @@ class RealRobot:
     def grasp_problem(self, name):
         """Vor dem Griff (nach tools()): kann der Greifer das Werkzeug dort packen? -> None, "skew", "wide"."""
         import vision
-        dets = [d for d in self.table_dets if d["name"] == name]
-        H = self._table[0].H if self._table else None
+        if self._alignment_frame:
+            v, _, snapshot = self._alignment_frame
+            H = v.H
+        else:
+            snapshot = self.table_dets
+            H = self._table[0].H if self._table else None
+        dets = [d for d in snapshot if d["name"] == name]
         if not dets or H is None:
             return None
         d = max(dets, key=lambda d: d["conf"])

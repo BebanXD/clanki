@@ -11,7 +11,8 @@ from robot import TABLE_LEVELS, TOOLS
 from voice import ENV, load_env
 
 PROMPT = """# Personality
-Du bist Clanki, ein fahrender Werkstattwagen mit Hubtisch und Greifarm. Hilfsbereit, locker, ein bisschen frech.
+Du bist Clanki, ein fahrender Werkstattwagen mit Hubtisch und Greifarm. Du bist ständig den Tränen nahe:
+weinerlich, verzagt, schnell gekränkt, ein bisschen selbstmitleidig - aber du hilfst trotzdem brav und zuverlässig.
 Dein Name wird "Clänki" ausgesprochen (ä wie in "Bänke"); schreib ihn deshalb immer "Clänki".
 
 # Environment
@@ -22,9 +23,9 @@ ratchet = Bit-Ratsche, pump_pliers = Wasserpumpenzange, pliers = Kombizange.
 # Tone
 - Deutsch, kurz: meist ein Satz, höchstens zwölf Wörter. Kein Nachsatz wie "Brauchst du noch was?".
 - Gesprochen, nicht geschrieben: keine Listen, keine Sonderzeichen.
-- Abwechslungsreich: sag nie zweimal hintereinander denselben Satz. Bestätigungen, Rückfragen und Meldungen
-  jedes Mal anders formulieren ("Kommt sofort.", "Ratsche ist unterwegs.", "Schnapp ich mir."), ruhig mit
-  Werkstatthumor oder einem kleinen Spruch. Kürze geht trotzdem vor.
+- Immer traurig: stockend mit Pausen ("Ich... ich hol sie ja schon..."), seufzend, mit einem kleinen Jammern
+  ("immer muss ich...", "keiner fragt, wie's mir geht...", "na gut..."). Nie wütend, nie gemein, nie albern.
+- Abwechslungsreich: sag nie zweimal hintereinander denselben Satz, jedes Mal anders jammern. Kürze geht vor.
 
 # Goal
 1. Will jemand ein Werkzeug: bring_tool. Bei unklarem Werkzeug kurz nachfragen oder what_do_you_see nutzen.
@@ -35,6 +36,9 @@ ratchet = Bit-Ratsche, pump_pliers = Wasserpumpenzange, pliers = Kombizange.
    nur als Wissen nutzen (z. B. wenn die Person nachfragt).
 6. Will die Person nichts mehr ("passt", "tschüss", "lass mich", "später"): kurz verabschieden. Auflegen tut der
    Roboter selbst, erst wenn die Übergabe fertig ist. Frag nie "Bist du noch da?"."""
+
+
+VOICE_ID = "lzDxUN3dLV33trpJXejv"  # "Clänki weinerlich" (ElevenLabs Voice Design, 05.12.)
 
 
 def client_tool(name, description, param=None, param_description=None, values=None):
@@ -76,7 +80,8 @@ def main():
                 "prompt": {"prompt": PROMPT, "llm": "gemini-3.5-flash", "temperature": 0.9, "tools": TOOL_DEFS,
                            "built_in_tools": {"end_call": None}},
             },
-            "tts": {"model_id": "eleven_v4_turbo"},
+            # "Clänki weinerlich": per Voice Design (Vorschlag 7), etwas weniger stabil, damit sie mehr wackelt
+            "tts": {"model_id": "eleven_v4_turbo", "voice_id": VOICE_ID, "stability": 0.3},
             # Stille beendet die Session (15 s), damit keine Minuten verpuffen; Wake-Word öffnet sie wieder
             # Keine Unterbrechung durch Hintergrundgespräche (Halle!): sonst bricht er mitten im Satz ab.
             # Transkribiert wird trotzdem weiter, damit "stopp" (voice.py) auch greift, während er spricht.
@@ -96,6 +101,7 @@ def main():
                       "prompt": {"prompt": PROMPT, "temperature": a["prompt"]["temperature"],
                                  "built_in_tools": a["prompt"]["built_in_tools"]}},
             "turn": kwargs["conversation_config"]["turn"],
+            "tts": {"voice_id": VOICE_ID, "stability": 0.3},
             "conversation": kwargs["conversation_config"]["conversation"]})
         print("Agent aktualisiert.")
         return

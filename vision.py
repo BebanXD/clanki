@@ -105,12 +105,31 @@ class Vision:
 
 
 # --- Geometrie (ohne Modell testbar) ---
+GRASP_THICK = 0.8  # Kalibrierknopf: Greifpunkt-Kandidaten = Stellen mit mind. so viel der maximalen Dicke
+
+
 def grasp(poly):
-    """Greifpunkt = Mitte des kleinsten umschließenden Rechtecks, Winkel = dessen Längsachse."""
-    (cx, cy), (w, h), a = cv2.minAreaRect(np.asarray(poly, dtype=np.float32))
-    if w < h:
-        a += 90
-    return (cx, cy), math.radians(a) % math.pi
+    """Greifpunkt auf dem Werkzeug: unter den dicksten Stellen (meist der Griff) die dem Schwerpunkt nächste.
+    Die Mitte des umschließenden Rechtecks läge bei L-förmigen Werkzeugen in der Luft.
+    Winkel = Längsachse des Werkzeugs rund um den Greifpunkt (der Greifer schließt quer dazu)."""
+    pts = np.asarray(poly, dtype=np.float32).reshape(-1, 2)
+    x0, y0 = np.floor(pts.min(0)) - 2
+    w, h = (np.ceil(pts.max(0)) - (x0, y0) + 3).astype(int)
+    mask = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(mask, [np.round(pts - (x0, y0)).astype(np.int32)], 255)
+    dist = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+    ys, xs = np.nonzero(dist >= GRASP_THICK * dist.max())
+    m = cv2.moments(mask, binaryImage=True)
+    cx, cy = m["m10"] / m["m00"], m["m01"] / m["m00"]
+    i = int(np.argmin((xs - cx) ** 2 + (ys - cy) ** 2))
+    gx, gy = float(xs[i]), float(ys[i])
+    # Achse: Hauptrichtung der Werkzeugpixel in der Umgebung des Greifpunkts
+    r = max(4 * dist.max(), 10)
+    yy, xx = np.nonzero(mask)
+    near = (xx - gx) ** 2 + (yy - gy) ** 2 <= r * r
+    cov = np.cov(np.stack([xx[near] - gx, yy[near] - gy]))
+    vx, vy = np.linalg.eigh(cov)[1][:, -1]
+    return (gx + x0, gy + y0), math.atan2(vy, vx) % math.pi
 
 
 def bearing(px, width):
@@ -252,6 +271,12 @@ def selftest():
     (cx, cy), a = grasp([(0, 0), (100, 0), (100, 10), (0, 10)])
     assert (round(cx), round(cy)) == (50, 5) and min(a, math.pi - a) < 0.01, a
     _, a = grasp([(0, 0), (10, 0), (10, 100), (0, 100)])
+    assert abs(a - math.pi / 2) < 0.01, a
+    # L-Form (Stiel waagerecht 200x10, Griff senkrecht 30x150 rechts): Punkt muss auf dem Werkzeug liegen, im Griff
+    L = [(0, 0), (200, 0), (200, -60), (230, -60), (230, 90), (200, 90), (200, 10), (0, 10)]
+    (gx, gy), a = grasp(L)
+    assert cv2.pointPolygonTest(np.float32(L), (gx, gy), False) > 0, (gx, gy)
+    assert 200 <= gx <= 230 and abs(a - math.pi / 2) < 0.2, (gx, gy, a)
     assert abs(a - math.pi / 2) < 0.01, a
     # Personenrichtung: links im Bild = positiver Winkel
     assert bearing(0, 640) > 0 > bearing(640, 640) and bearing(320, 640) == 0

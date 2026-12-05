@@ -22,6 +22,7 @@ MIN_SIM = 0.45      # darunter: "unknown"
 ZONE_MIN = 0.2      # helle Ablagefläche muss mindestens so viel vom Bild ausmachen, sonst ganzes Bild
 ZONE_MAX_SAT = 45   # Ablagefläche ist farblos (weiß/grau); Holz, Teppich usw. sind gesättigter
 ZONE_INSET = 15     # px; so weit wird ihr Rand eingezogen (Kante und Schatten zählen nicht als Werkzeug)
+ZONE_RIM = 7        # px; Teile, die so nah an den Zonenrand reichen, kommen von außen (Arm, Kabel, Kreuze)
 GRASP_MIN_SIM = 0.5  # angelernte Greifstelle muss mindestens so ähnlich sein, sonst Formregel (vision.grasp)
 GRASP_NEG_W = 1.0    # Abzug für Ähnlichkeit zu Stellen, an denen ein Griff schon schiefging
 GRASP_DIST_W = 0.5   # nur Fehlgriffe bekannt: nahe an der Formregel bleiben (Abzug je Werkzeuglänge Abstand)
@@ -61,9 +62,11 @@ def segment(frame, roi=None, border=False):
     dark = cv2.subtract(bg, gray) > DARK_DIFF
     sat = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)[..., 1] > SAT_MIN
     mask = ((dark | sat) * 255).astype(np.uint8)
+    zone = None
     if roi is not None:
         zone = np.zeros_like(mask)
-        cv2.fillPoly(zone, [np.int32(roi)], 255)
+        # konvexe Hülle: die Kreuze sind in Klick-Reihenfolge gespeichert, als Vieleck sonst eine "Fliege"
+        cv2.fillPoly(zone, [cv2.convexHull(np.int32(roi))], 255)
         mask &= zone
     elif (zone := find_zone(frame)) is not None:
         mask &= zone
@@ -73,9 +76,19 @@ def segment(frame, roi=None, border=False):
     H, W = mask.shape
     area = H * W
 
-    def inside(c):  # am Bildrand = Ärmel, Tischkante, Halbes -> kein greifbares Werkzeug
+    # Rand der Ablagezone: was ihn berührt, ragt von außen herein (Arm, Ärmel, Kabel, Kalibrierkreuze in den
+    # Ecken) - Werkzeuge liegen ganz innerhalb
+    rim = cv2.subtract(zone, cv2.erode(zone, np.ones((ZONE_RIM, ZONE_RIM), np.uint8))) if zone is not None else None
+
+    def inside(c):  # am Bild- oder Zonenrand = Ärmel, Tischkante, Halbes -> kein greifbares Werkzeug
         x, y, w, h = cv2.boundingRect(c)
-        return x > 2 and y > 2 and x + w < W - 2 and y + h < H - 2
+        if not (x > 2 and y > 2 and x + w < W - 2 and y + h < H - 2):
+            return False
+        if rim is None:
+            return True
+        one = np.zeros_like(mask)
+        cv2.drawContours(one, [c], -1, 255, -1)
+        return not (one & rim).any()
 
     return [c for c in contours if MIN_AREA * area < cv2.contourArea(c) < MAX_AREA * area and (border or inside(c))]
 

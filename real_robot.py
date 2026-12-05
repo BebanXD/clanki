@@ -298,8 +298,7 @@ class RealRobot:
         return ok
 
     def _learn(self, name, ok):
-        """Aus dem Griff lernen: Greifstelle als gut/schlecht merken (nächster Versuch meidet Fehlstellen);
-        gelungen heißt auch, dass es wirklich dieses Werkzeug war -> Ausschnitt als neue Erkennungs-Vorlage.
+        """Aus dem Griff lernen: Greifstelle als gut/schlecht merken (nächster Versuch meidet Fehlstellen).
         Dazu Protokoll in grasplog/ (Bild davor/danach + Daten)."""
         if not self._attempt or self._attempt[0] is None:
             return
@@ -312,8 +311,8 @@ class RealRobot:
             finder = self.table_source()[0].tool_finder
             with self._detect_lock:
                 table.save_grasps([(frame, contour, name, d["center"], ok)], embed=finder.embed)
-                if ok:
-                    table.save_refs([(frame, contour, name)], embed=finder.embed)
+                # ponytail: keine Erkennungs-Vorlagen mehr automatisch - zerlegte Werkzeuge lernten Bruchstücke
+                # als "Zange" an. Vorlagen nur noch über die Anlern-Seite.
                 finder.reload()
             os.makedirs(GRASPLOG, exist_ok=True)
             stamp = time.strftime("%Y%m%d-%H%M%S")

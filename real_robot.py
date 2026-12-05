@@ -213,7 +213,8 @@ class RealRobot:
             frame = grab()
             with self._detect_lock:  # Stream-Auffrischung, Anfragen und Anlernen teilen sich das Modell
                 p = self.arm_dev.pos if self.arm_dev else None
-                v.arm_xy = (p[0] / 1000, p[1] / 1000) if p else None  # Arm selbst aus der Erkennung rechnen
+                # Arm selbst aus der Erkennung rechnen - nur wenn er gerade über dem Tisch ist (nicht in Ruhepose)
+                v.arm_xy = (p[0] / 1000, p[1] / 1000) if p and self.arm != "home" and math.hypot(*p[:2]) > 80 else None
                 all_dets = v.detect(frame)
             self.table_dets, self.table_frame = all_dets, frame  # Anzeige zeigt alles, auch "unknown"
             dets = [d for d in all_dets if d["name"] in TOOLS]

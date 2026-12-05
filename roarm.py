@@ -210,6 +210,7 @@ class RoArm:
         b, sh, el = REST
         self.send(T=102, base=b, shoulder=sh, elbow=el, hand=self.t, spd=0, acc=0)  # spd/acc 0 = so schnell es geht
         self.wait()
+        self.pos = None  # in Ruhepose: nicht über dem Tisch (die Werkzeugerkennung blendet dann keinen Arm aus)
 
     def release(self):
         self.grip(False, wait=False)

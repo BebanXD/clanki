@@ -45,13 +45,18 @@ def load_front_calib():
             f"Abstandsfaktor {vision.PERSON_K:.2f}")
 
 
+PICK_OFFSET = [0.0, 0.0]  # mm (x vom Arm weg, y nach links): Korrektur fürs Greifen, aus calib.json
+
+
 def load_table_height():
     """Tischhöhe aus calib.json (Arm einmessen) an den Arm-Treiber geben."""
     import json
     import roarm
     import vision
     if os.path.exists(vision.CALIB):
-        z = json.load(open(vision.CALIB)).get("z_table_mm")
+        c = json.load(open(vision.CALIB))
+        PICK_OFFSET[:] = c.get("pick_offset_mm", [0.0, 0.0])
+        z = c.get("z_table_mm")
         if z is not None:
             roarm.set_table_height(z)
             log(f"Tischhöhe {z:.0f} mm: greift bei {roarm.Z_GRAB:.0f} mm, fährt an bei {roarm.Z_ABOVE:.0f} mm")
@@ -185,7 +190,7 @@ class RealRobot:
     def arm_pick(self, name, x, y):
         log(f"Arm greift {name} bei ({x:.2f}, {y:.2f}) m")
         self.holding, self.arm = name, "holding"
-        self._arm_job(lambda a: a.pick(x * 1000, y * 1000), 2.5)
+        self._arm_job(lambda a: a.pick(x * 1000 + PICK_OFFSET[0], y * 1000 + PICK_OFFSET[1]), 2.5)
 
     def arm_handover(self):
         log("Arm reicht rüber")
@@ -374,6 +379,9 @@ def armtest_page(robot):
 <h3>Greiftest</h3><p style="color:#ff8">{ARMTEST["msg"]}</p>
 <p>Clanki greift das Werkzeug, hebt es an, legt es an derselben Stelle ab und fährt in die Grundstellung.
 <b>Neben dem Arm bleiben</b>, notfalls Strom am Arm trennen.</p><p>{links}</p>
+<form action="/armtest/offset">Versatz beim Greifen (mm): vom Arm weg
+<input name=dx size=4 value="{PICK_OFFSET[0]:.0f}"> nach links <input name=dy size=4 value="{PICK_OFFSET[1]:.0f}">
+<button>speichern</button> <small>Greift er zu weit links, dy verkleinern (z. B. -20); zu weit vorn, dx verkleinern.</small></form>
 <img src="/table" style="max-width:100%"><p><a href="/armtest" style="color:#aaa">neu erkennen</a> ·
 <a href="/" style="color:#aaa">zum Stream</a></p>"""
 
@@ -386,7 +394,7 @@ def armtest_run(robot, name):
     pos = robot.tools().get(name)
     if pos is None:
         return f"{name} gerade nicht erkannt."
-    x, y = pos[0] * 1000, pos[1] * 1000
+    x, y = pos[0] * 1000 + PICK_OFFSET[0], pos[1] * 1000 + PICK_OFFSET[1]
 
     def run():
         ARMTEST["running"] = True
@@ -501,6 +509,22 @@ def serve(robot, port, wake=None):
                 self.send_header("Content-Type", kind)
                 self.end_headers()
                 self.wfile.write(body)
+                return
+            if url.path == "/armtest/offset":  # Versatz speichern (calib.json) und sofort nutzen
+                import json
+                import vision
+                q = {k: v[0] for k, v in parse_qs(url.query).items()}
+                try:
+                    PICK_OFFSET[:] = [float(q.get("dx", 0)), float(q.get("dy", 0))]
+                    c = json.load(open(vision.CALIB)) if os.path.exists(vision.CALIB) else {}
+                    c["pick_offset_mm"] = PICK_OFFSET
+                    json.dump(c, open(vision.CALIB, "w"), indent=1)
+                    ARMTEST["msg"] = f"Versatz gespeichert: {PICK_OFFSET[0]:+.0f} mm weg, {PICK_OFFSET[1]:+.0f} mm links."
+                except ValueError:
+                    ARMTEST["msg"] = "Versatz: bitte Zahlen in mm."
+                self.send_response(303)
+                self.send_header("Location", "/armtest")
+                self.end_headers()
                 return
             if url.path.startswith("/armtest"):
                 name = url.path[len("/armtest/"):]

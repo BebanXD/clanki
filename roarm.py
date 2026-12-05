@@ -33,6 +33,8 @@ HANDOVER = (200.0, 0.0, 250.0)        # mm: Übergabepose, Greifer vorn oben
 SPEED = 0.25                          # wie im Firmware-Beispiel
 REACHED_MM = 8.0   # so nah = angekommen
 MOVE_TIMEOUT = 6.0  # s
+SETTLE = 0.3       # s unten zur Ruhe kommen, bevor der Greifer schließt
+GRIP_WAIT = 1.5    # s nach dem Zugreifen, bevor es hochgeht (Greifer schließt langsamer als gedacht)
 
 
 def find_port(exclude=()):
@@ -99,7 +101,7 @@ class RoArm:
     def grip(self, closed):
         self.t = GRIP_CLOSED if closed else GRIP_OPEN
         self.send(T=106, cmd=self.t, spd=0, acc=0)
-        time.sleep(0.6)
+        time.sleep(GRIP_WAIT if closed else 0.6)
 
     def home(self):
         self.send(T=100)
@@ -110,6 +112,7 @@ class RoArm:
         self.grip(False)
         self.move(x_mm, y_mm, Z_ABOVE)
         self.move(x_mm, y_mm, Z_GRAB)
+        time.sleep(SETTLE)
         self.grip(True)
         self.move(x_mm, y_mm, Z_ABOVE)
 
@@ -163,8 +166,8 @@ class FakeSerial:
 
 
 def selftest():
-    global MOVE_TIMEOUT
-    MOVE_TIMEOUT = 0.5
+    global MOVE_TIMEOUT, SETTLE, GRIP_WAIT
+    MOVE_TIMEOUT, SETTLE, GRIP_WAIT = 0.5, 0, 0
     arm = RoArm("fake", serial_cls=FakeSerial)
     assert arm.s.rts is False and arm.s.dtr is False
     assert arm.position() == (235.0, 0.0, 234.0)  # Echo der Anfrage wird übersprungen

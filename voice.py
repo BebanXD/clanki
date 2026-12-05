@@ -25,7 +25,7 @@ STOP_WORDS = ("stopp", "stop", "halt")
 # Wegschicken ohne Umweg übers Sprachmodell: Session sofort zu. Dazu kurze Danksagungen ("Danke Clanki"),
 # aber nicht "Danke, bring mir noch …".
 DISMISS = re.compile(r"\b(tschüss|tschüs|tschau|ciao|bye|das war'?s|das wär'?s|passt schon|schon gut|nichts mehr|"
-                     r"brauch nichts|geh weg|hau ab|verschwinde|ruhe|sei still|klappe|bis später|bis dann|danke,? reicht)\b")
+                     r"brauch nichts|geh weg|hau ab|verschwinde|ruhe|sei still|klappe|bis später|bis dann|(das )?reicht( schon)?)\b")
 # Begrüßung je Session neu ausgewürfelt (Agent: first_message = {{greeting}}), damit er nicht immer "Ja?" sagt
 GREETINGS = ["Ja?", "Was brauchst du?", "Bin ganz Ohr.", "Schieß los.", "Jo, was gibt's?", "Hier! Was soll ich holen?",
              "Na, was fehlt dir?", "Clanki zu Diensten.", "Was darf's sein?", "Ich hör dich.", "Was kann ich tun?"]
@@ -106,8 +106,10 @@ class Voice:
         low = text.lower()
         if any(w in low for w in STOP_WORDS):
             self.brain.stop()  # ohne Umweg übers Sprachmodell
-        thanks = re.search(r"\b(danke|dankeschön|merci)\b", low) and len(low.split()) <= 4
-        if DISMISS.search(low) or thanks:
+        # Das Mikro hängt oft Hintergrundgespräche davor: nur der letzte Satz zählt
+        last = ([s for s in re.split(r"[.!?…]+", low) if s.strip()] or [""])[-1]
+        thanks = re.search(r"\b(danke|dankeschön|merci)\b", last) and len(last.split()) <= 4
+        if DISMISS.search(last) or thanks:
             if self.brain.state == "HANDOVER" and "danke" in low:
                 self.brain.release()  # "Danke" bei der Übergabe: hat das Werkzeug
             self.log("(weggeschickt, warte auf Wake-Word)")
@@ -176,9 +178,12 @@ if __name__ == "__main__":
         Voice._heard(v, text)
     assert not ended, "normale Sätze dürfen die Session nicht beenden"
     for text in ("Danke, das war's.", "Tschüss Clanki", "Passt schon.", "Ruhe jetzt!", "Brauch nichts mehr",
-                 "Danke Clanky.", "Hab's, danke"):
+                 "Danke Clanky.", "Hab's, danke",
+                 "Because there is the beginning and the end. It's company .Okay, danke, Clanky, das reicht."):
         Voice._heard(v, text)
-    assert len(ended) == 7, ended
+    assert len(ended) == 8, ended
+    Voice._heard(v, "Tschüss, sagt der Nachbar. Bring mir bitte die Ratsche")
+    assert len(ended) == 8, "nur der letzte Satz zählt"
     brain.state = "HANDOVER"
     Voice._heard(v, "Danke, tschüss")
     assert brain.q.queue[-1] == ("release", None)

@@ -113,6 +113,7 @@ class RealRobot:
         self.table_watchers = 0  # offene /table-Streams; nur dann läuft die teure Erkennung für die Anzeige
         self.front_view = None
         self.table_dets = []
+        self._tools_cache = None  # (zeitpunkt, ergebnis) der letzten Erkennung
         threading.Thread(target=self._watch_front, daemon=True).start()
         from slam import Slam
         self.slam = Slam()
@@ -133,8 +134,16 @@ class RealRobot:
         self._track = track(self._track, self.scan()) if age <= TRACK_MAX else None
         return self._track
 
-    def tools(self):
-        """Tischkamera auf Anfrage (~1–2 s auf dem Pi): name -> (x, y) in Arm-Koordinaten."""
+    def tools(self, max_age=0):
+        """Tischkamera auf Anfrage (~1–2 s auf dem Pi): name -> (x, y) in Arm-Koordinaten.
+        max_age > 0: ein höchstens so altes Ergebnis wiederverwenden (fürs Gespräch; Greifen will frisch)."""
+        if max_age and self._tools_cache and time.monotonic() - self._tools_cache[0] < max_age:
+            return dict(self._tools_cache[1])
+        found = self._detect_tools()
+        self._tools_cache = (time.monotonic(), found)
+        return dict(found)
+
+    def _detect_tools(self):
         try:
             v, grab = self.table_source()
             frame = grab()

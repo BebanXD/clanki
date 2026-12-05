@@ -80,8 +80,15 @@ class Vision:
             out += [{"name": "person", "conf": c, "box": b, "center": ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2),
                      "angle": 0.0, "poly": None} for c, b in self.person_detector(frame)]
         if self.tool_finder:
-            out += self.tool_finder.detect(frame, self.roi)
+            out += [d for d in self.tool_finder.detect(frame, self.roi) if not self.near_arm(d["poly"])]
         return out
+
+    def near_arm(self, poly):
+        """Teil liegt am Arm-Sockel (Arm-Basis = (0, 0) der Tisch-Kalibrierung): Sockel/Arm, kein Werkzeug."""
+        if self.H is None:
+            return False
+        pts = cv2.perspectiveTransform(np.float32(poly).reshape(-1, 1, 2), self.H).reshape(-1, 2)
+        return float(np.hypot(*pts.T).min()) < ARM_ZONE_M
 
     def tools(self, dets):
         """Tischkamera: name -> (x, y) in Arm-Koordinaten (bestes Exemplar je Werkzeug)."""
@@ -136,6 +143,8 @@ def grasp(poly, at=None):
     vx, vy = np.linalg.eigh(cov)[1][:, -1]
     return (gx + x0, gy + y0), math.atan2(vy, vx) % math.pi
 
+
+ARM_ZONE_M = 0.10  # so nah an der Arm-Basis ist alles Sockel/Arm (wurde sonst als Ratsche erkannt)
 
 # Greifer ohne drehbares Handgelenk, Backen schließen seitlich (quer zur Richtung Arm-Basis -> Greifpunkt):
 # das Werkzeug muss dort ungefähr in Armrichtung liegen und schmal genug sein. Kalibrierknöpfe:
@@ -330,6 +339,10 @@ def selftest():
     assert grasp_check(H1, stick, (300, 0), math.pi / 2) == "skew"  # quer zum Arm
     block = [(270, -40), (330, -40), (330, 40), (270, 40)]  # 80 mm breit
     assert grasp_check(H1, block, (300, 0), 0.0) == "wide"
+    # Arm-Sockel (an der Arm-Basis) ist kein Werkzeug, ein Werkzeug 30 cm entfernt schon
+    from types import SimpleNamespace
+    near = lambda poly: Vision.near_arm(SimpleNamespace(H=H1), poly)
+    assert near([(-30, -30), (30, -30), (30, 30), (-30, 30)]) and not near(stick)
     # Personenrichtung: links im Bild = positiver Winkel
     assert bearing(0, 640) > 0 > bearing(640, 640) and bearing(320, 640) == 0
     print("ok")

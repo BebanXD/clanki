@@ -15,7 +15,7 @@ class Robot(Protocol):
     def drive(self, v: float, w: float) -> None: ...  # m/s vorwärts, rad/s links
     def scan(self) -> list[tuple[float, float]]: ...  # LiDAR: [(winkel, distanz)], 0 = vorn
     def person(self) -> tuple[float, float] | None: ...  # Vorderkamera: (winkel, distanz) oder None
-    def tools(self) -> dict[str, tuple[float, float]]: ...  # Tischkamera: name -> (x, y) in Arm-Koordinaten
+    def tools(self, max_age: float = 0) -> dict[str, tuple[float, float]]: ...  # Tischkamera: name -> (x, y) in Arm-Koordinaten; max_age: so alt (s) darf ein gemerktes Ergebnis sein
     def table(self, level: str) -> None: ...  # einer von TABLE_LEVELS
     def arm_pick(self, name: str, x: float, y: float) -> None: ...
     def arm_handover(self) -> None: ...
@@ -78,7 +78,7 @@ class FakeRobot:
         b = _wrap(math.atan2(dy, dx) - self.th)
         return (b, d) if abs(b) < self.CAM_FOV / 2 and d < 6 else None
 
-    def tools(self):
+    def tools(self, max_age=0):
         return dict(self.on_table)
 
     def table(self, level):

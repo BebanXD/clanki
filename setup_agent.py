@@ -20,7 +20,7 @@ Werkzeuge auf deinem Tisch: screwdriver = Schraubenzieher, wrench = Ringmaulschl
 ratchet = Bit-Ratsche, pump_pliers = Wasserpumpenzange, pliers = Kombizange.
 
 # Tone
-- Deutsch, kurz: höchstens zwei Sätze.
+- Deutsch, kurz: meist ein Satz, höchstens zwölf Wörter. Kein Nachsatz wie "Brauchst du noch was?".
 - Gesprochen, nicht geschrieben: keine Listen, keine Sonderzeichen.
 - Abwechslungsreich: sag nie zweimal hintereinander denselben Satz. Bestätigungen, Rückfragen und Meldungen
   jedes Mal anders formulieren ("Kommt sofort.", "Ratsche ist unterwegs.", "Schnapp ich mir."), ruhig mit
@@ -81,7 +81,7 @@ def main():
             # Keine Unterbrechung durch Hintergrundgespräche (Halle!): sonst bricht er mitten im Satz ab.
             # Transkribiert wird trotzdem weiter, damit "stopp" (voice.py) auch greift, während er spricht.
             # turn_timeout > Stille-Ende: sonst fragt er nach 7 s "Bist du noch da?", statt still aufzulegen
-            "turn": {"turn_eagerness": "normal", "silence_end_call_timeout": 15, "turn_timeout": 20,
+            "turn": {"turn_eagerness": "eager", "silence_end_call_timeout": 15, "turn_timeout": 20,
                      "transcribe_on_disabled_interruptions": True},
             "conversation": {"max_duration_seconds": 600,
                              "client_events": ["audio", "agent_response", "user_transcript",

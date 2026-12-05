@@ -49,7 +49,7 @@ class Voice:
         self.agent_id = os.environ["ELEVENLABS_AGENT_ID"]
         self.wakeword = Model(wakeword_model_paths=[WAKEWORD])
         self.trigger = threading.Event()
-        self.conv = None
+        self.conv = self.audio = None
         self._speaking = threading.Lock()
         try:  # Statusmeldungen mit derselben Stimme wie der Agent
             tts = self.client.conversational_ai.agents.get(self.agent_id).conversation_config.tts
@@ -82,6 +82,11 @@ class Voice:
             try:
                 pcm = b"".join(self.client.text_to_speech.convert(
                     self.voice_id, text=text, model_id=self.tts_model, output_format="pcm_16000"))
+                if self.conv is not None and self.audio is not None:
+                    # Gespräch läuft: hinten an die Ausgabe des Agenten hängen, damit nie zwei Stimmen
+                    # gleichzeitig sprechen (klang wie zwei Clankis)
+                    self.audio.output(pcm)
+                    return
                 pa = pyaudio.PyAudio()
                 out = pa.open(rate=16000, channels=1, format=pyaudio.paInt16, output=True)
                 out.write(pcm)
@@ -122,10 +127,11 @@ class Voice:
             try:
                 self._wait_for_wake()
                 self.log("Clanki hört zu …")
+                self.audio = DefaultAudioInterface()
                 self.conv = Conversation(
                     self.client, self.agent_id, requires_auth=True,
                     config=ConversationInitiationData(dynamic_variables={"greeting": random.choice(GREETINGS)}),
-                    audio_interface=DefaultAudioInterface(),
+                    audio_interface=self.audio,
                     client_tools=self._tools(),
                     callback_agent_response=lambda r: self.log(f"Clanki: {r}"),
                     callback_user_transcript=self._heard,
@@ -137,7 +143,7 @@ class Voice:
                 self.log(f"Sprache gestört, neuer Versuch: {e}")
                 time.sleep(2)
             finally:
-                self.conv = None
+                self.conv = self.audio = None
 
     def _wait_for_wake(self):
         pa = pyaudio.PyAudio()

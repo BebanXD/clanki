@@ -66,7 +66,7 @@ class Brain:
 
     # --- Befehle (thread-sicher) ---
     def bring(self, tool):
-        seen = self.robot.tools()
+        seen = self.robot.tools(max_age=5)  # gemerkte Erkennung: Antwort im Gespräch sofort statt nach 1–2 s
         if tool not in seen:
             return f"{tool} liegt nicht auf dem Tisch. Ich sehe: {', '.join(seen) or 'nichts'}."
         self.q.put(("bring", tool))
@@ -92,7 +92,7 @@ class Brain:
         return "Gestoppt."
 
     def describe(self):
-        tools = ", ".join(self.robot.tools()) or "keine Werkzeuge"
+        tools = ", ".join(self.robot.tools(max_age=5)) or "keine Werkzeuge"
         p = self.robot.person()
         person = f"eine Person in {p[1]:.1f} m" if p else "keine Person"
         return f"Auf dem Tisch: {tools}. Vorne: {person}. Zustand: {self.state}."

@@ -11,5 +11,5 @@ calib.json
 snaps/
 grasplog/
 wakeword/
-hailort.log
+hailort*.log
 calib_front.json

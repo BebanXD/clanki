@@ -4,7 +4,7 @@ Stand: Hackathon, 47 h. Jede Zeile: was entschieden ist und warum.
 
 ## Ziel der Demo
 
-Ein durchgehender Ablauf: *„Hey Clanki, bring mir die Ratsche.“* → Clanki greift das Werkzeug vom Tisch → fährt zur Person → Tisch hoch → Arm reicht es → loslassen erst auf „hab's“/„danke“ oder Knopf. Alles, was in diesem Ablauf nicht vorkommt, ist optional.
+Ein durchgehender Ablauf: *„Hey Clanki, bring mir die Ratsche.“* → Clanki fährt zur Person → greift dort erst das Werkzeug vom eigenen Tisch → Tisch hoch → Arm reicht es → loslassen erst auf „hab's“/„danke“ oder Knopf. Alles, was in diesem Ablauf nicht vorkommt, ist optional.
 
 ## Hardware
 

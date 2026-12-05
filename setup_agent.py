@@ -1,4 +1,5 @@
 """Legt den ElevenLabs-Agenten samt Client-Tools an und hängt die Agent-ID an .env.
+Steht schon eine ELEVENLABS_AGENT_ID in .env, wird dieser Agent aktualisiert (Prompt, Tools, Einstellungen).
 
   uv run setup_agent.py
 """
@@ -20,15 +21,19 @@ ratchet = Bit-Ratsche, pump_pliers = Wasserpumpenzange, pliers = Kombizange.
 # Tone
 - Deutsch, kurz: höchstens zwei Sätze.
 - Gesprochen, nicht geschrieben: keine Listen, keine Sonderzeichen.
-- Bestätige Aufträge knapp ("Bring ich dir.").
+- Abwechslungsreich: sag nie zweimal hintereinander denselben Satz. Bestätigungen, Rückfragen und Meldungen
+  jedes Mal anders formulieren ("Kommt sofort.", "Ratsche ist unterwegs.", "Schnapp ich mir."), ruhig mit
+  Werkstatthumor oder einem kleinen Spruch. Kürze geht trotzdem vor.
 
 # Goal
 1. Will jemand ein Werkzeug: bring_tool. Bei unklarem Werkzeug kurz nachfragen oder what_do_you_see nutzen.
 2. "Komm her": come_here.
 3. Hat die Person das Werkzeug genommen ("hab's", "danke"): release.
 4. "Stopp" oder Gefahr: sofort stop. This step is important.
-5. Nachrichten, die mit [Status vom Roboter] beginnen, kommen vom Roboter selbst: gib sie kurz in eigenen Worten weiter.
-6. Ist die Person fertig und du holst oder übergibst gerade nichts: end_call."""
+5. Nachrichten, die mit [Status vom Roboter] beginnen, kommen vom Roboter selbst: gib sie kurz in eigenen Worten
+   weiter, nie wörtlich.
+6. Will die Person nichts mehr ("passt", "tschüss", "lass mich", "später") oder schweigt sie: kurz verabschieden
+   und end_call. Lieber einmal zu früh auflegen als nachhaken. Das Wake-Word holt dich jederzeit zurück."""
 
 
 def client_tool(name, description, param=None, param_description=None, values=None):
@@ -41,7 +46,7 @@ def client_tool(name, description, param=None, param_description=None, values=No
 
 
 TOOL_DEFS = [
-    client_tool("bring_tool", "Holt ein Werkzeug vom Tisch und bringt es der Person.",
+    client_tool("bring_tool", "Fährt zur Person und reicht ihr dort ein Werkzeug vom eigenen Tisch (auch bei 'gib mir …').",
                 "tool", "Welches Werkzeug die Person will", TOOLS),
     client_tool("come_here", "Fährt zur Person, die spricht."),
     client_tool("set_table", "Fährt den Tisch auf eine Höhe.",
@@ -55,22 +60,36 @@ TOOL_DEFS = [
 def main():
     load_env()
     # api_key ausdrücklich: das SDK liest die Variable sonst schon beim Import, vor load_env()
-    agent = ElevenLabs(api_key=os.environ["ELEVENLABS_API_KEY"]).conversational_ai.agents.create(
+    agents = ElevenLabs(api_key=os.environ["ELEVENLABS_API_KEY"]).conversational_ai.agents
+    existing = os.environ.get("ELEVENLABS_AGENT_ID")
+    kwargs = dict(
         name="Clanki",
         conversation_config={
             "agent": {
                 "language": "de",
-                "first_message": "Ja?",
-                "prompt": {"prompt": PROMPT, "llm": "gemini-3.5-flash", "tools": TOOL_DEFS,
+                "first_message": "{{greeting}}",  # voice.py würfelt die Begrüßung je Session aus
+                "dynamic_variables": {"dynamic_variable_placeholders": {"greeting": "Ja?"}},
+                # temperature: mehr Abwechslung in den Formulierungen; die Tool-Wahl bleibt trotzdem stabil
+                "prompt": {"prompt": PROMPT, "llm": "gemini-3.5-flash", "temperature": 0.9, "tools": TOOL_DEFS,
                            "built_in_tools": {"end_call": {"name": "end_call", "description": "",
                                                            "params": {"system_tool_type": "end_call"}}}},
             },
             "tts": {"model_id": "eleven_v4_turbo"},
-            # Stille beendet die Session, damit keine Minuten verpuffen; Wake-Word öffnet sie wieder
-            "turn": {"turn_eagerness": "normal", "silence_end_call_timeout": 30},
+            # Stille beendet die Session (15 s), damit keine Minuten verpuffen; Wake-Word öffnet sie wieder
+            "turn": {"turn_eagerness": "normal", "silence_end_call_timeout": 15},
             "conversation": {"max_duration_seconds": 600},
         },
     )
+    if existing:
+        # Nur Text/Einstellungen ändern; Tools (dort als eigene Objekte gespeichert) und Stimme bleiben wie sie sind
+        a = kwargs["conversation_config"]["agent"]
+        agents.update(existing, conversation_config={
+            "agent": {"first_message": a["first_message"], "dynamic_variables": a["dynamic_variables"],
+                      "prompt": {"prompt": PROMPT, "temperature": a["prompt"]["temperature"]}},
+            "turn": kwargs["conversation_config"]["turn"]})
+        print("Agent aktualisiert.")
+        return
+    agent = agents.create(**kwargs)
     with open(ENV, "a") as f:
         f.write(f"\nELEVENLABS_AGENT_ID={agent.agent_id}\n")
     print("Agent angelegt:", agent.agent_id)

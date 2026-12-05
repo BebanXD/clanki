@@ -1,4 +1,7 @@
-"""Ablaufsteuerung: IDLE → PICK → FIND_PERSON → DRIVE → HANDOVER → IDLE.
+"""Ablaufsteuerung: IDLE → FIND_PERSON → DRIVE → PICK → HANDOVER → IDLE.
+
+Erst zur Person fahren, erst dort greifen und reichen: unterwegs hält der Arm nichts, und
+gegeben wird nur, wenn die Person wirklich da ist.
 
 `tick(dt)` läuft in der Hauptschleife. Befehle kommen aus anderen Threads
 (Voice) über die Methoden unten; die werfen nur in eine Queue.
@@ -16,6 +19,10 @@ SEARCH_W = 0.6     # Drehgeschwindigkeit beim Suchen (rad/s)
 SEARCH_TIMEOUT = 15.0
 LOST_TIMEOUT = 4.0
 HALF_WIDTH = 0.4  # halbe Roboterbreite + Sicherheitsabstand (m)
+# Kommt er nicht näher (keine Fahrbasis, Räder blockiert, eingeklemmt): Person bitten herzukommen
+STUCK_AFTER = 6.0  # s ohne Fortschritt
+PROGRESS = 0.15    # m: so viel näher zählt als Fortschritt
+WAIT_FOR_PERSON = 60.0  # s warten, dass die Person herkommt, dann aufgeben
 
 
 class Brain:
@@ -73,11 +80,15 @@ class Brain:
             if r.level != "grab":
                 r.table("grab")
             elif r.arm != "holding":
-                x, y = r.tools()[self.tool]
-                r.arm_pick(self.tool, x, y)
+                pos = r.tools().get(self.tool)
+                if pos is None:  # in der Zwischenzeit weggenommen oder nicht mehr erkannt
+                    self.say(f"{self.tool} liegt nicht mehr auf dem Tisch.")
+                    self._to("IDLE")
+                    return
+                r.arm_pick(self.tool, *pos)
             else:
-                r.table("low")
-                self._to("FIND_PERSON")
+                r.table("handover")
+                self._to("HANDOVER")
 
         elif self.state == "FIND_PERSON":
             if r.person():
@@ -102,6 +113,10 @@ class Brain:
                     self._to("FIND_PERSON")
                     return
             bearing, dist = self.last
+            if dist < self.best - PROGRESS:
+                self.best, self.stuck = dist, 0.0
+            else:
+                self.stuck += dt
             if hasattr(r, "route"):  # Karte vorhanden: um Hindernisse/Sackgassen herum planen statt direkt drauf zu
                 bearing = r.route(bearing, dist)
             if dist <= ARRIVE_AT:
@@ -112,9 +127,20 @@ class Brain:
                     self.say("Bin da.")
                     self._to("IDLE")
                 else:
-                    r.table("handover")
-                    self._to("HANDOVER")
+                    self._to("PICK")  # erst jetzt greifen, die Person steht ja da
                 return
+            if self.stuck > STUCK_AFTER:
+                self._drive(0, 0)
+                if self.goal == "come":
+                    self.say("Ich komme nicht weiter zu dir durch.")
+                    self._to("IDLE")
+                elif not self.waiting:
+                    self.waiting = True
+                    self.say("Ich komm nicht näher ran. Komm bitte zu mir, dann geb ich's dir.")
+                elif self.stuck > STUCK_AFTER + WAIT_FOR_PERSON:
+                    self.say("Ich warte nicht länger. Sag Bescheid, wenn du es noch brauchst.")
+                    self._to("IDLE")
+                return  # stehen bleiben; kommt die Person nah genug, geht es oben mit PICK weiter
             self._drive(*self._steer(bearing, dist))
 
         elif self.state == "HANDOVER" and not r.busy() and r.arm == "holding":
@@ -159,7 +185,7 @@ class Brain:
             self._to("IDLE")
         elif cmd == "bring":
             self.goal, self.tool = "bring", arg
-            self._to("PICK")
+            self._to("FIND_PERSON")
         elif cmd == "come":
             self.goal = "come"
             self._to("FIND_PERSON")
@@ -170,6 +196,8 @@ class Brain:
 
     def _to(self, state):
         self.state, self.timer = state, 0.0
+        if state == "DRIVE":
+            self.best, self.stuck, self.waiting = math.inf, 0.0, False
 
 
 if __name__ == "__main__":
@@ -191,6 +219,10 @@ if __name__ == "__main__":
 
     assert "nicht auf dem Tisch" in brain.bring("hammer")
     brain.bring("pliers")
+    run(1)
+    assert brain.state in ("FIND_PERSON", "DRIVE") and robot.arm == "home", "erst fahren, nicht vorher greifen"
+    run(90, until=lambda: brain.state == "PICK")
+    assert math.hypot(robot.x - robot.person_pos[0], robot.y - robot.person_pos[1]) < 1.0, "greift erst bei der Person"
     run(90, until=lambda: brain.state == "HANDOVER" and robot.arm == "handover")
     assert brain.state == "HANDOVER", brain.state
     assert robot.holding == "pliers" and "pliers" not in robot.tools()
@@ -205,6 +237,25 @@ if __name__ == "__main__":
     run(60, until=lambda: brain.state == "IDLE")
     assert said[-1] == "Bin da.", said
     assert not getattr(robot, "collisions", 0), robot.collisions
+
+    # Fahrbasis tot: nicht ewig "fahren", sondern Person herbitten, dann trotzdem übergeben
+    robot.drive = lambda v, w: None
+    robot.person_pos = [robot.x + 3.0, robot.y]
+    robot.th = 0.0
+    said.clear()
+    brain.bring("wrench")
+    run(15)
+    assert brain.state == "DRIVE" and any("Komm bitte zu mir" in s for s in said), (brain.state, said)
+    robot.person_pos = [robot.x + 0.6, robot.y]  # Person kommt her
+    run(30, until=lambda: brain.state == "HANDOVER" and robot.arm == "handover")
+    assert brain.state == "HANDOVER" and robot.holding == "wrench", brain.state
+    brain.release()
+    run(10, until=lambda: brain.state == "IDLE")
+    brain.come()
+    robot.person_pos = [robot.x + 3.0, robot.y]
+    run(15, until=lambda: brain.state == "IDLE")
+    assert brain.state == "IDLE" and "nicht weiter" in said[-1], said
+    del robot.drive
 
     robot.person_pos = [1.0, 5.0]
     brain.come()

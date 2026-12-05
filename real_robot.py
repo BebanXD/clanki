@@ -92,6 +92,8 @@ LIDAR_Z = CAM_IN_ARM[2] + 0.10  # m: Höhe der LiDAR-Ebene über der Arm-Basis (
 GRIP_CHECK = 0.5    # s: so oft prüfen, ob der Greifer das Werkzeug noch hält
 SLAM_HZ = 4.0       # Karten-Updates je Sekunde (jeder Scan = ~10/s fraß ein Viertel der CPU)
 FRONT_FPS = 5.0     # Personen-/Handerkennung je Sekunde (die Kamera liefert bis zu 30; 5 reicht fürs Folgen)
+DRIVE_V_MAX = 0.3   # m/s: Höchsttempo der echten Fahrbasis (Ablaufsteuerung plant mit bis zu 0,8)
+DRIVE_W_MAX = 1.0   # rad/s
 TABLE_SECONDS = 0.0  # so lange "fährt" der Tisch; 0, solange es keinen Hubtisch gibt (dann echte Rückmeldung)
 CORRECT_MAX = 0.04  # m: größte Korrektur aus dem Nachmessen per Kamera (sonst Fehlmessung)
 PICK_CHECK_M = 0.03  # liegt das Werkzeug nach dem Greifen noch so nah an der alten Stelle: daneben gegriffen
@@ -135,11 +137,19 @@ class RealRobot:
         from lidar import Lidar
         load_front_calib()
         self.lidar = lidar or Lidar()
-        self.arm_dev = None
+        self.arm_dev = self.base = None
         if not lidar:
             try:
+                import base
+                if base.find_port():
+                    self.base = base.Base()
+                    log(f"Fahrbasis an {self.base.port}")
+            except Exception as e:
+                log(f"Fahrbasis: {e}")
+            try:
                 import roarm
-                self.arm_dev = roarm.find_port(exclude=[self.lidar.port])
+                # Servo-Bus nicht antasten: die Armsuche öffnet jeden Port mit 115200 Baud
+                self.arm_dev = roarm.find_port(exclude=[self.lidar.port] + ([self.base.port] if self.base else []))
             except Exception as e:
                 log(f"RoArm-Suche: {e}")
             log(f"RoArm an {self.arm_dev.s.port}" if self.arm_dev else "Kein RoArm gefunden, Arm bleibt Platzhalter")
@@ -307,9 +317,14 @@ class RealRobot:
     # --- Aktoren (Platzhalter) ---
     # ponytail: Fahrbasis, Tisch und RoArm-M2 fehlen noch; hier deren Ansteuerung einsetzen
     def drive(self, v, w):
+        # ponytail: feste Grenzen für die ersten Fahrten auf der echten Basis; anheben, wenn sie sicher fährt
+        v = max(-DRIVE_V_MAX, min(DRIVE_V_MAX, v))
+        w = max(-DRIVE_W_MAX, min(DRIVE_W_MAX, w))
         if (round(v, 2), round(w, 2)) != (round(self.v, 2), round(self.w, 2)):
             log(f"fahren v={v:.2f} m/s w={w:.2f} rad/s")
         self.v, self.w = v, w
+        if self.base:
+            self.base.drive(v, w)
 
     def table(self, level):
         assert level in TABLE_LEVELS, level
@@ -540,6 +555,8 @@ class RealRobot:
 
     def stop(self):
         self.drive(0, 0)
+        if self.base:
+            self.base.close()
         self.lidar.close()
 
 

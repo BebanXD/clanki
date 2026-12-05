@@ -16,6 +16,8 @@ CLANKI_FRONT_CAM=pi0
 CLANKI_TABLE_CAM=$(ls /dev/v4l/by-id/*-video-index0 2>/dev/null | head -1)
 # Bluetooth-Lautsprecher (MAC), leer = keiner
 CLANKI_SPEAKER=$speaker
+# Bluetooth-Headset nur fürs Mikro (MAC), leer = keins; Profil headset-head-unit, Standardquellen per wpctl
+CLANKI_HEADSET=
 ENV
     echo "~/.config/clanki.env angelegt (Lautsprecher: ${speaker:-keiner})"
 fi

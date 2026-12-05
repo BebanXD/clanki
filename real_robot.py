@@ -50,6 +50,18 @@ def track(last, scan):
     return min(near, key=lambda p: abs(p[1] - d0) + 0.3 * abs(math.remainder(p[0] - b0, 2 * math.pi))) if near else None
 
 
+def lidar_hand(points, bearing, win=None):
+    """LiDAR-Punkte [(winkel, m)] um bearing -> (winkel, abstand) des nächsten Punkts + Abstand des Körpers
+    (Median der Punkte bis 0,8 m hinter dem nächsten), oder None."""
+    win = HAND_LIDAR_WIN if win is None else win
+    near = [(a, d) for a, d in points if abs(math.remainder(a - bearing, 2 * math.pi)) <= win and d >= 0.2]
+    if not near:
+        return None
+    a, d = min(near, key=lambda q: q[1])
+    body = sorted(q[1] for q in near if q[1] <= d + 0.8)
+    return a, d, body[len(body) // 2]
+
+
 def load_front_calib():
     """calib_front.json (Sichtfeld, Verdrehung, Abstandsfaktor) übernehmen, falls vorhanden."""
     global FRONT_HFOV, FRONT_OFFSET
@@ -72,6 +84,10 @@ HAND_WAIT = 3.0     # s auf eine Hand warten, sonst Standard-Übergabepose
 HAND_ABOVE = 0.05   # m: Werkzeug so weit über der Handfläche halten (fällt beim Loslassen hinein)
 HAND_FOLLOW_MM = 30.0  # Hand so weit bewegt -> Arm fährt nach (kleiner = zappeliger)
 HAND_STALE = 0.6    # s; ältere Hand-Sichtung zählt nicht
+HAND_LIDAR_WIN = math.radians(12)  # ± um die Richtung der Hand (Kamera) bzw. Person: dort sucht der LiDAR
+HAND_LIDAR_AHEAD = 0.10  # m: so weit vor dem Körper zählt der nächste LiDAR-Punkt als hingehaltene Hand
+HAND_Z_DEFAULT = 0.15    # m über der Arm-Basis, wenn die Kamera keine Hand sieht (nur LiDAR)
+# ponytail: LiDAR waagerecht an der Stelle der Vorderkamera angenommen; sonst eigene Position eintragen
 SLAM_HZ = 4.0       # Karten-Updates je Sekunde (jeder Scan = ~10/s fraß ein Viertel der CPU)
 FRONT_FPS = 10.0    # Personen-/Handerkennung je Sekunde (die Kamera liefert bis zu 30)
 TABLE_SECONDS = 0.0  # so lange "fährt" der Tisch; 0, solange es keinen Hubtisch gibt (dann echte Rückmeldung)
@@ -332,22 +348,35 @@ class RealRobot:
             log(f"Lernen aus Griff fehlgeschlagen: {e}")
 
     def hand_target(self):
-        """Ausgestreckte Hand (Vorderkamera, gerade gesehen) -> Übergabepunkt (x, y, z) in mm im Arm-System, oder
-        None. Richtung aus dem Bild (wie bei der Person, kalibriert), Abstand vom LiDAR (Person) minus HAND_AHEAD;
+        """Hingehaltene Hand -> Übergabepunkt (x, y, z) in mm im Arm-System, oder None.
+        Waagerecht: nächster LiDAR-Punkt am Körper in Richtung der Hand (Kamera) bzw. der Person - liegt er
+        deutlich vor dem Körper, ist es die Hand (genauer als die Kamera allein). Sonst Körper minus HAND_AHEAD.
+        Höhe: aus dem Kamerabild der Hand (der LiDAR sieht nur eine Ebene), ohne Hand im Bild HAND_Z_DEFAULT.
         Ergebnis in die Reichweite des Arms geklemmt."""
-        if not self._hand or time.monotonic() - self._hand[2] > HAND_STALE:
-            return None
-        (px, py), (h, w), _ = self._hand
-        hfov = math.radians(FRONT_HFOV)
-        bearing = -(px - w / 2) / (w / 2) * hfov / 2 + math.radians(FRONT_OFFSET)
-        elev = -(py - h / 2) / (h / 2) * hfov * h / w / 2
+        cam = self._hand if self._hand and time.monotonic() - self._hand[2] <= HAND_STALE else None
         p = self.person()
-        d = max((p[1] if p else 0.8) - HAND_AHEAD, 0.2)
+        if not cam and not p:
+            return None
+        hfov = math.radians(FRONT_HFOV)
+        elev = None
+        if cam:
+            (px, py), (h, w), _ = cam
+            bearing = -(px - w / 2) / (w / 2) * hfov / 2 + math.radians(FRONT_OFFSET)
+            elev = -(py - h / 2) / (h / 2) * hfov * h / w / 2
+        else:
+            bearing = p[0]
+        near = lidar_hand(getattr(self.lidar, "points", []), bearing)
+        if near and near[2] - near[1] >= HAND_LIDAR_AHEAD:
+            bearing, d = near[0], near[1]  # LiDAR sieht die Hand vor dem Körper
+        elif cam:
+            d = max((near[2] if near else p[1] if p else 0.8) - HAND_AHEAD, 0.2)
+        else:
+            return None  # weder Hand im Bild noch vor dem Körper: Standard-Übergabepose
+        cz = CAM_IN_ARM[2] + d * math.tan(elev) if elev is not None else HAND_Z_DEFAULT
         # Kamera-System (x Blickrichtung, y links, z hoch) -> um CAM_YAW drehen -> an CAM_IN_ARM verschieben
         yaw = math.radians(CAM_YAW) + bearing
         x = CAM_IN_ARM[0] + d * math.cos(yaw)
         y = CAM_IN_ARM[1] + d * math.sin(yaw)
-        cz = CAM_IN_ARM[2] + d * math.tan(elev)
         r = math.hypot(x, y)
         k = min(max(r, REACH[0]), REACH[1]) / r if r else 0
         return x * k * 1000, y * k * 1000, min(max(cz + HAND_ABOVE, HAND_Z[0]), HAND_Z[1]) * 1000
@@ -1071,7 +1100,8 @@ elif __name__ == "__main__":
     # Hand -> Übergabepunkt. Kamera 40 cm vor / 20 cm links der Arm-Basis, schaut quer nach rechts:
     # Hand mittig im Bild, Hand 0,6 m vor der Kamera -> vom Arm aus vorn-rechts, in die Reichweite geklemmt
     from types import SimpleNamespace
-    fake = SimpleNamespace(_hand=((640, 480), (960, 1280), time.monotonic()), person=lambda: (0.0, 0.6 + HAND_AHEAD))
+    fake = SimpleNamespace(_hand=((640, 480), (960, 1280), time.monotonic()), person=lambda: (0.0, 0.6 + HAND_AHEAD),
+                           lidar=SimpleNamespace(points=[]))
     x, y, z = RealRobot.hand_target(fake)
     assert x > 0 and y < 0 and abs(math.hypot(x, y) - REACH[1] * 1000) < 1, (x, y, z)
     assert abs(math.degrees(math.atan2(y, x)) + 45) < 2, (x, y)  # (0,4 | 0,2 - 0,6) = 45° nach rechts
@@ -1080,7 +1110,17 @@ elif __name__ == "__main__":
     x2, y2, z2 = RealRobot.hand_target(fake)
     assert x2 < x and z2 > z, (x2, y2, z2)
     fake._hand = ((640, 480), (960, 1280), time.monotonic() - 5)
-    assert RealRobot.hand_target(fake) is None  # alte Sichtung zählt nicht
+    fake.person = lambda: None
+    assert RealRobot.hand_target(fake) is None  # alte Sichtung, keine Person: nichts
+    # LiDAR: Körper bei 1,0 m (viele Punkte), Hand 0,7 m bei +3° -> Hand gilt, auch ohne Hand im Kamerabild
+    body = [(math.radians(a / 2), 1.0) for a in range(-20, 21)]
+    assert lidar_hand(body + [(math.radians(3), 0.7)], 0.0)[:2] == (math.radians(3), 0.7)
+    fake.person = lambda: (0.0, 1.0)
+    fake.lidar.points = body + [(math.radians(3), 0.7)]
+    x, y, z = RealRobot.hand_target(fake)
+    assert abs(z - (HAND_Z_DEFAULT + HAND_ABOVE) * 1000) < 1, z
+    fake.lidar.points = body  # nichts vor dem Körper, keine Hand im Bild -> Standardpose
+    assert RealRobot.hand_target(fake) is None
     # Hand folgen: kleine Zitterbewegung (10 mm) ignorieren, echte Bewegung (80 mm) nachfahren, nach Loslassen aufhören
     import roarm
     moves, targets = [], [(300, 0, 100), (305, 5, 100), (380, 0, 100)]

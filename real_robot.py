@@ -779,11 +779,9 @@ def autocal(robot):
             ARMCAL["msg"] = (f"Nicht genau genug (im Mittel {np.mean(good):.0f} mm), alte Einmessung bleibt. "
                              "Kamera fest? Nochmal versuchen oder von Hand einmessen.")
             return
-        # Ablagezone: das abgefahrene Raster, 15 % größer
-        hull = cv2.convexHull(np.float32(pix)).reshape(-1, 2)
-        mid = hull.mean(0)
-        zone = [[float(v_) for v_ in mid + 1.15 * (p - mid)] for p in hull]
-        c.update({"H": H.tolist(), "pixels": zone, "arm_mm": used, "auto": True})
+        # Ablagezone: keine feste - die Erkennung sucht die helle Platte selbst (table.find_zone). Aus dem Raster
+        # wurde sie zu klein bzw. lief über falsch erkannte Punkte auf den Boden
+        c.update({"H": H.tolist(), "pixels": None, "arm_mm": used, "auto": True})
         json.dump(c, open(vision.CALIB, "w"), indent=1)
         v.H, v.roi = vision.load_calib()
         ARMCAL["msg"] = (f"Fertig: {len(pix)} Punkte, Abweichung im Mittel {np.mean(good):.1f} mm "

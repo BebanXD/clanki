@@ -89,10 +89,9 @@ def load_front_calib():
 
 
 # Übergabe an die Hand (Vorderkamera, Pose-Modell). Kalibrierknöpfe – an der echten Montage nachmessen:
-# Konrad 05.12. nachmittags (neuer Tisch): Kamera 33 cm vor dem Arm, 61 cm über dem Tisch (Tisch 11,4 cm unter der
-# Arm-Basis), Arm zeigt zur Kamera, beide schauen nach vorn
+# Die Vorderkamera sitzt 33 cm vor der Armbasis. Sie blickt zur Übergabeseite hinter dem Arm.
 CAM_IN_ARM = (0.33, 0.0, 0.61 - 0.114)  # m: Vorderkamera im Arm-System (x = Arm geradeaus, y links, z hoch)
-CAM_YAW = 0.0       # Grad: Blickrichtung der Kamera im Arm-System (links positiv)
+CAM_YAW = 180.0     # Grad: Blickrichtung der Kamera im Arm-System (links positiv)
 HAND_AHEAD = 0.30   # m: so weit hält man die Hand vor den Körper (LiDAR misst den Körper); 05.12.: 0.25 lag zu weit weg
 REACH = (0.15, 0.40)  # m: waagerechte Reichweite des Arms mit Werkzeug
 HAND_Z = (0.00, 0.30)  # m: Höhe über der Arm-Basis, in der übergeben wird
@@ -118,12 +117,13 @@ PICK_OFFSET = [0.0, 0.0]
 # geöffneten Backen liegt neben der Armmitte. Mittig angefahren landet die feste Backe AUF dem Werkzeug und
 # schiebt es weg (grasplog 05.12.). Im Greiftest einstellbar, kommt aus calib.json
 GRIP_SIDE = [10.0]
+GRIP_ALONG = [0.0]  # mm entlang der Armrichtung (vom Arm weg positiv)
 
 
 def pick_mm(x, y):
     """Werkzeugposition (m, Arm-System) -> Greifbefehl in mm: + Versatz (fest) + seitlich zur Armrichtung."""
     from calibration_web import grip_target
-    return tuple(grip_target((x * 1000, y * 1000), PICK_OFFSET, GRIP_SIDE[0]))
+    return tuple(grip_target((x * 1000, y * 1000), PICK_OFFSET, GRIP_SIDE[0], GRIP_ALONG[0]))
 
 
 def load_table_height():
@@ -136,6 +136,7 @@ def load_table_height():
             c = json.load(f)
         PICK_OFFSET[:] = c.get("pick_offset_mm", [0.0, 0.0])
         GRIP_SIDE[0] = c.get("grip_side_mm", GRIP_SIDE[0])
+        GRIP_ALONG[0] = c.get("grip_along_mm", 0.0)
         roarm.GRAB_TABLE = c.get("grab_table_mm", roarm.GRAB_TABLE)
         z = c.get("z_table_mm")
         if z is not None:
@@ -675,8 +676,13 @@ class RealRobot:
                 self.holding, self.arm = None, "home"
                 self._attempt = None
                 return
-            self._grip_ok = a.pick(*target_mm,
-                                   at_bottom=lambda: self._measure_grip(name, (x, y), corr))
+            def check_before_grip():
+                if mode.lock_target and not self._recipient_ready(mode):
+                    return False
+                self._measure_grip(name, (x, y), corr)
+                return not mode.lock_target or self._recipient_ready(mode)
+
+            self._grip_ok = a.pick(*target_mm, at_bottom=check_before_grip)
             log(f"Greifer hält etwas: {'ja' if self._grip_ok else 'nein'}")
             if self._grip_ok and not mode.lock_target:
                 # aus dem Kamerabild und gleich dahin, wo übergeben wird: zur Hand, wenn sie schon zu sehen ist
@@ -708,9 +714,9 @@ class RealRobot:
             if c is None:
                 log("Greifer im Bild nicht gefunden, keine Korrektur")
                 return
-            # gewollt steht die Armmitte um GRIP_SIDE neben dem Greifpunkt (feste Backe), das ist kein Fehler
-            ang = math.atan2(target[1], target[0])
-            want = (target[0] - GRIP_SIDE[0] / 1000 * math.sin(ang), target[1] + GRIP_SIDE[0] / 1000 * math.cos(ang))
+            # Seiten- und Längsversatz der Backen gehören zum erwarteten Mittelpunkt.
+            command = pick_mm(*target)
+            want = ((command[0] - PICK_OFFSET[0]) / 1000, (command[1] - PICK_OFFSET[1]) / 1000)
             err = (want[0] - c[0], want[1] - c[1])
             log(f"Greifer steht {err[0] * 1000:+.0f} / {err[1] * 1000:+.0f} mm neben dem Greifpunkt")
             total = (applied[0] + err[0], applied[1] + err[1])
@@ -721,7 +727,7 @@ class RealRobot:
 
     def _check_detection(self, H, det):
         import vision
-        return vision.grasp_check(H, det["poly"], det["center"], det["angle"], **self.grasp_settings)
+        return vision.tool_grasp_check(H, det, **self.grasp_settings)
 
     def grasp_problem(self, name):
         """Griffprüfung am angelernten Greifpunkt der für den Auftrag gemessenen Kontur."""
@@ -1522,8 +1528,10 @@ def armtest_run(robot, name):
         if not candidates:
             return f"{name} gerade nicht erkannt."
         det = max(candidates, key=lambda d: d["conf"])
-        pos = v.tools([det])[name]
+        pos = v.tools([det]).get(name)
         problem = robot._check_detection(v.H, det)
+    if pos is None or problem == "unmeasured":
+        return f"{name}: Greifpunkt nicht sicher messbar."
     if problem:
         return f"{name}: " + ("zu breit für die eingestellte Öffnung." if problem == "wide"
                                else "außerhalb der eingestellten Schräglage.")
@@ -2559,17 +2567,17 @@ elif __name__ == "__main__":
     assert track((0.0, 0.8), room + [(math.radians(5), 0.7)]) == (math.radians(5), 0.7)
     assert track((0.0, 0.8), room) is None
     assert track((0.0, 2.5), room + [(0.0, 2.5)]) is None  # weit weg: das kann die Kamera
-    # Hand -> Übergabepunkt. Kamera vor dem Arm, gleiche Blickrichtung: Hand mittig im Bild, 0,6 m vor der Kamera
-    # -> geradeaus vor dem Arm, in die Reichweite geklemmt; Hand rechts im Bild -> Arm nach rechts (y < 0)
+    # Die Kamera blickt zur Übergabeseite: Eine Hand mittig im Bild liegt hinter der Armbasis.
     from types import SimpleNamespace
     fake = SimpleNamespace(_hand=((640, 480), (960, 1280), time.monotonic()), person=lambda: (0.0, 0.6 + HAND_AHEAD),
                            lidar=SimpleNamespace(points=[]))
     x, y, z = RealRobot.hand_target(fake)
     off = math.radians(FRONT_OFFSET)  # kalibrierte Verdrehung der Kamera verschiebt die Mitte etwas
-    assert abs(math.hypot(x, y) - REACH[1] * 1000) < 1 and abs(math.atan2(y, x)) < abs(off) + 0.05, (x, y, z)
+    want = CAM_IN_ARM[0] - 0.6
+    assert x < 0 and abs(x - want * 1000) < 30 and abs(math.atan2(y, -x)) < abs(off) + 0.12, (x, y, z)
     fake._hand = ((1100, 300), (960, 1280), time.monotonic())  # Hand rechts oben im Bild
     x2, y2, z2 = RealRobot.hand_target(fake)
-    assert y2 < y and z2 >= z, (x2, y2, z2)
+    assert y2 > y and z2 >= z, (x2, y2, z2)
     fake._hand = ((640, 480), (960, 1280), time.monotonic() - 5)
     fake.person = lambda: None
     assert RealRobot.hand_target(fake) is None  # alte Sichtung, keine Person: nichts

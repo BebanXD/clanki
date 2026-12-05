@@ -392,7 +392,15 @@ class Vision:
         """Tischkamera: name -> (x, y) in Arm-Koordinaten (bestes Exemplar je Werkzeug)."""
         if self.H is None:
             return {}
-        return {n: to_table(self.H, d["center"]) for n, d in _best_tools(dets).items()}
+        positions = {}
+        for name, det in _best_tools(dets).items():
+            if name == "ratchet":
+                pose = table_pose(self.H, det)
+                if pose is not None:
+                    positions[name] = pose.grasp_xy
+            else:
+                positions[name] = to_table(self.H, det["center"])
+        return positions
 
     def tool_poses(self, dets) -> dict[str, ToolPose]:
         """Tischlage mit messbarer Längsachse je Werkzeug (m, rad ab Arm-x, links positiv)."""
@@ -414,6 +422,8 @@ class Vision:
 
 # --- Geometrie (ohne Modell testbar) ---
 GRASP_THICK = 0.8  # Kalibrierknopf: Greifpunkt-Kandidaten = Stellen mit mind. so viel der maximalen Dicke
+RATCHET_GRASP_FROM_HEAD_M = 0.121  # Greifpunkt aus den manuellen Lehrversuchen mit dieser Ratsche
+RATCHET_END_FRACTION = 0.25
 
 
 def _best_tools(dets):
@@ -426,8 +436,8 @@ def _best_tools(dets):
     return best
 
 
-def table_pose(H, det):
-    """Kontur aus dem entzerrten Bild auf den Tisch projizieren, dort Achse und Maße bestimmen."""
+def _metric_tool_outline(H, det):
+    """Kontur aus dem entzerrten Bild auf die Tischfläche projizieren."""
     poly = det.get("poly")
     if poly is None or len(poly) < 3:
         return None
@@ -437,13 +447,53 @@ def table_pose(H, det):
     metric = cv2.perspectiveTransform(contour, H)
     if not np.isfinite(metric).all() or cv2.contourArea(metric) == 0:
         return None
+    return metric
+
+
+def _ratchet_grasp(metric):
+    """Greifpunkt und Achse der Ratsche in Metern. Das breitere Ende ist der Kopf."""
+    points = metric.reshape(-1, 2).astype(float)
+    center = points.mean(axis=0)
+    centered = points - center
+    axis = np.linalg.eigh(np.cov(centered.T))[1][:, -1]
+    along = centered @ axis
+    across = centered @ np.array([-axis[1], axis[0]])
+    lo, hi = along.min(), along.max()
+    length = hi - lo
+    if length <= RATCHET_GRASP_FROM_HEAD_M:
+        return None
+    end = length * RATCHET_END_FRACTION
+    low_width = np.ptp(across[along < lo + end])
+    high_width = np.ptp(across[along > hi - end])
+    if math.isclose(low_width, high_width, rel_tol=0, abs_tol=1e-6):
+        return None
+    if high_width > low_width:
+        axis, lo = -axis, -hi
+    point = tuple(map(float, center + (lo + RATCHET_GRASP_FROM_HEAD_M) * axis))
+    if cv2.pointPolygonTest(metric, point, False) < 0:
+        return None
+    return point, math.atan2(axis[1], axis[0])
+
+
+def table_pose(H, det):
+    """Achse, Maße und Greifpunkt aus der entzerrten Kontur bestimmen."""
+    metric = _metric_tool_outline(H, det)
+    if metric is None:
+        return None
     center, (length, width), angle_deg = cv2.minAreaRect(metric)
     if length < width:
         length, width = width, length
         angle_deg += 90
     if width <= 0 or length < MIN_AXIS_RATIO * width:
         return None
-    return ToolPose(*center, math.radians(angle_deg) % math.pi, length, width, to_table(H, det["center"]))
+    if det.get("name") == "ratchet":
+        grip = _ratchet_grasp(metric)
+        if grip is None:
+            return None
+        grasp_xy, _ = grip
+    else:
+        grasp_xy = to_table(H, det["center"])
+    return ToolPose(*center, math.radians(angle_deg) % math.pi, length, width, grasp_xy)
 
 
 def grasp(poly, at=None):
@@ -487,12 +537,30 @@ def grasp_check(H, poly, center, angle, *, max_opening_mm=GRIP_MAX_MM, max_skew_
     """Kann der Greifer hier überhaupt zupacken? -> None, "skew" (zu schräg) oder "wide" (zu breit)."""
     p = np.array(to_table(H, center))
     q = np.array(to_table(H, (center[0] + 10 * math.cos(angle), center[1] + 10 * math.sin(angle))))
-    radial = math.atan2(p[1], p[0])
     axis = math.atan2(*(q - p)[::-1])
+    metric = cv2.perspectiveTransform(np.float32(poly).reshape(-1, 1, 2), H)
+    return _grasp_problem(metric, p, axis, max_opening_mm, max_skew_deg)
+
+
+def tool_grasp_check(H, det, *, max_opening_mm=GRIP_MAX_MM, max_skew_deg=math.degrees(MAX_SKEW)):
+    """Prüft die tatsächlich verwendete Greifstelle derselben Beobachtung."""
+    if det["name"] != "ratchet":
+        return grasp_check(H, det["poly"], det["center"], det["angle"],
+                           max_opening_mm=max_opening_mm, max_skew_deg=max_skew_deg)
+    metric = _metric_tool_outline(H, det)
+    grip = _ratchet_grasp(metric) if metric is not None else None
+    if grip is None:
+        return "unmeasured"
+    p, axis = grip
+    return _grasp_problem(metric, np.asarray(p), axis, max_opening_mm, max_skew_deg)
+
+
+def _grasp_problem(metric, p, axis, max_opening_mm, max_skew_deg):
+    radial = math.atan2(p[1], p[0])
     if abs(math.remainder(axis - radial, math.pi)) > math.radians(max_skew_deg):
         return "skew"
     # Breite quer zur Armrichtung durch den Greifpunkt, in mm auf dem Tisch
-    mm = cv2.perspectiveTransform(np.float32(poly).reshape(-1, 1, 2), H).reshape(-1, 2) * 1000
+    mm = metric.reshape(-1, 2) * 1000
     across = np.array([-math.sin(radial), math.cos(radial)])
     def inside(t):
         return cv2.pointPolygonTest(mm, tuple(map(float, p * 1000 + t * across)), False) >= 0

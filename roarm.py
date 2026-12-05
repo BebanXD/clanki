@@ -40,7 +40,7 @@ def set_table_height(z_table_mm):
     Z_GRAB, Z_ABOVE = max(z_table_mm + GRAB_TABLE, Z_FLOOR), z_table_mm + ABOVE_TABLE
 GRIP_OPEN, GRIP_CLOSED = 1.57, 3.14   # rad, aus json_cmd.h ("release"/"grab")
 GRIP_HALF = GRIP_OPEN  # rad: Öffnung zum Greifen/Loslassen. Halb offen (2.3) war schneller, aber zu knapp (05.12.)
-HANDOVER = (300.0, 0.0, 200.0)        # mm: Übergabepose ohne gesehene Hand: geradeaus nach vorn zur Person
+HANDOVER = (-300.0, 0.0, 200.0)       # mm: Übergabepose ohne gesehene Hand hinter dem Arm
 # Ruhepose (rad, per Gelenkwinkel T:102): Oberarm senkrecht hoch, Unterarm senkrecht nach unten eingeklappt - steht
 # schmal neben dem Sockel und stört die Tischkamera nicht (Konrad 05.12.). base, shoulder (+ = runter), elbow (+ = runter,
 # 1.57 = waagerecht, 3.14 = senkrecht nach unten). Kalibrierknopf
@@ -52,6 +52,7 @@ CARTESIAN_PARK = (60.0, 0.0, 235.0)  # Kalibrierknopf: serienmäßiger Arm, hoch
 # "Maxen" (Konrad 05.12.): Werte über 1 lassen die Firmware Zwischenschritte überspringen, die Servos fahren dann so
 # schnell sie können. Schwingt oder verliert er Werkzeuge, hier zuerst SPEED_CARRY und SPEED_LIFT zurücknehmen
 SPEED = 3.0        # leer / ohne Werkzeug
+SPEED_APPROACH = 1.0  # von der Ruhepose über das Werkzeug fahren, ohne nach unten zu schwingen
 SPEED_DOWN = 0.4   # aufs Werkzeug absenken (schneller schoss er unten übers Ziel hinaus auf den Tisch)
 SPEED_LIFT = 0.12  # die ersten LIFT_MM mit Werkzeug: vorsichtig losreißen (schnell war zu ruppig, 05.12.)
 SPEED_CARRY = 1.5  # mit Werkzeug weiter
@@ -384,15 +385,17 @@ class RoArm:
         self.wait()
 
     def pick(self, x_mm, y_mm, at_bottom=None):
-        """Werkzeug bei (x, y) greifen: Greifer auf (schon beim Anfahren), zügig drüber, langsam runter, zu,
-        langsam losreißen, zügig hoch. at_bottom(): unten, vor dem Zugreifen (Kamerabild zum Nachmessen).
-        -> True, wenn der Greifer danach etwas hält."""
+        """Werkzeug bei (x, y) greifen. Ein ausdrückliches False von at_bottom() bricht den Griff ab.
+
+        Die Rückgabe ist True, wenn der Greifer danach etwas hält.
+        """
         self.grip(False, wait=False)
-        self.move(x_mm, y_mm, Z_ABOVE)
+        self.move(x_mm, y_mm, Z_ABOVE, spd=SPEED_APPROACH)
         self.move(x_mm, y_mm, Z_GRAB, spd=SPEED_DOWN)
         time.sleep(SETTLE)
-        if at_bottom:
-            at_bottom()
+        if at_bottom and at_bottom() is False:
+            self.move(x_mm, y_mm, Z_ABOVE)
+            return False
         self.grip(True)
         self.move(x_mm, y_mm, Z_GRAB + LIFT_MM, spd=SPEED_LIFT)
         self.move(x_mm, y_mm, Z_ABOVE, spd=SPEED_CARRY)
@@ -495,7 +498,7 @@ def selftest():
     assert moves == [(250, -40, Z_ABOVE, GRIP_HALF), (250, -40, Z_GRAB, GRIP_HALF),
                      (250, -40, Z_GRAB + LIFT_MM, GRIP_CLOSED), (250, -40, Z_ABOVE, GRIP_CLOSED)], moves
     speeds = [c["spd"] for c in arm.s.sent if c["T"] == 104]
-    assert speeds == [SPEED, SPEED_DOWN, SPEED_LIFT, SPEED_CARRY], "erst vorsichtig, dann schneller anheben"
+    assert speeds == [SPEED_APPROACH, SPEED_DOWN, SPEED_LIFT, SPEED_CARRY], "erst vorsichtig, dann schneller anheben"
     assert grips == [GRIP_HALF, GRIP_CLOSED]
     arm.release()
     cmds = [c for c in arm.s.sent if c["T"] != 105]  # Positionsabfragen dazwischen ignorieren

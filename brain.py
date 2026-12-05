@@ -836,6 +836,9 @@ class Brain(DirectCommands):
             problem = r.grasp_problem(name) if hasattr(r, "grasp_problem") else None
             if not self.q.empty():
                 return
+            if problem == "unmeasured":
+                self._alignment_result(name, "Greifpunkt nicht sicher messbar.")
+                return
             if problem:
                 tool = NAMES.get(name, name)
                 self._say(problem, t=tool, T=tool[0].upper() + tool[1:])

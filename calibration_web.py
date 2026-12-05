@@ -101,9 +101,11 @@ def build_record(old, draft, size):
     return new
 
 
-def grip_target(xy, offset, side):
+def grip_target(xy, offset, side, along=0.0):
     theta = math.atan2(xy[1], xy[0])
-    return [xy[0] + offset[0] - side * math.sin(theta), xy[1] + offset[1] + side * math.cos(theta)]
+    sin_theta, cos_theta = math.sin(theta), math.cos(theta)
+    return [xy[0] + offset[0] - side * sin_theta + along * cos_theta,
+            xy[1] + offset[1] + side * cos_theta + along * sin_theta]
 
 
 def preview(record, draft, size, payload, arm_pos=None):
@@ -137,7 +139,7 @@ def preview(record, draft, size, payload, arm_pos=None):
         if any(p < 0 or p >= limit for p, limit in zip(pixel, size)):
             raise ValueError("Prüfpunkt liegt außerhalb des Kamerabildes.")
         xy = model.raw_to_arm(pixel, height / 1000) * 1000
-    grip = grip_target(xy, record["pick_offset_mm"], record["grip_side_mm"])
+    grip = grip_target(xy, record["pick_offset_mm"], record["grip_side_mm"], record.get("grip_along_mm", 0.0))
     outline = [model.arm_to_raw(np.linspace(a, b, 33) / 1000).tolist()
                for a, b in zip(corners, np.roll(corners, -1, axis=0))]
     from roarm import TABLE_CLEAR

@@ -117,6 +117,26 @@ class DriverTests(unittest.TestCase):
         self.assertEqual([cmd["T"] for cmd in self.arm.s.sent], [106, 104])
         workspace(self.outside).check_path((-275, 1, 130), (-270, 0, 130))
 
+    def test_rear_handover_stays_subject_to_the_workspace_check(self):
+        with self.assertRaises(MotionDenied):
+            self.arm.handover()
+        self.assertEqual(self.motion(), [])
+
+        self.arm.s.pos = (-275, 0, 200)
+        self.arm.handover()
+        self.assertEqual([(cmd["x"], cmd["y"], cmd["z"]) for cmd in self.motion()], [(-300, 0, 200)])
+
+    def test_pick_approaches_slowly_and_retreats_without_closing_if_vetoed(self):
+        with patch("roarm.time.sleep"):
+            self.assertFalse(self.arm.pick(250, 10, at_bottom=lambda: False))
+        open_jaw, approach, descent, retreat = self.motion()
+        self.assertEqual(open_jaw["T"], 106)
+        self.assertEqual(open_jaw["cmd"], 1.57)
+        self.assertEqual(approach["spd"], 1.0)
+        self.assertLess(descent["z"], approach["z"])
+        self.assertEqual(retreat["z"], approach["z"])
+        self.assertEqual(self.arm.t, open_jaw["cmd"])
+
     def test_jaw_checks_body_and_only_changes_state_after_acceptance(self):
         obstacle = zone("Halter", (234, -1, 232), (240, 2, 239))
         self.arm.set_workspace(workspace(obstacle))

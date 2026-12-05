@@ -70,6 +70,8 @@ REACH = (0.15, 0.40)  # m: waagerechte Reichweite des Arms mit Werkzeug
 HAND_Z = (0.00, 0.30)  # m: Höhe über der Arm-Basis, in der übergeben wird
 HAND_WAIT = 3.0     # s auf eine Hand warten, sonst Standard-Übergabepose
 HAND_STALE = 0.6    # s; ältere Hand-Sichtung zählt nicht
+SLAM_HZ = 4.0       # Karten-Updates je Sekunde (jeder Scan = ~10/s fraß ein Viertel der CPU)
+FRONT_FPS = 10.0    # Personen-/Handerkennung je Sekunde (die Kamera liefert bis zu 30)
 TABLE_SECONDS = 0.0  # so lange "fährt" der Tisch; 0, solange es keinen Hubtisch gibt (dann echte Rückmeldung)
 PICK_CHECK_M = 0.03  # liegt das Werkzeug nach dem Greifen noch so nah an der alten Stelle: daneben gegriffen
 GRASPLOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grasplog")  # jeder Greifversuch: Bilder + Daten
@@ -192,6 +194,7 @@ class RealRobot:
                         slam.route = []
                 except Exception as e:
                     log(f"Karte: {e}")
+                time.sleep(1 / SLAM_HZ)  # ponytail: feste Rate; mit Fahrbasis ggf. höher, solange er fährt
             time.sleep(0.02)
 
     def pose(self):
@@ -215,6 +218,8 @@ class RealRobot:
             log(f"Vorderkamera nicht verfügbar, sehe keine Personen: {e}")
             return
         while True:
+            time.sleep(max(0.0, 1 / FRONT_FPS - (time.monotonic() - getattr(self, "_front_t", 0.0))))
+            self._front_t = time.monotonic()
             frame = grab()
             try:
                 dets = v.detect(frame)
@@ -436,7 +441,9 @@ def compose(robot):
     return img
 
 
-TABLE_REFRESH = 3.0  # s; so oft läuft die (teure) Werkzeugerkennung für die Live-Anzeige
+TABLE_REFRESH = 6.0  # s; so oft läuft die (teure) Werkzeugerkennung für die Live-Anzeige
+STREAM_WIDTH = 800   # px; Stream-Bilder verkleinert (JPEG-Kodieren in voller Größe kostete viel CPU)
+STREAM_FPS = 7
 
 
 def compose_map(robot):
@@ -849,10 +856,14 @@ def serve(robot, port, wake=None):
             robot.table_watchers += view is compose_table
             try:
                 while True:
-                    jpg = cv2.imencode(".jpg", view(robot), [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
+                    img = view(robot)
+                    if img.shape[1] > STREAM_WIDTH:
+                        img = cv2.resize(img, (STREAM_WIDTH, img.shape[0] * STREAM_WIDTH // img.shape[1]),
+                                         interpolation=cv2.INTER_AREA)
+                    jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
                     self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg)
                                      + jpg + b"\r\n")
-                    time.sleep(0.1)  # ~10 Bilder/s reichen und schonen WLAN und CPU
+                    time.sleep(1 / STREAM_FPS)  # reicht zum Zuschauen und schont WLAN und CPU
             except (BrokenPipeError, ConnectionResetError):
                 pass  # Browser zu
             finally:

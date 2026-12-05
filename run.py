@@ -85,7 +85,7 @@ def main():
     while True:
         brain.tick(TICK)
         n += 1
-        if full and n % 2 == 0:  # Bildschirm mit 10 Hz reicht
+        if full and n % 4 == 0:  # Bildschirm mit 5 Hz reicht
             cv2.imshow("Clanki", compose(robot))
             cv2.waitKey(1)
         else:

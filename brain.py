@@ -44,6 +44,7 @@ LINES = {
                "Klappt nicht, das rutscht mir immer weg. Kannst du es anders hinlegen?"],
 }
 PICK_TRIES = 3  # Greifversuche, bevor er aufgibt
+RELEASE_DELAY = 1.0  # s nach dem Ankommen an der Hand, bevor auf "danke" losgelassen wird (zugreifen lassen)
 # Kommt er nicht näher (keine Fahrbasis, Räder blockiert, eingeklemmt): Person bitten herzukommen
 STUCK_AFTER = 6.0  # s ohne Fortschritt
 PROGRESS = 0.15    # m: so viel näher zählt als Fortschritt
@@ -186,9 +187,14 @@ class Brain:
                 return  # stehen bleiben; kommt die Person nah genug, geht es oben mit PICK weiter
             self._drive(*self._steer(bearing, dist))
 
-        elif self.state == "HANDOVER" and not r.busy() and r.arm == "holding":
-            r.arm_handover()
-            self._say("handover")
+        elif self.state == "HANDOVER" and not r.busy():
+            if r.arm == "holding":
+                r.arm_handover()
+            elif self.offered is None:  # Arm ist an der Hand: erst jetzt "Hier, bitte"
+                self._say("handover")
+                self.offered = self.timer
+            elif self.release_wanted and self.timer - self.offered >= RELEASE_DELAY:
+                self._to("RELEASE")  # "danke" kam (auch schon unterwegs): jetzt, wo man zugreifen konnte
 
         elif self.state == "RELEASE" and not r.busy():
             if r.arm != "home":
@@ -235,7 +241,7 @@ class Brain:
         elif cmd == "table":
             r.table(arg)
         elif cmd == "release" and self.state == "HANDOVER":
-            self._to("RELEASE")
+            self.release_wanted = True
 
     def _to(self, state):
         self.state, self.timer = state, 0.0
@@ -243,6 +249,8 @@ class Brain:
             self.best, self.stuck, self.waiting = math.inf, 0.0, False
         if state == "PICK":
             self.tries = 0
+        if state == "HANDOVER":
+            self.offered, self.release_wanted = None, False
 
 
 if __name__ == "__main__":
@@ -272,9 +280,12 @@ if __name__ == "__main__":
     assert brain.state == "HANDOVER", brain.state
     assert robot.holding == "pliers" and "pliers" not in robot.tools()
     assert math.hypot(robot.x - robot.person_pos[0], robot.y - robot.person_pos[1]) < 1.0
-    assert any(s in LINES["handover"] for s in said), said
-    brain.release()
+    assert not said, "\"Hier, bitte\" erst, wenn der Arm an der Hand ist"
+    brain.release()  # "danke" schon unterwegs: erst ankommen, dann kurz zugreifen lassen, dann los
+    run(1.0)
+    assert brain.state == "HANDOVER" and robot.holding == "pliers", "nicht schon unterwegs loslassen"
     run(10, until=lambda: brain.state == "IDLE")
+    assert any(s in LINES["handover"] for s in said), said
     assert brain.state == "IDLE" and robot.holding is None and robot.level == "low"
 
     robot.person_pos = [7.5, 0.5]  # hinter dem Roboter

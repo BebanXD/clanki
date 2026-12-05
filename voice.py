@@ -119,12 +119,26 @@ class Voice:
         if self.brain.state == "HANDOVER" and RELEASE.search(last):
             self.brain.release()
         if DISMISS.search(last) or thanks:
-            if self.brain.state == "HANDOVER" and "danke" in low:
-                self.brain.release()  # "Danke" bei der Übergabe: hat das Werkzeug
-            self.log("(weggeschickt, warte auf Wake-Word)")
             conv = self.conv
+            if self.brain.state in ("HANDOVER", "RELEASE"):
+                if "danke" in low:
+                    self.brain.release()  # "Danke" bei der Übergabe: loslassen, sobald man zugreifen konnte
+                # Gespräch erst nach der Übergabe beenden: "danke" kommt oft, bevor man das Werkzeug hat
+                self.log("(Gespräch endet nach der Übergabe)")
+                threading.Thread(target=self._end_after_handover, args=(conv,), daemon=True).start()
+                return
+            self.log("(weggeschickt, warte auf Wake-Word)")
             if conv:
                 conv.end_session()  # Roboter arbeitet weiter, nur das Gespräch ist zu
+
+    def _end_after_handover(self, conv, timeout=30.0):
+        end = time.monotonic() + timeout
+        while self.brain.state in ("HANDOVER", "RELEASE") and time.monotonic() < end:
+            time.sleep(0.2)
+        time.sleep(1.0)  # "Bitte schön" u. Ä. noch ausreden lassen
+        if conv is not None and self.conv is conv:
+            self.log("(Übergabe fertig, Gespräch beendet)")
+            conv.end_session()
 
     def _loop(self):
         while True:
@@ -195,8 +209,11 @@ if __name__ == "__main__":
     Voice._heard(v, "Tschüss, sagt der Nachbar. Bring mir bitte die Ratsche")
     assert len(ended) == 8, "nur der letzte Satz zählt"
     brain.state = "HANDOVER"
+    v._end_after_handover = lambda conv: ended.append("später")  # im Test nicht warten
     Voice._heard(v, "Danke, tschüss")
     assert brain.q.queue[-1] == ("release", None)
+    time.sleep(0.1)  # läuft im eigenen Thread
+    assert ended[-1] == "später", "während der Übergabe nicht sofort auflegen"
     brain.q.queue.clear()
     Voice._heard(v, "Okay, lass los")
     assert brain.q.queue[-1] == ("release", None), "loslassen auf Befehl"

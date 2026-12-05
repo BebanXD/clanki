@@ -569,7 +569,7 @@ def armtest_run(robot, name):
             ok = a.pick(x, y)
             time.sleep(1.0)
             a.place(x, y)
-            a.home()
+            a.park()
             held = "Greifer hielt es" if ok else "Greifer war leer (ganz zu), also daneben gegriffen"
             ARMTEST["msg"] = f"Fertig: {name} bei x {x:.0f}, y {y:.0f} mm gegriffen und abgelegt. {held}."
         except Exception as e:

@@ -30,6 +30,9 @@ def set_table_height(z_table_mm):
     Z_GRAB, Z_ABOVE = z_table_mm + GRAB_TABLE, z_table_mm + ABOVE_TABLE
 GRIP_OPEN, GRIP_CLOSED = 1.57, 3.14   # rad, aus json_cmd.h ("release"/"grab")
 HANDOVER = (200.0, 0.0, 250.0)        # mm: Übergabepose, Greifer vorn oben
+# mm: Parkpose nah über dem Sockel, aus dem Blick der Tischkamera. Statt der Grundstellung (T:100 liegt weit vorn
+# über dem Tisch bei x≈320 und wird langsam angefahren) - spart bei jedem Loslassen/Fehlgriff Sekunden. Kalibrierknopf
+PARK = (150.0, 0.0, 150.0)
 # Geschwindigkeiten (Firmware "spd", linear: 2x Wert = 2x so schnell; Beispiel dort 0.25). Jede Fahrt der Firmware
 # beschleunigt und bremst sanft (Bezier). Tragend begrenzt man die Beschleunigung, sonst rutscht das Werkzeug raus:
 # langsam losreißen, dann zügig.
@@ -171,10 +174,13 @@ class RoArm:
     def handover(self):
         self.move(*HANDOVER, spd=SPEED_CARRY)
 
+    def park(self):
+        self.move(*PARK)
+
     def release(self):
         self.grip(False, wait=False)
         time.sleep(0.4)  # erst loslassen, dann wegziehen
-        self.home()
+        self.park()
 
     def close(self):
         self.s.close()
@@ -234,7 +240,8 @@ def selftest():
     assert grips == [GRIP_OPEN, GRIP_CLOSED]
     arm.release()
     cmds = [c for c in arm.s.sent if c["T"] != 105]  # Positionsabfragen dazwischen ignorieren
-    assert cmds[-1] == {"T": 100} and cmds[-2]["cmd"] == GRIP_OPEN, cmds[-3:]
+    assert cmds[-2]["cmd"] == GRIP_OPEN and (cmds[-1]["x"], cmds[-1]["y"], cmds[-1]["z"]) == PARK, cmds[-3:]
+    assert not any(c["T"] == 100 for c in arm.s.sent), "keine langsame Grundstellung im Ablauf"
     print("ok")
 
 

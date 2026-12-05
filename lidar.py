@@ -47,7 +47,8 @@ def to_points(measures, offset=MOUNT_OFFSET):
 
 def candidate_ports():
     """Alle USB-Seriell-Ports; der RoArm hängt ggf. auch dran, darum wird jeder probiert."""
-    ports = glob.glob("/dev/serial/by-id/*") or glob.glob("/dev/ttyUSB*")
+    # ohne den Bus-Servo-Adapter der Fahrbasis (CH343, 1a86): LiDAR-Befehle haben auf dem Servo-Bus nichts verloren
+    ports = [p for p in glob.glob("/dev/serial/by-id/*") if "1a86" not in p] or glob.glob("/dev/ttyUSB*")
     if not ports:
         sys.exit("Kein LiDAR gefunden (USB eingesteckt?)")
     return ports

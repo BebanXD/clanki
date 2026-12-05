@@ -7,6 +7,7 @@ import os
 
 from elevenlabs import ElevenLabs
 
+from alignment import DEFAULT_TOLERANCE_DEG
 from robot import TABLE_LEVELS, TOOLS
 from voice import ENV, load_env
 
@@ -35,24 +36,39 @@ ratchet = Bit-Ratsche, pump_pliers = Wasserpumpenzange, pliers = Kombizange.
 5. Hinweise "[Status vom Roboter, schon gesagt]" hat der Roboter bereits selbst ausgesprochen: nicht wiederholen,
    nur als Wissen nutzen (z. B. wenn die Person nachfragt).
 6. Will die Person nichts mehr ("passt", "tschüss", "lass mich", "später"): kurz verabschieden. Auflegen tut der
-   Roboter selbst, erst wenn die Übergabe fertig ist. Frag nie "Bist du noch da?"."""
+   Roboter selbst, erst wenn die Übergabe fertig ist. Frag nie "Bist du noch da?".
+7. Richtest du den Tisch auf, nutze align_all. Prüfst du ein bestimmtes Werkzeug und richtest es bei Bedarf
+   auf dem Tisch aus, nutze check_tool. Die Werkzeuge bleiben liegen.
+8. Nennt die Person eine zulässige Abweichung, übergib sie bei align_all, check_tool oder bring_tool als
+   tolerance_deg in Grad. Ohne Gradangabe lässt du diesen Parameter weg."""
 
 
 VOICE_ID = "lzDxUN3dLV33trpJXejv"  # "Clänki weinerlich" (ElevenLabs Voice Design, 05.12.)
 
 
-def client_tool(name, description, param=None, param_description=None, values=None):
+def client_tool(name, description, param=None, param_description=None, values=None, *, tolerance=False):
     tool = {"type": "client", "name": name, "description": description,
             "expects_response": True, "response_timeout_secs": 10}
+    properties = {}
     if param:
-        tool["parameters"] = {"type": "object", "required": [param],
-                              "properties": {param: {"type": "string", "description": param_description, "enum": values}}}
+        properties[param] = {"type": "string", "description": param_description, "enum": values}
+    if tolerance:
+        properties["tolerance_deg"] = {
+            "type": "number",
+            "description": f"Zulässige Abweichung von der radialen Lage in Grad (0 bis 90, Standard {DEFAULT_TOLERANCE_DEG:g}).",
+        }
+    if properties:
+        tool["parameters"] = {"type": "object", "required": [param] if param else [], "properties": properties}
     return tool
 
 
 TOOL_DEFS = [
     client_tool("bring_tool", "Fährt zur Person und reicht ihr dort ein Werkzeug vom eigenen Tisch (auch bei 'gib mir …').",
-                "tool", "Welches Werkzeug die Person will", TOOLS),
+                "tool", "Welches Werkzeug die Person will", TOOLS, tolerance=True),
+    client_tool("check_tool", "Prüft ein Werkzeug und richtet es bei zu großer Abweichung auf dem Tisch aus.",
+                "tool", "Welches Werkzeug geprüft werden soll", TOOLS, tolerance=True),
+    client_tool("align_all", "Prüft alle erkannten Werkzeuge und richtet sie bei Bedarf auf dem Tisch aus.",
+                tolerance=True),
     client_tool("come_here", "Fährt zur Person, die spricht."),
     client_tool("set_table", "Fährt den Tisch auf eine Höhe.",
                 "level", "low = unten, grab = Greifhöhe, handover = Übergabehöhe", TABLE_LEVELS),
@@ -62,10 +78,32 @@ TOOL_DEFS = [
 ]
 
 
+def alignment_tool_settings(api, prompt):
+    """Ergänzt nur die drei Ausrichtwerkzeuge dieses Agenten. Andere Tool-IDs bleiben zugeordnet."""
+    definitions = {d["name"]: d for d in TOOL_DEFS if d["name"] in ("bring_tool", "check_tool", "align_all")}
+    if not prompt.tool_ids:
+        # Ältere Agenten können Inline-Tools statt gespeicherter Tool-IDs haben.
+        inline = [tool.model_dump(exclude_none=True) for tool in (prompt.tools or [])]
+        return {"tools": [t for t in inline if t["name"] not in definitions] + list(definitions.values())}
+
+    ids = []
+    for tool_id in prompt.tool_ids:
+        config = api.tools.get(tool_id).tool_config
+        definition = definitions.pop(config.name, None)
+        if definition and "tolerance_deg" not in (getattr(config.parameters, "properties", None) or {}):
+            # Eigene Version an diesen Agenten hängen; andere Agenten können die alte ID weiter benutzen.
+            tool_id = api.tools.create(request={"tool_config": definition}).id
+        ids.append(tool_id)
+    for definition in definitions.values():
+        ids.append(api.tools.create(request={"tool_config": definition}).id)
+    return {"tool_ids": ids}
+
+
 def main():
     load_env()
     # api_key ausdrücklich: das SDK liest die Variable sonst schon beim Import, vor load_env()
-    agents = ElevenLabs(api_key=os.environ["ELEVENLABS_API_KEY"]).conversational_ai.agents
+    api = ElevenLabs(api_key=os.environ["ELEVENLABS_API_KEY"]).conversational_ai
+    agents = api.agents
     existing = os.environ.get("ELEVENLABS_AGENT_ID")
     kwargs = dict(
         name="Clanki",
@@ -94,12 +132,13 @@ def main():
         },
     )
     if existing:
-        # Nur Text/Einstellungen ändern; Tools (dort als eigene Objekte gespeichert) und Stimme bleiben wie sie sind
+        current = agents.get(existing).conversation_config.agent.prompt
+        tool_settings = alignment_tool_settings(api, current)
         a = kwargs["conversation_config"]["agent"]
         agents.update(existing, conversation_config={
             "agent": {"first_message": a["first_message"], "dynamic_variables": a["dynamic_variables"],
                       "prompt": {"prompt": PROMPT, "temperature": a["prompt"]["temperature"],
-                                 "built_in_tools": a["prompt"]["built_in_tools"]}},
+                                 "built_in_tools": a["prompt"]["built_in_tools"], **tool_settings}},
             "turn": kwargs["conversation_config"]["turn"],
             "tts": {"voice_id": VOICE_ID, "stability": 0.3},
             "conversation": kwargs["conversation_config"]["conversation"]})

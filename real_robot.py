@@ -12,7 +12,17 @@ import sys
 import threading
 import time
 
+from typing import NamedTuple
+
+from alignment import ToolPose
 from robot import FIST_OFFER_RANGE_MM, TABLE_LEVELS, TOOLS
+
+
+class PickObservation(NamedTuple):
+    pose: ToolPose
+    frame: object
+    detection: dict
+    problem: str | None
 
 # Kalibrierknopf: welche Kamera wo steckt; pi0/pi1 = Flachbandkabel, 0/1/… = USB (/dev/videoN)
 FRONT_CAM = os.environ.get("CLANKI_FRONT_CAM", "pi0")
@@ -172,11 +182,6 @@ class RealRobot:
         self._fist_pose = None
         self.front_person = None  # Erkennung der Hauptperson (nächste per LiDAR), für die Anzeige
         self._arm_lock = threading.Lock()
-        if self.arm_dev:  # Arm beim Start aus dem Kamerabild
-            def initial_rest():
-                if self.arm == "home" and not self.busy() and not self.manual_grip and not self._arm_lock.locked():
-                    self._arm_job(lambda a: a.rest(), 0)
-            threading.Timer(0.5, initial_rest).start()
         self._front = self._table = None
         self._table_lock = threading.Lock()
         self._detect_lock = threading.Lock()
@@ -184,6 +189,7 @@ class RealRobot:
         self.table_watchers = 0  # offene /table-Streams; nur dann läuft die teure Erkennung für die Anzeige
         self.front_view = None
         self.table_dets = []
+        self._alignment_snapshot = {}  # letzte für den Werkzeugauftrag angeforderte Aufnahme
         self._tools_cache = None  # (zeitpunkt, ergebnis) der letzten Erkennung
         threading.Thread(target=self._watch_front, daemon=True).start()
         from slam import Slam
@@ -193,6 +199,12 @@ class RealRobot:
         self._corr = None  # (werkzeug, (dx, dy) m): Korrektur aus dem Nachmessen per Kamera
         self.dropped = False  # Greifer ging leer zu, während er etwas halten sollte (Ablaufsteuerung reagiert)
         threading.Thread(target=self._watch_grip, daemon=True).start()
+        if self.arm_dev:  # Erst nach der Initialisierung und nur bei freiem Arm parken.
+            def initial_rest():
+                with cal.LOCK:
+                    if self.arm == "home" and not self.busy() and not self.manual_grip and not self._arm_lock.locked():
+                        self._arm_job(lambda a: a.rest(), 0)
+            threading.Timer(0.5, initial_rest).start()
 
     # --- Wahrnehmung (echt) ---
     def scan(self):
@@ -218,7 +230,8 @@ class RealRobot:
             self._tools_cache = (time.monotonic(), found)
             return dict(found)
 
-    def _detect_tools(self):
+    def _observe_table(self):
+        """Aufrufer hält _detect_lock von der entzerrten Aufnahme bis zur Auswertung."""
         try:
             v, grab = self.table_source()
             frame = grab()
@@ -228,9 +241,36 @@ class RealRobot:
             all_dets = v.detect(frame)
             self.table_dets, self.table_frame = all_dets, frame  # Anzeige zeigt alles, auch "unknown"
             dets = [d for d in all_dets if d["name"] in TOOLS]
-        except Exception as e:  # keine Kamera, kein Problem: dann liegt eben nichts auf dem Tisch
+            return v, frame, dets
+        except (Exception, SystemExit) as e:
             log(f"Tischkamera: {e}")
+            return None
+
+    def tool_poses(self):
+        import vision
+        with self._detect_lock:
+            self._alignment_snapshot = {}
+            observation = self._observe_table()
+            if observation is None:
+                self._tools_cache = None
+                return {}
+            v, frame, dets = observation
+            self._tools_cache = time.monotonic(), self._positions(v, frame, dets)
+            poses = v.tool_poses(dets)
+            for name, det in vision._best_tools(dets).items():
+                if name in poses:
+                    problem = self._check_detection(v.H, det)
+                    self._alignment_snapshot[name] = PickObservation(poses[name], frame, det, problem)
+            return poses
+
+    def _detect_tools(self):
+        observation = self._observe_table()
+        if observation is None:
             return {}
+        return self._positions(*observation)
+
+    @staticmethod
+    def _positions(v, frame, dets):
         if v.H is not None:
             return v.tools(dets)
         # ponytail: Platzhalter-Abbildung ohne calib.json, bis die Tischmarken eingemessen sind
@@ -360,20 +400,38 @@ class RealRobot:
         self.level = level
         self._hold(TABLE_SECONDS)
 
+    def arm_nudge(self, name, nudge):
+        # ponytail: Die Kapselbewegung braucht kalibrierte Kontaktpunkte und eine geprüfte Tischhöhe am RoArm.
+        log(f"{name}: Ausrichtstoß am echten Arm noch nicht eingemessen.")
+        return False
+
+    def cancel_nudge(self):
+        # Es gibt keinen laufenden physischen Stoß. Vor dem nächsten Auftrag neu messen.
+        with self._detect_lock:
+            self._alignment_snapshot = {}
+
     def arm_pick(self, name, x, y):
+        import calibration_web as cal
+        # Kameraspeichern, Greifergrenzen und Einmessfahrten teilen sich cal.LOCK.
+        # Nach der Reservierung erkennen sie den laufenden Griff an holding/busy().
+        with cal.LOCK, self._detect_lock:
+            picked = self._alignment_snapshot.pop(name, None)
+            self._alignment_snapshot.clear()
+            if (not picked or picked.problem or (x, y) != picked.pose.grasp_xy
+                    or self.arm != "home" or self.holding is not None or self.manual_grip
+                    or self.busy() or self._arm_lock.locked() or self.v or self.w):
+                return False
+            self.holding, self.arm = name, "holding"
+            self._pick_xy, self._grip_ok = (x, y), False
+            self._attempt = (picked.frame, picked.detection)
+            corr = self._corr[1] if self._corr and self._corr[0] == name else (0.0, 0.0)
+            target_mm = pick_mm(x + corr[0], y + corr[1])
         log(f"Arm greift {name} bei ({x:.2f}, {y:.2f}) m")
-        self.holding, self.arm = name, "holding"
-        self._pick_xy, self._grip_ok = (x, y), True
-        # Nach einem Fehlgriff: um die per Kamera gemessene Abweichung des Greifers korrigieren
-        corr = self._corr[1] if self._corr and self._corr[0] == name else (0.0, 0.0)
         if corr != (0.0, 0.0):
             log(f"Korrigiere um {corr[0] * 1000:+.0f} / {corr[1] * 1000:+.0f} mm (Kamera)")
-        # Was die Tischkamera vor dem Griff sah: daraus wird nach dem Griff gelernt (pick_ok)
-        dets = [d for d in self.table_dets if d["name"] == name]
-        self._attempt = (self.table_frame, max(dets, key=lambda d: d["conf"])) if dets else None
 
         def job(a):
-            self._grip_ok = a.pick(*pick_mm(x + corr[0], y + corr[1]),
+            self._grip_ok = a.pick(*target_mm,
                                    at_bottom=lambda: self._measure_grip(name, (x, y), corr))
             log(f"Greifer hält etwas: {'ja' if self._grip_ok else 'nein'}")
             if self._grip_ok:
@@ -386,6 +444,7 @@ class RealRobot:
                 else:
                     a.handover()
         self._arm_job(job, 2.5)
+        return True
 
     def _measure_grip(self, name, target, applied):
         """Greifer steht unten: Tischbild gegen das Bild vor dem Griff -> wo steht der Greifer wirklich?
@@ -416,15 +475,20 @@ class RealRobot:
         except Exception as e:
             log(f"Nachmessen fehlgeschlagen: {e}")
 
-    def grasp_problem(self, name):
-        """Vor dem Griff (nach tools()): kann der Greifer das Werkzeug dort packen? -> None, "skew", "wide"."""
+    def _check_detection(self, H, det):
         import vision
-        dets = [d for d in self.table_dets if d["name"] == name]
-        H = self._table[0].H if self._table else None
-        if not dets or H is None:
-            return None
-        d = max(dets, key=lambda d: d["conf"])
-        return vision.grasp_check(H, d["poly"], d["center"], d["angle"], **self.grasp_settings)
+        return vision.grasp_check(H, det["poly"], det["center"], det["angle"], **self.grasp_settings)
+
+    def grasp_problem(self, name):
+        """Griffprüfung am angelernten Greifpunkt der für den Auftrag gemessenen Kontur."""
+        with self._detect_lock:
+            picked = getattr(self, "_alignment_snapshot", {}).get(name)
+            if picked is not None:
+                return picked.problem
+            dets = [d for d in self.table_dets if d["name"] == name]
+            if not dets or not self._table or self._table[0].H is None:
+                return None
+            return self._check_detection(self._table[0].H, max(dets, key=lambda d: d["conf"]))
 
     def pick_ok(self):
         """Hat das Greifen geklappt? Greifer nicht ganz zu UND das Werkzeug liegt nicht mehr an seiner Stelle
@@ -524,6 +588,8 @@ class RealRobot:
         return x * k * 1000, y * k * 1000, min(max(cz + HAND_ABOVE, HAND_Z[0]), HAND_Z[1]) * 1000
 
     def arm_handover(self):
+        if self.arm == "blocked":
+            return
         log("Arm reicht rüber")
         self.arm = "handover"
 
@@ -567,20 +633,24 @@ class RealRobot:
             time.sleep(0.15)
 
     def arm_release(self):
+        if self.arm == "blocked":
+            return  # Unbestätigte Stellung nur durch das ausdrückliche Öffnen vor Ort auflösen.
         log("Greifer auf, Arm in Ruhepose")
         self.holding, self.arm = None, "home"
         self.manual_grip = False
         self._arm_job(lambda a: a.release(), 1.5)
 
     def _lock_empty_arm(self, *, recover=False):
-        if self.arm_dev is None:
-            raise ValueError("Kein RoArm angeschlossen.")
-        if not callable(getattr(self.arm_dev, "check_stationary", None)):
-            raise ValueError("Die Arbeitsraumprüfung des RoArm ist nicht verfügbar.")
-        if self.holding is not None or self.busy() or self.v or self.w or (self.arm == "blocked" and not recover):
-            raise ValueError("Arm oder Fahrbasis ist belegt.")
-        if not self._arm_lock.acquire(blocking=False):
-            raise ValueError("Der Arm führt gerade einen anderen Befehl aus.")
+        import calibration_web as cal
+        with cal.LOCK:
+            if self.arm_dev is None:
+                raise ValueError("Kein RoArm angeschlossen.")
+            if not callable(getattr(self.arm_dev, "check_stationary", None)):
+                raise ValueError("Die Arbeitsraumprüfung des RoArm ist nicht verfügbar.")
+            if self.holding is not None or self.busy() or self.v or self.w or (self.arm == "blocked" and not recover):
+                raise ValueError("Arm oder Fahrbasis ist belegt.")
+            if not self._arm_lock.acquire(blocking=False):
+                raise ValueError("Der Arm führt gerade einen anderen Befehl aus.")
 
     def operator_grip(self, closed):
         """Nur die Greiferbacke bewegen. Erfolg erfordert die Winkelrückmeldung des Arms."""
@@ -590,16 +660,16 @@ class RealRobot:
             self.arm_dev.check_stationary()
             try:
                 self.arm_dev.grip(closed, opening=roarm.GRIP_OPEN)
-            except OSError:
-                self.arm = "blocked"  # Übertragung kann nach dem Stellbefehl abgebrochen sein.
+            except OSError as exc:
+                self._arm_failed(exc)  # Übertragung kann nach dem Stellbefehl abgebrochen sein.
                 raise
             # Auch nach einer unbestätigten Schließung muss Loslassen wieder öffnen können.
             if closed:
                 self.manual_grip = True
             try:
                 fb = self.arm_dev.feedback() or {}
-            except OSError:
-                self.arm = "blocked"
+            except OSError as exc:
+                self._arm_failed(exc)
                 raise
             t = fb.get("t")
             if not isinstance(t, (int, float)) or not math.isfinite(t):
@@ -613,7 +683,7 @@ class RealRobot:
                 raise ValueError("Öffnen nicht bestätigt. Greiferposition prüfen.")
             self.manual_grip = closed
             if not closed and self.arm == "blocked":
-                self.arm = "home"
+                self.arm, self.arm_error = "home", None
             if closed and t < roarm.EMPTY_T:
                 return "Backen an Ort und Stelle geschlossen. Gegenstand oder Anschlag möglich."
             return "Greifer an Ort und Stelle geschlossen." if closed else "Greifer an Ort und Stelle geöffnet."
@@ -679,17 +749,23 @@ class RealRobot:
         def run():
             try:
                 with self._arm_lock:  # nie zwei Befehlsfolgen gleichzeitig am Arm (Hand folgen vs. loslassen)
-                    job(self.arm_dev)
+                    if self.arm != "blocked":
+                        job(self.arm_dev)
             except Exception as e:
                 self._arm_failed(e)
             finally:
                 self._busy_until = 0.0
-        threading.Thread(target=run, daemon=True).start()
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except RuntimeError as exc:
+            self._busy_until = 0.0
+            self._arm_failed(exc)
 
     def _arm_failed(self, error):
         # Eine mehrteilige Bewegung kann vor oder nach dem Schließen abgebrochen sein.
         # Erst ein ausdrücklich ausgelöstes Öffnen stellt wieder einen bekannten Greifzustand her.
         self.holding, self.arm, self._grip_ok = None, "blocked", False
+        self.manual_grip = True  # mögliche Last bleibt bis zum bestätigten Öffnen reserviert
         self.dropped = False
         self.arm_error = str(error)
         log(f"Armauftrag abgebrochen: {error}")
@@ -808,7 +884,11 @@ def armcal_action(robot, action, query):
     if action == "loose":
         arm.torque(False)
         ARMCAL["loose"] = True
-        return "Motoren locker. Greiferspitze auf Kreuz %d führen." % (len(ARMCAL["pairs"]) + 1)
+        position = getattr(arm, "teach_return_xyz", None)
+        message = "Motoren locker. Den Arm von Hand zum gewünschten Punkt führen."
+        if position is not None:
+            message += " Freigabeposition (X / Y / Z): " + " / ".join(f"{n:.1f}" for n in position) + " mm."
+        return message
     if action == "arm":
         p = arm.position()
         if not p:
@@ -850,7 +930,7 @@ def armcal_action(robot, action, query):
     if action == "reset":
         arm.torque(True)
         ARMCAL.update(pairs=[], arm=None, loose=False)
-        return "Abgebrochen, Motoren wieder fest."
+        return "Motoren wieder fest."
     return ""
 
 
@@ -993,10 +1073,17 @@ def armtest_run(robot, name):
         return "Kein Arm gefunden."
     if ARMTEST["running"]:
         return "Läuft schon."
-    pos = robot.tools().get(name)
-    if pos is None:
-        return f"{name} gerade nicht erkannt."
-    problem = robot.grasp_problem(name)
+    with robot._detect_lock:
+        observation = robot._observe_table()
+        if observation is None or observation[0].H is None:
+            return "Für den Greiftest die Tischkamera einmessen und ein aktuelles Bild aufnehmen."
+        v, _, dets = observation
+        candidates = [d for d in dets if d["name"] == name]
+        if not candidates:
+            return f"{name} gerade nicht erkannt."
+        det = max(candidates, key=lambda d: d["conf"])
+        pos = v.tools([det])[name]
+        problem = robot._check_detection(v.H, det)
     if problem:
         return f"{name}: " + ("zu breit für die eingestellte Öffnung." if problem == "wide"
                                else "außerhalb der eingestellten Schräglage.")
@@ -1018,7 +1105,11 @@ def armtest_run(robot, name):
             robot._arm_failed(e)
         finally:
             ARMTEST["running"] = False
-    threading.Thread(target=run, daemon=True).start()
+    try:
+        threading.Thread(target=run, daemon=True).start()
+    except RuntimeError:
+        ARMTEST["running"] = False
+        raise
     return f"Greife {name} bei x {x:.0f}, y {y:.0f} mm …"
 
 
@@ -1053,14 +1144,16 @@ def calibration_state(record, revision, size):
 
 def apply_calibration(robot, record):
     import vision
-    from calibration_web import write_record
+    from calibration_web import grasp_settings, write_record
     with robot._detect_lock, robot._table_lock:
         write_record(vision.CALIB, record)
         if robot._table is not None:
             robot._table[0].reload_calib()
         load_table_height()
+        robot.grasp_settings = grasp_settings(record)
         robot.table_dets, robot.table_frame = [], None
         robot._tools_cache = robot._corr = robot._attempt = None
+        robot._alignment_snapshot = {}
 
 
 def calibration_status(robot):
@@ -1071,10 +1164,11 @@ def calibration_status(robot):
             "tools": sorted({d["name"] for d in robot.table_dets if d["name"] in TOOLS})}
 
 
-def check_calibration_idle(robot, allow_blocked=False):
+def check_calibration_idle(robot, allow_blocked=False, workspace_edit=False):
     from calibration_web import CalibrationConflict
     if (ARMCAL.get("auto") or ARMCAL.get("teach_running") or ARMTEST["running"] or robot._arm_lock.locked()
-            or time.monotonic() < robot._busy_until or robot.holding is not None or getattr(robot, "manual_grip", False)
+            or time.monotonic() < robot._busy_until or robot.holding is not None
+            or (getattr(robot, "manual_grip", False) and not (workspace_edit and robot.arm == "blocked"))
             or (robot.arm != "home" and not (allow_blocked and robot.arm == "blocked"))):
         raise CalibrationConflict("Der Arm ist beschäftigt. Einmessung nach dem Auftrag fortsetzen.")
 
@@ -1099,14 +1193,19 @@ def workspace_api(robot, payload):
         geometry = Workspace.from_record(updated)
         limits = cal.grasp_settings(updated)
         updated.update(arm_workspace=geometry.as_dict(), grasp_settings=limits)
-        check_calibration_idle(robot, allow_blocked=True)
+        # Konfiguration auch nach einem unbestätigten Griff korrigieren können.
+        # Sie schickt keinen Stellbefehl und hebt die Sperre am Arm nicht auf.
+        check_calibration_idle(robot, allow_blocked=True, workspace_edit=True)
         if not robot._arm_lock.acquire(blocking=False):
             raise cal.CalibrationConflict("Arbeitsraum nach Ende der Bewegung speichern.")
         try:
             cal.write_record(vision.CALIB, updated)
             if robot.arm_dev is not None:
                 robot.arm_dev.set_workspace(geometry)
-            robot.grasp_settings = limits
+            with robot._detect_lock:
+                robot.grasp_settings = limits
+                robot._alignment_snapshot = {}
+                robot._tools_cache = robot._corr = robot._attempt = None
         finally:
             robot._arm_lock.release()
         return cal.workspace_state(updated)
@@ -1146,7 +1245,12 @@ def move_teach_point(robot, point):
         finally:
             ARMCAL["teach_running"] = False
             robot._arm_lock.release()
-    threading.Thread(target=run, daemon=True).start()
+    try:
+        threading.Thread(target=run, daemon=True).start()
+    except RuntimeError:
+        ARMCAL["teach_running"] = False
+        robot._arm_lock.release()
+        raise
 
 
 def calibration_api(robot, path, payload=None):
@@ -1288,6 +1392,8 @@ def teach_save(robot, form):
         counts = table.save_refs(items, embed=finder.embed)
         gcounts = table.save_grasps(grasps, embed=finder.embed) if grasps else {}
         finder.reload()
+        robot._alignment_snapshot = {}
+        robot._tools_cache = None
     msg = f"Gespeichert: {len(items)} Vorlagen. Bestand: " + ", ".join(
         f"{'kein Werkzeug' if n == table.NONE else n} {c}x" for n, c in counts.items())
     if grasps:
@@ -1383,7 +1489,8 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, *, host="
                 payload = None
                 if post:
                     size = int(self.headers.get("Content-Length", "0"))
-                    if not 0 < size <= 65536:
+                    limit = 1024 * 1024 if path == "/armcal/workspace" else 65536
+                    if not 0 < size <= limit:
                         raise ValueError("Größe des Kalibrierentwurfs ungültig.")
                     payload = json.loads(self.rfile.read(size))
                     if not isinstance(payload, dict):

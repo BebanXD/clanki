@@ -16,6 +16,7 @@ import time
 import cv2
 import numpy as np
 
+from alignment import ToolPose
 from robot import TOOLS
 from table_calibration import TABLE_MARKS, TableCalibration, draft_from_record, record_from_draft
 
@@ -26,6 +27,8 @@ PERSON_PROMPT = "person"  # YOLOE-Rückfall ohne Hailo (Laptop/PC)
 HAILO_HEF = "/usr/share/hailo-models/yolov8s_h8.hef"  # Pi 5 + AI HAT+ (Hailo-8), aus Paket hailo-models
 CAM_HFOV = math.radians(70)  # Kalibrierknopf: horizontales Sichtfeld der Vorderkamera
 PERSON_K = 1.0  # Kalibrierknopf: Personen-Boxhöhe (Anteil Bildhöhe) × Abstand in m; grob, LiDAR ist genauer
+
+MIN_AXIS_RATIO = 1.2  # Kalibrierknopf: Mindestverhältnis Länge/Breite für die Ausrichtung
 
 POSE_HEF = "/usr/share/hailo-models/yolov8s_pose_h8.hef"  # Person + 17 Körperpunkte (Handgelenke!) auf dem Hailo
 KPT_CONF = 0.5  # Kalibrierknopf: Körperpunkt gilt als gesehen
@@ -211,13 +214,20 @@ class Vision:
 
     def tools(self, dets):
         """Tischkamera: name -> (x, y) in Arm-Koordinaten (bestes Exemplar je Werkzeug)."""
-        best = {}
-        for d in sorted(dets, key=lambda d: d["conf"]):
-            if d["name"] not in ("person", "unknown"):
-                best[d["name"]] = d["center"]
         if self.H is None:
             return {}
-        return {n: to_table(self.H, c) for n, c in best.items()}
+        return {n: to_table(self.H, d["center"]) for n, d in _best_tools(dets).items()}
+
+    def tool_poses(self, dets) -> dict[str, ToolPose]:
+        """Tischlage mit messbarer Längsachse je Werkzeug (m, rad ab Arm-x, links positiv)."""
+        if self.H is None:
+            return {}
+        poses = {}
+        for name, det in _best_tools(dets).items():
+            pose = table_pose(self.H, det)
+            if pose is not None:
+                poses[name] = pose
+        return poses
 
     @staticmethod
     def person(dets, shape, dist=None):
@@ -228,6 +238,36 @@ class Vision:
 
 # --- Geometrie (ohne Modell testbar) ---
 GRASP_THICK = 0.8  # Kalibrierknopf: Greifpunkt-Kandidaten = Stellen mit mind. so viel der maximalen Dicke
+
+
+def _best_tools(dets):
+    """Bestes Exemplar je Werkzeug im selben Bild, bei Gleichstand wie beim Greiftest das erste."""
+    best = {}
+    for d in dets:
+        name = d["name"]
+        if name not in ("person", "unknown") and (name not in best or d["conf"] > best[name]["conf"]):
+            best[name] = d
+    return best
+
+
+def table_pose(H, det):
+    """Kontur aus dem entzerrten Bild auf den Tisch projizieren, dort Achse und Maße bestimmen."""
+    poly = det.get("poly")
+    if poly is None or len(poly) < 3:
+        return None
+    contour = np.asarray(poly, dtype=np.float32).reshape(-1, 1, 2)
+    if not np.isfinite(contour).all() or cv2.contourArea(contour) == 0:
+        return None
+    metric = cv2.perspectiveTransform(contour, H)
+    if not np.isfinite(metric).all() or cv2.contourArea(metric) == 0:
+        return None
+    center, (length, width), angle_deg = cv2.minAreaRect(metric)
+    if length < width:
+        length, width = width, length
+        angle_deg += 90
+    if width <= 0 or length < MIN_AXIS_RATIO * width:
+        return None
+    return ToolPose(*center, math.radians(angle_deg) % math.pi, length, width, to_table(H, det["center"]))
 
 
 def grasp(poly, at=None):

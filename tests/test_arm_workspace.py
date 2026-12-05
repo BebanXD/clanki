@@ -160,6 +160,12 @@ class DriverTests(unittest.TestCase):
                 self.arm.move(270, 20, 69, exact=True)
         self.assertEqual(self.motion(), [])
 
+    def test_exact_jog_preserves_the_measured_jaw_angle_after_teaching(self):
+        self.arm.s.t = 2.45
+        self.arm.move(250, 10, 225, exact=True)
+        self.assertEqual([cmd["t"] for cmd in self.motion()], [2.45])
+        self.assertEqual(self.arm.t, 2.45)
+
 
 if __name__ == "__main__":
     unittest.main()

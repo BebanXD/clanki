@@ -16,6 +16,8 @@ from elevenlabs.conversational_ai.conversation import ClientTools, Conversation,
 from elevenlabs.conversational_ai.default_audio_interface import DefaultAudioInterface
 from openwakeword.model import Model
 
+from alignment import DEFAULT_TOLERANCE_DEG
+
 # "hey clanki" (selbst trainiert, siehe docs/entscheidungen.md); "hey jarvis" nur als Rückfall
 _OWN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models/hey_clanki.onnx")
 WAKEWORD = os.environ.get("CLANKI_WAKEWORD") or (_OWN if os.path.exists(_OWN) else os.path.join(
@@ -101,7 +103,9 @@ class Voice:
     def _tools(self):
         b = self.brain
         t = ClientTools()
-        t.register("bring_tool", lambda p: b.bring(p.get("tool", "")))
+        t.register("bring_tool", lambda p: b.bring(p.get("tool", ""), p.get("tolerance_deg", DEFAULT_TOLERANCE_DEG)))
+        t.register("check_tool", lambda p: b.check_tool(p.get("tool", ""), p.get("tolerance_deg", DEFAULT_TOLERANCE_DEG)))
+        t.register("align_all", lambda p: b.align_all(p.get("tolerance_deg", DEFAULT_TOLERANCE_DEG)))
         t.register("come_here", lambda p: b.come())
         t.register("set_table", lambda p: b.set_table(p.get("level", "")))
         t.register("release", lambda p: b.release())
@@ -196,6 +200,7 @@ class Voice:
 if __name__ == "__main__":
     # Selbsttest ohne ElevenLabs: Tool-Handler landen bei der Ablaufsteuerung.
     from types import SimpleNamespace
+    from unittest.mock import Mock
 
     from brain import Brain
     from robot import FakeRobot
@@ -209,6 +214,14 @@ if __name__ == "__main__":
     assert "ratchet" in call("what_do_you_see")
     for name in ("come_here", "release", "stop"):
         call(name)
+    dispatch = Mock(spec=Brain)
+    handlers = Voice._tools(SimpleNamespace(brain=dispatch)).tools
+    handlers["align_all"][0]({})
+    dispatch.align_all.assert_called_once_with(DEFAULT_TOLERANCE_DEG)
+    handlers["check_tool"][0]({"tool": "wrench", "tolerance_deg": 5.5})
+    dispatch.check_tool.assert_called_once_with("wrench", 5.5)
+    handlers["bring_tool"][0]({"tool": "pliers", "tolerance_deg": 0})
+    dispatch.bring.assert_called_once_with("pliers", 0)
     ended = []
     v = SimpleNamespace(brain=brain, log=lambda t: None, conv=SimpleNamespace(end_session=lambda: ended.append(1)))
     Voice._heard(v, "Stopp, sofort!")

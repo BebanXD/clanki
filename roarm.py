@@ -124,6 +124,12 @@ class RoArm:
             self._workspace = workspace
 
     @property
+    def teach_return_xyz(self):
+        """Bestätigte Halteposition vor der Handführung, in Arm-mm."""
+        with self._io_lock:
+            return self._return_pose[0] if self._manual and self._return_pose is not None else None
+
+    @property
     def feedback_age_s(self):
         with self._io_lock:
             return math.inf if self._feedback_stamp is None else time.monotonic() - self._feedback_stamp
@@ -281,9 +287,14 @@ class RoArm:
                 if exact:
                     raise MotionDenied("Auf Firmware-Auflösung gerundetes Ziel unterschreitet die Tischgrenze.")
                 goal = (*goal[:2], math.ceil(Z_FLOOR * 10) / 10)
-            if exact and not self._workspace.zones:
-                self._start_pose(goal)
-            self.send(T=104, x=goal[0], y=goal[1], z=goal[2], t=self.t, spd=spd)
+            jaw = self.t
+            if exact:
+                # Beim Einlernen nur XYZ ändern, auch nach Handführung oder Neustart.
+                _, feedback = self._start_pose(goal)
+                jaw = feedback.get("t")
+                self._validate_jaw(jaw)
+            self.send(T=104, x=goal[0], y=goal[1], z=goal[2], t=jaw, spd=spd)
+            self.t = jaw
             if not wait:
                 return True
             measured = self.wait()

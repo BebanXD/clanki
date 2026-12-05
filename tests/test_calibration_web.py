@@ -57,7 +57,11 @@ class CalibrationWebTests(unittest.TestCase):
     def request(self, path, body=None):
         data = None if body is None else json.dumps(body).encode()
         request = Request(self.base + path, data=data, headers={"Content-Type": "application/json"})
-        return self.opener.open(request, timeout=5)
+        try:
+            return self.opener.open(request, timeout=5)
+        except HTTPError as err:
+            self.addCleanup(err.close)
+            raise
 
     def api(self, path, body=None):
         with self.request(path, body) as response:
@@ -141,6 +145,15 @@ class CalibrationWebTests(unittest.TestCase):
         self.assertEqual(err.exception.code, 400)
         self.assertFalse(self.path.exists())
 
+    def test_workspace_accepts_all_advertised_zones_and_teach_points(self):
+        state = self.api("/armcal/workspace")
+        points = [[i / 10, i / 20, i / 30] for i in range(256)]
+        state["arm_workspace"]["zones"] = [
+            {"name": f"Zone {i}", "points_mm": points} for i in range(32)]
+        saved = self.api("/armcal/workspace", state)
+        self.assertEqual(self.api("/armcal/workspace"), saved)
+        self.assertEqual(saved["arm_workspace"]["zones"], state["arm_workspace"]["zones"])
+
     def test_grasp_limits_apply_at_the_measured_grasp_point(self):
         v = self.robot._table[0]
         v.H = np.diag([.001, .001, 1.])
@@ -152,6 +165,22 @@ class CalibrationWebTests(unittest.TestCase):
         self.assertEqual(self.robot.grasp_problem("pliers"), "wide")
         self.robot.grasp_settings["max_skew_deg"] = 5
         self.assertEqual(self.robot.grasp_problem("pliers"), "skew")
+
+    def test_changing_grasp_limits_revokes_an_existing_camera_pick(self):
+        state = self.api("/armcal/workspace")
+        self.robot.grasp_settings = state["grasp_settings"]
+        v = self.robot._table[0]
+        v.H = np.diag([.001, .001, 1.])
+        det = {"name": "pliers", "center": (250, 0), "angle": 0., "conf": 1.,
+               "poly": np.float32([[200, -15], [300, -15], [300, 15], [200, 15]])}
+        with patch.object(v, "detect", return_value=[det]):
+            pose = self.robot.tool_poses()["pliers"]
+            self.assertIsNone(self.robot.grasp_problem("pliers"))
+            state["grasp_settings"]["max_opening_mm"] = 20
+            self.api("/armcal/workspace", state)
+            self.assertFalse(self.robot.arm_pick("pliers", *pose.grasp_xy))
+            self.robot.tool_poses()
+            self.assertEqual(self.robot.grasp_problem("pliers"), "wide")
 
 
 if __name__ == "__main__":

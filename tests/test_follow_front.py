@@ -1,3 +1,4 @@
+import math
 import unittest
 from unittest.mock import Mock, patch
 
@@ -18,6 +19,7 @@ class FrontCameraFollowTest(unittest.TestCase):
         self.robot.drive = Mock()
         self.robot.scan = lambda: [(angle / 10, 5.0) for angle in range(-30, 31)]
         self.robot.route = lambda bearing, dist: bearing
+        self.robot.pose = lambda: (0.0, 0.0, 0.0)
         self.brain = Brain(self.robot, say=lambda text: None)
         self.frame = np.full((330, 380, 3), 38, np.uint8)
         self.left = {"name": "person", "box": [35, 18, 175, 215]}
@@ -89,21 +91,120 @@ class FrontCameraFollowTest(unittest.TestCase):
 
     @patch("real_robot.time.monotonic", return_value=10)
     def test_follow_uses_the_visible_head_side_when_the_body_box_is_centered(self, clock):
-        command(self.brain, "follow")
-        self.brain.tick(0)
         frame = np.full((330, 380, 3), 38, np.uint8)
-        frame[21:48, 284:327] = 220
         points = np.zeros((17, 3))
         points[:5] = [(305, 62, .9), (297, 58, .9), (313, 58, .9), (289, 62, .8), (321, 62, .8)]
         person = {"name": "person", "box": [45, 18, 335, 310], "kpts": points}
+        for appearance, color in (("white_cap", (220, 220, 220)), ("red_hair", (45, 93, 164))):
+            with self.subTest(appearance=appearance):
+                command(self.brain, f"follow {appearance}")
+                self.brain.tick(0)
+                frame[21:48, 284:327] = color
+                self.robot._update_front(frame, [person], None, clock.return_value)
+                self.brain.tick(0.05)
+                self.assertIs(self.robot.front_person, person)
+                self.assertLess(self.robot.follow_image_offset(), -.5)
+                self.assertEqual(self.brain.cmd[0], 0)
+                self.assertLess(self.brain.cmd[1], 0)
+                clock.return_value += PERSON_STALE + .1
+                self.assertIsNone(self.robot.follow_image_offset())
+
+    @patch("real_robot.time.monotonic", return_value=10)
+    def test_order_refuses_a_person_across_the_frame_even_if_clothing_matches(self, clock):
+        self.robot.set_follow_appearance("person", lock_target=True)
+        self.robot._update_front(self.frame, [self.left], None, 10)
+        self.assertIsNotNone(self.robot.follow_person())
+        self.robot._update_front(self.frame, [], None, 10.1)
+        self.assertTrue(self.robot.follow_search_ready())
+        self.robot._update_front(self.frame, [self.right], None, 10.2)
+        self.assertTrue(self.robot.follow_ambiguous())
+        self.assertIsNone(self.robot.follow_person())
+        # Auch eine weitere Aufnahme darf die Mehrdeutigkeit vor dem nächsten Regeltakt nicht löschen.
+        self.robot._update_front(self.frame, [self.left], None, 10.3)
+        self.assertIsNone(self.robot.follow_person())
+
+    @patch("real_robot.time.monotonic", return_value=10)
+    def test_disjoint_lookalike_within_handover_distance(self, clock):
+        frame = np.full((240, 320, 3), 54, np.uint8)
+        self.robot.scan = lambda: [(angle / 10, .70) for angle in range(-30, 31)]
+        for box_a, box_b in (([94, 1, 136, 239], [184, 1, 226, 239]),
+                             ([15, 20, 65, 215], [105, 20, 155, 215])):
+            with self.subTest(replacement=box_b):
+                self.robot.set_follow_appearance("person", lock_target=True)
+                self.robot._update_front(frame, [{"name": "person", "box": box_a}], None, clock.return_value)
+                self.assertTrue(self.robot._recipient_ready(self.robot._follow_mode))
+                clock.return_value += .2
+                self.robot._update_front(frame, [], None, clock.return_value)
+                clock.return_value += .2
+                self.robot._update_front(frame, [{"name": "person", "box": box_b}], None, clock.return_value)
+                self.assertTrue(self.robot.follow_ambiguous())
+                self.assertFalse(self.robot._recipient_ready(self.robot._follow_mode))
+
+    @patch("real_robot.time.monotonic", return_value=10)
+    def test_expired_lidar_blocks_handover_even_while_camera_frame_is_fresh(self, clock):
+        frame = np.full((240, 320, 3), 54, np.uint8)
+        person = {"name": "person", "box": [100, 0, 180, 238]}
+        self.robot.scan = lambda: [(angle / 10, .7) for angle in range(-30, 31)]
+        self.robot.set_follow_appearance("person", lock_target=True)
         self.robot._update_front(frame, [person], None, 10)
-        self.brain.tick(0.05)
-        self.assertIs(self.robot.front_person, person)
-        self.assertLess(self.robot.follow_image_offset(), -.5)
-        self.assertEqual(self.brain.cmd[0], 0)
-        self.assertLess(self.brain.cmd[1], 0)
-        clock.return_value += PERSON_STALE + .1
-        self.assertIsNone(self.robot.follow_image_offset())
+        self.assertTrue(self.robot._recipient_ready(self.robot._follow_mode))
+        self.robot.scan = lambda: [(angle / 10, 0) for angle in range(-30, 31)]
+        self.assertFalse(self.robot._recipient_ready(self.robot._follow_mode))
+        clock.return_value += .4
+        self.robot._update_front(frame, [person], None, clock.return_value)
+        self.assertFalse(self.robot._recipient_ready(self.robot._follow_mode))
+
+    @patch("real_robot.time.monotonic", return_value=10)
+    def test_order_accepts_matching_person_after_turn_but_rejects_different_shirt(self, clock):
+        self.robot.set_follow_appearance("person", lock_target=True)
+        first = {"name": "person", "box": [200, 30, 320, 190]}
+        centered = {"name": "person", "box": [130, 30, 250, 190]}
+        shirt = (180, 90, 50)
+        self.frame[78:112, 238:282] = shirt
+        self.robot._update_front(self.frame, [first], None, 10)
+        self.robot._update_front(self.frame, [], None, 10.1)
+        # Kamera dreht nach rechts. Dieselbe Person steht jetzt mittig im Bild.
+        self.robot.pose = lambda: (0.0, 0.0, -math.radians(13))
+        self.frame[:] = 38
+        self.frame[78:112, 168:212] = shirt
+        clock.return_value += 3.2
+        self.robot._update_front(self.frame, [centered], None, clock.return_value)
+        self.assertIsNotNone(self.robot.follow_person())
+        self.frame[78:112, 168:212] = (20, 200, 210)
+        self.robot._update_front(self.frame, [centered], None, clock.return_value)
+        self.assertTrue(self.robot.follow_ambiguous())
+        self.assertIsNone(self.robot.follow_person())
+
+    @patch("real_robot.time.monotonic", return_value=10)
+    def test_order_requires_one_person_matching_the_filter_and_rechecks_before_handover(self, clock):
+        self.robot.set_follow_appearance("person", lock_target=True)
+        self.robot._update_front(self.frame, [self.left, self.right], None, 10)
+        self.assertTrue(self.robot.follow_ambiguous())
+        self.robot.set_follow_appearance("white_cap", lock_target=True)
+        self.robot.scan = lambda: [(angle / 10, .7) for angle in range(-30, 31)]
+        close = dict(self.right, box=[200, 30, 320, 330])
+        self.frame[33:64, 234:286] = 220
+        self.robot._update_front(self.frame, [self.left, close], None, 10)
+        self.assertIs(self.robot.front_person, close)
+        self.robot._arm_job = Mock()
+        self.robot.arm_dev = Mock()
+        self.robot.holding, self.robot.arm = "pliers", "holding"
+        self.robot.arm_handover()
+        self.robot._arm_job.assert_called_once()
+        deferred_move = self.robot._arm_job.call_args.args[0]
+        self.robot.arm_release(require_recipient=True)
+        deferred_release = self.robot._arm_job.call_args.args[0]
+        self.assertIsNot(deferred_move, deferred_release)
+        self.robot._update_front(self.frame, [], None, 10)
+        self.robot.hand_target = lambda: (250, 10, 100)
+        arm = Mock()
+        deferred_move(arm)
+        deferred_release(arm)
+        arm.move.assert_not_called()
+        arm.handover.assert_not_called()
+        arm.release.assert_not_called()
+        self.assertEqual(self.robot.holding, "pliers")
+        self.assertEqual(self.robot.arm, "holding")
 
 
 class CapContinuityTest(unittest.TestCase):

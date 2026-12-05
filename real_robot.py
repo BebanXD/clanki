@@ -11,9 +11,12 @@ import socket
 import sys
 import threading
 import time
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
-from robot import TABLE_LEVELS, TOOLS
+from robot import TABLE_LEVELS, TOOLS, valid_scan
+
+if TYPE_CHECKING:
+    from vision import PersonTrack, WhiteCapTracker
 
 # Kalibrierknopf: welche Kamera wo steckt; pi0/pi1 = Flachbandkabel, 0/1/… = USB (/dev/videoN)
 FRONT_CAM = os.environ.get("CLANKI_FRONT_CAM", "pi0")
@@ -136,7 +139,16 @@ def log(text):
     print(f"[robot] {text}", file=sys.stderr, flush=True)
 
 
+class FollowSelection(NamedTuple):
+    appearance: str | None
+    since: float
+    cap: "WhiteCapTracker | None"
+    track: "PersonTrack | None"
+    lock_target: bool
+
+
 class FollowFrame(NamedTuple):
+    selection: FollowSelection
     stamp: float
     target: tuple[float, float] | None
     ambiguous: bool
@@ -169,7 +181,7 @@ class RealRobot:
         self.v = self.w = 0.0
         self._busy_until = 0.0
         self._person, self._person_stamp = None, 0.0
-        self._follow_mode = (None, 0.0, None)  # Merkmal, Auftragsbeginn, Kappenverfolgung
+        self._follow_mode = FollowSelection(None, 0.0, None, None, False)
         self._follow_frame = None
         self._track = None  # (winkel, distanz) zuletzt, für die LiDAR-Verfolgung aus der Nähe
         self._hand = None  # ((x, y) Pixel, (h, w) Bild, zeitpunkt) der ausgestreckten Hand (Vorderkamera)
@@ -198,15 +210,16 @@ class RealRobot:
     def scan(self):
         return self.lidar.scan()
 
-    def set_follow_appearance(self, appearance):
-        from vision import WhiteCapTracker
-        self._follow_mode = (appearance, time.monotonic(), WhiteCapTracker() if appearance == "white_cap" else None)
+    def set_follow_appearance(self, appearance, *, lock_target=False):
+        from vision import PersonTrack, WhiteCapTracker
+        cap = WhiteCapTracker() if appearance == "white_cap" else None
+        track = PersonTrack() if lock_target or appearance == "person" else None
+        self._follow_mode = FollowSelection(appearance, time.monotonic(), cap, track, lock_target)
         self._follow_frame = self._person = self._track = self._hand = None
 
     def _current_follow_frame(self):
-        appearance, since, _ = self._follow_mode
         frame = self._follow_frame
-        if appearance and frame and since <= frame.stamp and time.monotonic() - frame.stamp <= PERSON_STALE:
+        if frame and frame.selection is self._follow_mode and time.monotonic() - frame.stamp <= PERSON_STALE:
             return frame
         return None
 
@@ -220,12 +233,16 @@ class RealRobot:
         frame = self._current_follow_frame()
         return frame is not None and frame.target is None and not frame.ambiguous
 
+    def follow_ambiguous(self):
+        frame = self._current_follow_frame()
+        return frame is not None and frame.ambiguous
+
     def follow_image_offset(self):
         frame = self._current_follow_frame()
         return frame.image_offset if frame else None
 
     def person(self):
-        if self._follow_mode[0] is not None:
+        if self._follow_mode.appearance is not None:
             return self.follow_person()
         age = time.monotonic() - self._person_stamp
         if self._person is not None and age <= PERSON_STALE:
@@ -337,7 +354,7 @@ class RealRobot:
             self._front_t = time.monotonic()
             frame, stamp = grab()
             try:
-                confidence = vision.CAP_PERSON_CONF if self._follow_mode[0] == "white_cap" else vision.PERSON_CONF
+                confidence = vision.CAP_PERSON_CONF if self._follow_mode.appearance == "white_cap" else vision.PERSON_CONF
                 dets = v.detect(frame, person_conf=confidence)
             except Exception as e:  # Hailo kann bei PCIe-Aussetzern hängen: neu verbinden statt still sterben
                 self._follow_frame = None
@@ -352,37 +369,55 @@ class RealRobot:
 
     def _update_front(self, frame, dets, v, stamp):
         import vision
-        appearance, since, cap_tracker = self._follow_mode
-        if stamp < since:  # Auftrag gewechselt, während die Kamera noch am alten Bild gearbeitet hat
+        mode = self._follow_mode
+        if stamp < mode.since:  # Auftrag gewechselt, während die Kamera noch am alten Bild gearbeitet hat
             return
         scan = self.scan()
-        if appearance is None:
+        if mode.appearance and not valid_scan(scan):
+            self._follow_frame = self.front_person = self._hand = None
+            self.front_view = (frame, dets, v)
+            if mode.track:
+                mode.track.missing = True
+            return
+        if mode.appearance is None:
             chosen = vision.choose_person(dets, frame.shape, lambda q: fuse(
                 q[0] + math.radians(FRONT_OFFSET), q[1], scan, cut=q[2]))
             if chosen:
                 self._person, self._person_stamp = chosen[1], time.monotonic()
         else:
-            if cap_tracker is not None:
-                detection, ambiguous = cap_tracker.choose(frame, dets, stamp)
+            if mode.cap is not None:
+                detection, ambiguous = mode.cap.choose(frame, dets, stamp)
             else:
                 from follow_appearance import matches_appearance
-                matches = [d for d in dets if d["name"] == "person" and matches_appearance(frame, d, appearance)]
-                detection = matches[0] if len(matches) == 1 else None
-                ambiguous = len(matches) > 1
+                matches = [d for d in dets if d["name"] == "person" and
+                           (mode.appearance == "person" or matches_appearance(frame, d, mode.appearance))]
+                detection, ambiguous = vision.distinct_person(matches)
             chosen = (detection, vision.person_of(detection, frame.shape)) if detection is not None else None
             target = None
             if chosen:
                 bearing, cam_dist, cut = chosen[1]
                 bearing += math.radians(FRONT_OFFSET)
                 target = bearing, fuse(bearing, cam_dist, scan, cut=cut)
-            offset = vision.cap_image_offset(detection, frame.shape[1]) if chosen and cap_tracker is not None else None
-            self._follow_frame = FollowFrame(stamp, target, ambiguous, offset)
+                if mode.track and not mode.track.accepts(frame, detection, target, self.pose(), stamp):
+                    ambiguous = True
+            if mode.track and (not chosen or ambiguous):
+                mode.track.missing = True
+            if mode.lock_target:
+                # Auch ein einzelnes mehrdeutiges Kamerabild zwischen zwei Regeltakten beendet die Zuordnung.
+                mode.track.ambiguous |= ambiguous
+                ambiguous = mode.track.ambiguous
+            if ambiguous:
+                chosen = target = None
+            offset = vision.head_image_offset(detection, frame.shape[1]) if chosen else None
+            self._follow_frame = FollowFrame(mode, stamp, target, ambiguous, offset)
         self.front_person = chosen[0] if chosen else None
         dets = [d for d in dets if d["name"] != "person" or d is self.front_person]
         self.front_view = (frame, dets, v)
         hd = vision.main_hand(dets, self.front_person)
         if hd:
             self._hand = (hd, frame.shape[:2], stamp)
+        elif mode.lock_target:
+            self._hand = None
 
     # --- Aktoren (Platzhalter) ---
     # ponytail: Fahrbasis, Tisch und RoArm-M2 fehlen noch; hier deren Ansteuerung einsetzen
@@ -413,12 +448,13 @@ class RealRobot:
         # Was die Tischkamera vor dem Griff sah: daraus wird nach dem Griff gelernt (pick_ok)
         dets = [d for d in self.table_dets if d["name"] == name]
         self._attempt = (self.table_frame, max(dets, key=lambda d: d["conf"])) if dets else None
+        mode = self._follow_mode
 
         def job(a):
             self._grip_ok = a.pick(*pick_mm(x + corr[0], y + corr[1]),
                                    at_bottom=lambda: self._measure_grip(name, (x, y), corr))
             log(f"Greifer hält etwas: {'ja' if self._grip_ok else 'nein'}")
-            if self._grip_ok:
+            if self._grip_ok and not mode.lock_target:
                 # aus dem Kamerabild und gleich dahin, wo übergeben wird: zur Hand, wenn sie schon zu sehen ist
                 import roarm
                 t = self.hand_target()
@@ -559,15 +595,30 @@ class RealRobot:
         k = min(max(r, REACH[0]), REACH[1]) / r if r else 0
         return x * k * 1000, y * k * 1000, min(max(cz + HAND_ABOVE, HAND_Z[0]), HAND_Z[1]) * 1000
 
+    def _recipient_ready(self, selection):
+        from brain import ARRIVE_AT
+        target = self.follow_person()
+        return (selection is self._follow_mode and target is not None and 0 < target[1] <= ARRIVE_AT
+                and valid_scan(self.scan()))
+
     def arm_handover(self):
+        selection = self._follow_mode
+        if selection.lock_target and not self._recipient_ready(selection):
+            return
         log("Arm reicht rüber")
-        self.arm = "handover"
+        if not self.arm_dev:
+            self.arm = "handover"
 
         def job(a):
             end = time.monotonic() + HAND_WAIT
             while (t := self.hand_target()) is None and time.monotonic() < end:
+                if selection.lock_target and not self._recipient_ready(selection):
+                    return
                 time.sleep(0.1)  # kurz auf eine ausgestreckte Hand warten
             here = a.position()
+            if selection.lock_target and not self._recipient_ready(selection):
+                return
+            self.arm = "handover"
             if t and here and math.dist(t, here) <= HAND_FOLLOW_MM:
                 pass  # steht schon an der Hand (direkt nach dem Greifen hingefahren)
             elif t:
@@ -576,32 +627,47 @@ class RealRobot:
             else:
                 log("Keine Hand gesehen: Standard-Übergabepose")
                 a.handover()
-            threading.Thread(target=self._follow_hand, args=(t,), daemon=True).start()
+            threading.Thread(target=self._follow_hand, args=(t, selection if selection.lock_target else None),
+                             daemon=True).start()
         import roarm
         self._arm_job(job, 1.5)
 
-    def _follow_hand(self, last):
+    def _follow_hand(self, last, selection=None):
         """Solange übergeben wird: der Hand laufend folgen (Werkzeug über der Handfläche halten).
         Endet, sobald losgelassen wird (arm_release setzt arm um; der Arm-Lock lässt die laufende Fahrt fertig)."""
         import roarm
         smooth = last
         while self.arm == "handover" and self.arm_dev:
+            if selection is not None and not self._recipient_ready(selection):
+                break
             t = self.hand_target()
             if t:  # glätten: Erkennungs-Zittern soll den Arm nicht jedes Mal ruckeln lassen
                 smooth = t if smooth is None else tuple(HAND_SMOOTH * a + (1 - HAND_SMOOTH) * b for a, b in zip(t, smooth))
                 t = smooth
             if t and (last is None or math.dist(t, last) > HAND_FOLLOW_MM):
                 with self._arm_lock:
-                    if self.arm != "handover":
+                    if self.arm != "handover" or (selection is not None and not self._recipient_ready(selection)):
                         break
                     self.arm_dev.move(*t, spd=roarm.SPEED_CARRY)
                 last = t
             time.sleep(0.15)
 
-    def arm_release(self):
-        log("Greifer auf, Arm in Ruhepose")
-        self.holding, self.arm = None, "home"
-        self._arm_job(lambda a: a.release(), 1.5)
+    def arm_release(self, *, require_recipient=False):
+        selection = self._follow_mode if require_recipient else None
+        if require_recipient and (not selection.lock_target or not self._recipient_ready(selection)):
+            return
+
+        def release(a):
+            # Der Arm kann noch eine Bewegung abschließen, während der Auftrag abgebrochen wird.
+            if selection is not None and not self._recipient_ready(selection):
+                return
+            self.holding, self.arm = None, "home"
+            log("Greifer auf, Arm in Ruhepose")
+            a.release()
+
+        if not self.arm_dev or not require_recipient:
+            self.holding, self.arm = None, "home"
+        self._arm_job(release, 1.5)
 
     def _arm_job(self, job, fake_seconds):
         """Echter Arm: Bewegung im Hintergrund, busy() bis fertig. Ohne Arm: so tun als ob."""
@@ -1074,9 +1140,25 @@ PAGE = html("Stream", """<div class=cams>
 <small class=hint>25 s in 1,5–3 m Abstand quer vor dem Roboter gehen, sonst niemand im Bild</small></div>""", here="/")
 
 
-def drive_page():
+def drive_page(settings=None):
     """Handsteuerung: Steuerkreuz (gedrückt halten = fahren, loslassen = stehen) + Aufträge per Knopf."""
+    from brain import FOLLOW_LIMITS
     tools = "".join(f'<button class=secondary data-cmd="bring {t}">{t}</button>' for t in TOOLS)
+    target_options = "".join(
+        f'<option value="{key}"{" selected" if settings and settings["target"] == key else ""}>{name}</option>'
+        for key, name in (("white_cap", "Weiße Kappe"), ("person", "Alle Personen"), ("red_hair", "Rote Haare (Test)"))
+    )
+    sliders = []
+    for key, label, unit, step in (
+        ("speed", "Tempo", "m/s", 0.05),
+        ("search_angle", "Maximaler Suchwinkel", "°", 1),
+        ("stop_distance", "Stoppabstand beim Folgen", "m", 0.1),
+    ):
+        low, high = FOLLOW_LIMITS[key]
+        value = f"{settings[key]:g}" if settings is not None else ""
+        sliders.append(f'<label>{label} <output for="{key}">{value}</output> {unit}'
+                       f'<input id="{key}" data-setting type="range" min="{low:g}" max="{high:g}" '
+                       f'step="{step}" value="{value}"></label>')
     return html("Fahren", f"""<hgroup><h2>Fahren</h2><p>Pfeil gedrückt halten (Maus, Finger oder Pfeiltasten),
 loslassen hält an. Ein Fahrbefehl bricht einen laufenden Auftrag ab.</p></hgroup>
 <div class=cams><article><img src="/front" alt="Vorderkamera"></article>
@@ -1085,23 +1167,66 @@ loslassen hält an. Ein Fahrbefehl bricht einen laufenden Auftrag ab.</p></hgrou
 <button data-v=0 data-w=1 aria-label="links drehen">◀</button><button class=stop data-v=0 data-w=0 aria-label="Stopp">■</button>
 <button data-v=0 data-w=-1 aria-label="rechts drehen">▶</button>
 <span></span><button data-v=-1 data-w=0 aria-label="rückwärts">▼</button><span></span></div>
-<label>Tempo <output id=sv>0.15</output> m/s<input id=speed type=range min=0.05 max=0.3 step=0.05 value=0.15
-oninput="sv.value=this.value"></label>
+{"".join(sliders)}
+<label>Zielperson <select id=target data-setting>{target_options}</select></label>
+<div class=actions><button data-cmd="come">Komm her</button><button data-cmd="follow">Folgen</button></div>
 <h4>Aufträge</h4><div class=actions>{tools}</div>
-<div class=actions><button data-cmd="come">Komm her</button><button data-cmd="release">Loslassen</button>
+<div class=actions><button data-cmd="release">Loslassen</button>
 <button class=secondary data-cmd="table handover">Tisch hoch</button>
 <button class=secondary data-cmd="table low">Tisch runter</button></div>
-<h4>Folgen (Test)</h4><div class=actions>
-<button data-cmd="follow">Folge mir (weiße Kappe)</button>
-<button class=secondary data-cmd="follow red_hair">Person mit roten Haaren folgen</button></div>
 <p id=msg class=msg></p></article></div>
 <style>.pad3{{display:grid;grid-template-columns:repeat(3,4.5rem);gap:.5rem;justify-content:center;margin-bottom:1rem}}
 .pad3 button{{height:4.5rem;font-size:1.6rem;margin:0;touch-action:none}}</style>
 <script>
-let timer = null, cur = null;
-const send = (v, w) => fetch(`/drive?v=${{v}}&w=${{w}}`, {{method: "POST"}});
+const controls = document.querySelectorAll("[data-setting]");
+const msg = document.getElementById("msg");
+let pending = {{}}, request = null;
+function showValue(control, value = control.value) {{
+  const output = control.parentElement.querySelector("output");
+  if (output) output.value = value;
+}}
+async function exchangeSettings() {{
+  let changes;
+  try {{
+    do {{
+      changes = pending;
+      pending = {{}};
+      const options = Object.keys(changes).length
+        ? {{method: "POST", headers: {{"Content-Type": "application/json"}}, body: JSON.stringify(changes)}}
+        : {{cache: "no-store"}};
+      const response = await fetch("/follow-settings", options);
+      if (!response.ok) throw new Error("Fahreinstellungen konnten nicht übernommen werden.");
+      const values = await response.json();
+      controls.forEach(control => {{
+        if (!(control.id in pending)) {{
+          control.value = values[control.id];
+          showValue(control, values[control.id]);
+        }}
+      }});
+    }} while (Object.keys(pending).length);
+    return true;
+  }} catch (error) {{
+    pending = {{...changes, ...pending}};
+    msg.textContent = error.message;
+    return false;
+  }}
+}}
+function syncSettings() {{
+  if (!request) request = exchangeSettings().finally(() => {{ request = null; }});
+  return request;
+}}
+controls.forEach(control => control.addEventListener("input", () => {{
+  showValue(control);
+  pending[control.id] = control.type === "range" ? control.valueAsNumber : control.value;
+  syncSettings();
+}}));
+setInterval(() => {{ if (!document.hidden) syncSettings(); }}, 2000);
+let timer = null, cur = null, commandTicket = 0;
+document.querySelector("nav button.stop").addEventListener("click", () => {{ commandTicket++; stopDrive(); }});
+const send = (v, w) => fetch(`/drive?forward=${{v}}&turn=${{w}}`, {{method: "POST"}});
 function go(b) {{
-  const s = +speed.value, v = b.dataset.v * s, w = b.dataset.w * s * 4;
+  commandTicket++;  // Manuell fahren oder stoppen verwirft einen noch auf Einstellungen wartenden Auftrag.
+  const v = Number(b.dataset.v), w = Number(b.dataset.w);
   stopDrive();
   if (!v && !w) {{ fetch("/stop", {{method: "POST"}}); return; }}
   cur = b; send(v, w); timer = setInterval(() => send(v, w), 200);
@@ -1113,23 +1238,47 @@ document.querySelectorAll(".pad3 button").forEach(b => {{
 }});
 const pads = [...document.querySelectorAll(".pad3 button")].filter(b => b.dataset.v !== undefined);
 const byKey = {{ArrowUp: pads[0], ArrowLeft: pads[1], ArrowRight: pads[3], ArrowDown: pads[4]}};
-addEventListener("keydown", e => {{ if (byKey[e.key] && !e.repeat) {{ e.preventDefault(); go(byKey[e.key]); }} }});
+addEventListener("keydown", e => {{
+  if (byKey[e.key] && !e.repeat && !e.target.closest?.("input, select")) {{ e.preventDefault(); go(byKey[e.key]); }}
+}});
 addEventListener("keyup", e => {{ if (byKey[e.key]) stopDrive(); }});
 addEventListener("blur", stopDrive);
-document.querySelectorAll("[data-cmd]").forEach(b => b.addEventListener("click", () =>
-  fetch("/cmd", {{method: "POST", body: b.dataset.cmd}}).then(r => r.text()).then(t => msg.textContent = t)));
+document.querySelectorAll("[data-cmd]").forEach(b => b.addEventListener("click", async () => {{
+  const ticket = ++commandTicket;
+  if ((request || Object.keys(pending).length) && !await syncSettings()) return;
+  if (ticket !== commandTicket) return;
+  const response = await fetch("/cmd", {{method: "POST", body: b.dataset.cmd}});
+  msg.textContent = await response.text();
+}}));
 </script>""", here="/drive")
 
 
-def serve(robot, port, wake=None, stop=None, command=None, abort=None):
+def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=None):
     """MJPEG-Stream von compose() unter http://<pi>:port/ (im Browser öffnen)."""
     import cv2
+    import json
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+    if brain is None:  # standalone real_robot.py --http: dieselben Reglereinstellungen für die Handsteuerung
+        from brain import Brain
+        brain = Brain(robot)
+
     class Stream(BaseHTTPRequestHandler):
+        def _json(self, data, status=200):
+            body = json.dumps(data).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self):
             from urllib.parse import parse_qs, urlparse
             url = urlparse(self.path)
+            if url.path == "/follow-settings":
+                self._json(brain.follow_settings)
+                return
             if url.path.startswith("/armcal"):
                 if url.path == "/armcal.jpg":
                     body, kind = armcal_image(robot), "image/jpeg"
@@ -1210,11 +1359,12 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None):
                 self.send_header("Location", "/")
                 self.end_headers()
                 return
-            if self.path == "/drive":
+            if url.path == "/drive":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
-                self.wfile.write(drive_page().encode())
+                self.wfile.write(drive_page(brain.follow_settings).encode())
                 return
             if self.path in ("/teach", "/teach.jpg"):
                 if self.path == "/teach.jpg":  # das beim Seitenaufruf eingefrorene Bild
@@ -1272,13 +1422,41 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None):
             self.wfile.write("Gestoppt".encode())
 
         def do_POST(self):
+            from urllib.parse import parse_qs, urlparse
+            url = urlparse(self.path)
+            if url.path == "/follow-settings":
+                try:
+                    size = int(self.headers.get("Content-Length", 0))
+                    if not 0 < size <= 1024:
+                        raise ValueError("Ungültige Länge der Einstellungen.")
+                    updates = json.loads(self.rfile.read(size))
+                    if not isinstance(updates, dict) or not updates:
+                        raise ValueError("Mindestens eine Einstellung angeben.")
+                    settings = brain.set_follow_settings(**updates)
+                except ValueError as exc:
+                    self._json({"error": str(exc)}, 400)
+                    return
+                self._json(settings)
+                return
             if self.path == "/stop":
                 self._stop()
                 return
-            if self.path.startswith("/drive"):  # Handsteuerung: v m/s, w rad/s (RealRobot begrenzt beides)
-                from urllib.parse import parse_qs, urlparse
-                q = {k: float(v[0]) for k, v in parse_qs(urlparse(self.path).query).items()}
-                v, w = q.get("v", 0.0), q.get("w", 0.0)
+            if url.path == "/drive":
+                try:
+                    q = {k: float(v[0]) for k, v in parse_qs(url.query).items()}
+                    if "forward" in q or "turn" in q:  # Steuerkreuz: Tempo bei jedem neuen Fahrimpuls lesen
+                        forward, turn = q.get("forward", 0), q.get("turn", 0)
+                        if forward not in (-1, 0, 1) or turn not in (-1, 0, 1):
+                            raise ValueError("Ungültige Fahrtrichtung.")
+                        speed = brain.follow_settings["speed"]
+                        v, w = forward * speed, turn * speed * 4
+                    else:  # direkte Angabe in m/s und rad/s für bestehende Aufrufer
+                        v, w = q.get("v", 0.0), q.get("w", 0.0)
+                        if not math.isfinite(v) or not math.isfinite(w):
+                            raise ValueError("Ungültiges Tempo.")
+                except ValueError as exc:
+                    self._json({"error": str(exc)}, 400)
+                    return
                 if (v or w) and abort:
                     abort()  # laufenden Auftrag abbrechen, sonst steuern zwei gleichzeitig
                 robot.drive(v, w)
@@ -1293,7 +1471,6 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None):
                 self.end_headers()
                 self.wfile.write(str(answer).encode())
                 return
-            from urllib.parse import parse_qs
             form = {k: v[0] for k, v in parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode()).items()}
             msg = teach_save(robot, form) if self.path == "/teach" else "?"
             self.send_response(200)

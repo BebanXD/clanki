@@ -74,28 +74,34 @@ PCIe auf Gen 2 lassen (`dtparam=pciex1_gen=2`), mit Gen 3 fiel der Hailo aus.
 
 Die Personenerkennung nutzt dort automatisch den Hailo-8 (`yolov8s_h8.hef`, ~11 ms/Bild), die Werkzeugerkennung läuft auf der CPU (~1–2 s, nur auf Anfrage).
 
-### Zwei Folgeversuche auf dem Pi
+### Zielperson wählen und fahren
 
-Nach dem Einschalten wartet Clanki auf einen Auftrag. Auf der Seite „Fahren“ (`http://<pi>:8080/drive`) startet „Folge mir (weiße Kappe)“ den Standard-Folgemodus. Daneben lässt sich „Person mit roten Haaren folgen“ wählen. In der Konsole von `uv run run.py --http 8080` funktionieren dieselben Aufträge.
+Nach dem Einschalten wartet Clanki auf einen Auftrag. Auf der Seite „Fahren“ (`http://<pi>:8080/drive`) zuerst die **Zielperson** wählen. „Weiße Kappe“ ist voreingestellt. „Alle Personen“ erlaubt die Auswahl einer Person unabhängig vom Kopfmerkmal, „Rote Haare (Test)“ sucht nach roten Haaren. **Komm her** fährt einmal zur erfassten Position der Zielperson. **Folgen** fährt ihr fortlaufend nach. Auch „Bring mir …“ verwendet die gewählte Zielperson. Die Auswahl gilt für Browser, Tippbefehle und Sprache.
+
+Auf der Fahrseite gelten **Tempo** (0,05–0,30 m/s) und **maximaler Suchwinkel** (0–180°) für alle Zielauswahlen, auch bei „Komm her“ und „Bring mir …“. Das Steuerkreuz nutzt dasselbe Tempo. Der **Stoppabstand beim Folgen** (0,6–3,0 m) legt den Abstand für die kontinuierliche Verfolgung fest. Clanki bremst bereits 60 cm vor diesem Abstand ab. Für „Komm her“ und die Werkzeugübergabe gilt weiterhin ein eigener Ankunftsabstand von 0,75 m. Beim Start stehen die Regler auf 0,15 m/s, 180° und 1,5 m. Änderungen gelten im laufenden Betrieb auch für andere geöffnete Fahrseiten.
 
 | Tippbefehl | Sprachbefehl |
 |---|---|
-| `follow` oder `folge mir` | „Folge mir.“ (weiße Kappe) |
+| `come` | „Komm her.“ |
+| `follow` oder `folge mir` | „Folge mir.“ (gewählte Zielperson) |
+| `follow person` | „Folge einer Person ohne bestimmtes Merkmal.“ |
 | `follow white_cap` | „Folge der Person mit der weißen Kappe.“ |
 | `follow red_hair` | „Folge der Person mit roten Haaren.“ |
 | `stop` | „Stopp!“ |
 
 Nach Übernahme der Änderungen den laufenden Pi-Dienst mit `systemctl --user restart clanki` neu starten. Wer Sprache nutzt, führt vorher einmal `uv run setup_agent.py` aus, damit der ElevenLabs-Agent den neuen Auftrag kennt.
 
-Für den ersten Fahrtest den Arm in Ruhepose bringen und in einer freien Fläche vor die Vorderkamera treten. Den passenden Auftrag wählen, ein paar Schritte zurückgehen und stehen bleiben. Clanki soll mit höchstens 0,2 m/s nachfahren und bei etwa 1,2 m Abstand anhalten.
+Für den ersten Fahrtest den Arm in Ruhepose bringen und in einer freien Fläche vor die Vorderkamera treten. Den passenden Auftrag wählen, ein paar Schritte zurückgehen und stehen bleiben. Mit den Startwerten soll Clanki mit höchstens 0,15 m/s nachfahren und bei etwa 1,5 m Abstand anhalten.
 
 Mit der weißen Kappe seitwärts gehen, bis der Kopf im äußeren Viertel des Bilds liegt. Clanki dreht sich bei freiem Platz auf der Stelle mit, auch wenn die Person schon in Halteabstand steht. Erst wenn die Kappe wieder im mittleren Viertel sichtbar ist, kann er weiter vorwärtsfahren.
 
-Zum Testen der Suche mit der Kappe links oder rechts aus dem Bild gehen. Clanki hält drei Sekunden an und dreht sich dann auf der Stelle zur zuletzt gesehenen Seite. Hat er seit dem Folgebefehl noch keine Kappe gesehen, beginnt die Suche links. Sobald genau eine passende Person sichtbar ist, folgt er ihr. Bei mehreren Treffern, fehlenden aktuellen Kamerabildern oder ungenügendem Platz laut LiDAR bleibt er stehen. Ein veralteter LiDAR-Scan sperrt die Bewegung ebenfalls. „Stopp“ beendet das Folgen auch während der Suche. Beim Versuch mit roten Haaren wartet Clanki im Stand und beendet den Auftrag nach 15 Sekunden ohne eindeutigen Treffer.
+Zum Testen der Suche mit der Kappe links oder rechts aus dem Bild gehen. Clanki hält drei Sekunden an und dreht sich dann auf der Stelle zur zuletzt gesehenen Seite. Der eingestellte Suchwinkel begrenzt die Drehung. Bei 0° bleibt Clanki stehen. Sobald er die Person wieder zuordnen kann, folgt er ihr weiter. Bei mehreren möglichen Zielen, fehlenden aktuellen Kamerabildern oder ungenügendem Platz laut LiDAR bleibt er stehen. Ein veralteter LiDAR-Scan sperrt die Bewegung ebenfalls. „Stopp“ beendet das Folgen auch während der Suche.
+
+Ohne erste Sichtung beginnt die Suche links. Die Steuerung schätzt den gedrehten Winkel aus Drehbefehl und Zeit. Nach Ausschöpfen des Winkels wartet „Folgen“ im Stand. „Komm her“ und „Bring mir …“ brechen bei unklarer Zuordnung, erreichtem Suchwinkel oder nach 15 Sekunden ohne bestätigte Sichtung ab. Die Kamera gleicht die letzte Position und die Farbe der Kleidung am Oberkörper ab. Bei ähnlich gekleideten Personen an derselben Stelle kann die Zuordnung irren. Vor dem Ausstrecken des Arms muss die Zielperson erneut in Reichweite bestätigt sein.
 
 Clanki vergleicht die Helligkeit der Kappe mit ihrer Umgebung. Ist die Kappe kurz im Schatten, reicht nach einem klaren Treffer auch ein schwächerer Hinweis am Kopf derselben Person. Dafür muss die Kamera den Körper weiterhin eindeutig im aktuellen Bild erkennen. Ähnlich gefärbte Kopfbedeckungen können ebenfalls passen. Nach einer Unterbrechung kann auch eine andere Person mit demselben Merkmal zum Ziel werden.
 
-In der Simulation (`uv run sim.py`) startet **F** das Folgen der weißen Kappe, **G** das Folgen roter Haare. Mit **M** wechselt die sichtbare Person das Merkmal. Die Person lässt sich mit gedrückter linker Maustaste bewegen, **S** stoppt den Versuch.
+In der Simulation (`uv run sim.py`) startet **A** das Folgen einer Person mit beliebigem Kopfmerkmal, **F** wählt die weiße Kappe und **G** rote Haare. **C** fährt einmal zur erfassten Position der ausgewählten Person. Mit **M** wechselt die sichtbare Person das Merkmal. Die Person lässt sich mit gedrückter linker Maustaste bewegen, **S** stoppt den Versuch.
 
 Ohne Hardware prüfen `uv run python -m unittest discover -s tests` die Erkennung und die Befehle. `uv run brain.py` simuliert das Anfahren, Abstandhalten und Anhalten.
 

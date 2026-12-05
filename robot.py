@@ -11,19 +11,26 @@ TOOLS = ["screwdriver", "wrench", "t_wrench", "ratchet", "pump_pliers", "pliers"
 TABLE_LEVELS = ["low", "grab", "handover"]
 
 
+def valid_scan(scan):
+    """Ein abgelaufener LiDAR-Scan liefert Nullabstände."""
+    return bool(scan) and all(math.isfinite(distance) and distance > 0 for _, distance in scan)
+
+
 class Robot(Protocol):
     def drive(self, v: float, w: float) -> None: ...  # m/s vorwärts, rad/s links
     def scan(self) -> list[tuple[float, float]]: ...  # LiDAR: [(winkel, distanz)], 0 = vorn
     def person(self) -> tuple[float, float] | None: ...  # Vorderkamera: (winkel, distanz) oder None
-    def set_follow_appearance(self, appearance: str | None) -> None: ...  # Auswahl ändern, alte Sichtung verwerfen
+    def pose(self) -> tuple[float, float, float]: ...  # x, y, Fahrtrichtung in der Karte
+    def set_follow_appearance(self, appearance: str | None, *, lock_target: bool = False) -> None: ...
     def follow_person(self) -> tuple[float, float] | None: ...  # frische Sichtung mit gewähltem Kopfmerkmal
-    def follow_image_offset(self) -> float | None: ...  # Kappe im aktuellen Bild: +1 links, 0 Mitte, -1 rechts
+    def follow_image_offset(self) -> float | None: ...  # Ziel im aktuellen Bild: +1 links, 0 Mitte, -1 rechts
     def follow_search_ready(self) -> bool: ...  # frisches Kamerabild, Ziel fehlt eindeutig
+    def follow_ambiguous(self) -> bool: ...  # aktueller Treffer lässt sich nicht eindeutig zuordnen
     def tools(self, max_age: float = 0) -> dict[str, tuple[float, float]]: ...  # Tischkamera: name -> (x, y) in Arm-Koordinaten; max_age: so alt (s) darf ein gemerktes Ergebnis sein
     def table(self, level: str) -> None: ...  # einer von TABLE_LEVELS
     def arm_pick(self, name: str, x: float, y: float) -> None: ...
     def arm_handover(self) -> None: ...
-    def arm_release(self) -> None: ...  # Greifer auf, Arm zurück in Ruhepose
+    def arm_release(self, *, require_recipient: bool = False) -> None: ...  # Greifer auf, Arm zurück in Ruhepose
     def busy(self) -> bool: ...
 
 
@@ -84,20 +91,26 @@ class FakeRobot:
         b = _wrap(math.atan2(dy, dx) - self.th)
         return (b, d) if abs(b) < self.CAM_FOV / 2 and d < 6 else None
 
-    def set_follow_appearance(self, appearance):
+    def pose(self):
+        return self.x, self.y, self.th
+
+    def set_follow_appearance(self, appearance, *, lock_target=False):
         self._follow_appearance = appearance
 
     def follow_person(self):
-        if self._follow_appearance and self.person_appearance == self._follow_appearance:
+        if self._follow_appearance and self._follow_appearance in ("person", self.person_appearance):
             return self.person()
         return None
 
     def follow_search_ready(self):
         return self._follow_appearance is not None and self.follow_person() is None
 
+    def follow_ambiguous(self):
+        return False  # Die Simulation enthält eine einzige Person.
+
     def follow_image_offset(self):
         target = self.follow_person()
-        return 2 * target[0] / self.CAM_FOV if self._follow_appearance == "white_cap" and target else None
+        return 2 * target[0] / self.CAM_FOV if target else None
 
     def tools(self, max_age=0):
         return dict(self.on_table)
@@ -116,7 +129,13 @@ class FakeRobot:
         self.arm = "handover"
         self._hold(1.5)
 
-    def arm_release(self):
+    def arm_release(self, *, require_recipient=False):
+        if require_recipient:
+            from brain import ARRIVE_AT
+            recipient = self.follow_person()
+            if (self.follow_ambiguous() or not valid_scan(self.scan()) or recipient is None
+                    or not 0 < recipient[1] <= ARRIVE_AT):
+                return
         self.holding, self.arm = None, "home"
         self._hold(1.5)
 

@@ -16,8 +16,6 @@ from elevenlabs.conversational_ai.conversation import ClientTools, Conversation,
 from elevenlabs.conversational_ai.default_audio_interface import DefaultAudioInterface
 from openwakeword.model import Model
 
-from brain import DEFAULT_FOLLOW
-
 # "hey clanki" (selbst trainiert, siehe docs/entscheidungen.md); "hey jarvis" nur als Rückfall
 _OWN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models/hey_clanki.onnx")
 WAKEWORD = os.environ.get("CLANKI_WAKEWORD") or (_OWN if os.path.exists(_OWN) else os.path.join(
@@ -105,7 +103,7 @@ class Voice:
         t = ClientTools()
         t.register("bring_tool", lambda p: b.bring(p.get("tool", "")))
         t.register("come_here", lambda p: b.come())
-        t.register("clanki_follow_person", lambda p: b.follow(p.get("appearance", DEFAULT_FOLLOW)))
+        t.register("clanki_follow_person", lambda p: b.follow(p["appearance"]) if "appearance" in p else b.follow())
         t.register("set_table", lambda p: b.set_table(p.get("level", "")))
         t.register("release", lambda p: b.release())
         t.register("stop", lambda p: b.stop())
@@ -212,7 +210,10 @@ if __name__ == "__main__":
     assert "ratchet" in call("what_do_you_see")
     call("clanki_follow_person")
     assert brain.q.queue[-1] == ("follow", "white_cap")
-    for appearance in ("red_hair", "white_cap"):
+    brain.set_follow_settings(target="person")
+    call("clanki_follow_person")
+    assert brain.q.queue[-1] == ("follow", "person")
+    for appearance in ("red_hair", "white_cap", "person"):
         call("clanki_follow_person", appearance=appearance)
         assert brain.q.queue[-1] == ("follow", appearance)
     for name in ("come_here", "release", "stop"):

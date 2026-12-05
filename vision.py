@@ -94,7 +94,7 @@ def person_of(d, shape):
     return float(bearing((x1 + x2) / 2, w)), float(PERSON_K / max((y2 - y1) / h, 1e-3)), cut
 
 
-def cap_image_offset(d, width):
+def head_image_offset(d, width):
     """Horizontale Kopfposition relativ zur Bildmitte, links positiv. Die Personenbox kann schräg im Bild liegen."""
     x1, y1, x2, y2 = d["box"]
     x = (x1 + x2) / 2
@@ -118,6 +118,64 @@ def choose_person(dets, shape, dist=None):
     return max(people, key=lambda q: q[0]["box"][3] - q[0]["box"][1])
 
 
+class PersonTrack:
+    """Bestätigt eine Sichtung anhand der letzten Position in der Karte und der Kleidung am Oberkörper."""
+
+    def __init__(self):
+        self.position = self.shirt = None
+        self.stamp = 0.0
+        self.box = None
+        self.head_heading = 0.0
+        self.head_rate = 0.0
+        self.missing = False
+        self.ambiguous = False
+
+    def accepts(self, frame, detection, target, pose, stamp):
+        x1, y1, x2, y2 = detection["box"]
+        width, height = x2 - x1, y2 - y1
+        h, w = frame.shape[:2]
+        # Kleiner zentraler Ausschnitt am Oberkörper; Kamera und Erkennung laufen bereits.
+        shirt = frame[max(0, round(y1 + 0.30 * height)):min(h, round(y1 + 0.51 * height)),
+                      max(0, round(x1 + 0.32 * width)):min(w, round(x1 + 0.68 * width))]
+        if not shirt.size:
+            return False
+        samples = cv2.resize(shirt, (8, 8), interpolation=cv2.INTER_NEAREST)
+        color = np.median(samples.reshape(-1, 3), axis=0)
+        x, y, yaw = pose
+        direction, distance = yaw + target[0], target[1]
+        head_angle = head_image_offset(detection, w) * CAM_HFOV / 2
+        position = x + distance * math.cos(direction), y + distance * math.sin(direction)
+        if self.position is not None:
+            dx, dy = self.position[0] - x, self.position[1] - y
+            elapsed = max(0.0, stamp - self.stamp)
+            # Längere Lücken erlauben keinen beliebig weiten Sprung oder Seitenwechsel.
+            max_step = 0.45 + min(0.85, 1.4 * elapsed)
+            angle_change = math.remainder(direction - math.atan2(dy, dx), math.tau)
+            # Im aktuellen Kamerabild kann dieselbe Person nach einer Drehung die Seite wechseln.
+            gap = self.missing or elapsed > CAP_BOX_GAP or _overlap(self.box, detection["box"]) == 0
+            if gap:
+                # Nur kurz extrapolieren. Nach einer längeren Lücke muss die Kamera das Ziel neu bestätigen.
+                expected = math.remainder(self.head_heading + self.head_rate * min(elapsed, 0.5) - yaw, math.tau)
+                residual = abs(math.remainder(expected - head_angle, math.tau))
+                box_width = (self.box[2] - self.box[0]) / w * CAM_HFOV
+                window = max(math.radians(6), min(math.radians(15), 0.8 * box_width))
+                if residual > window or (expected * head_angle < 0 and residual > math.radians(4)):
+                    return False
+            if (math.dist(position, self.position) > max_step or abs(angle_change) > math.radians(25)
+                    or np.max(np.abs(color - self.shirt)) > 52):
+                return False
+            if not gap and elapsed > 0.03:
+                rate = math.remainder(yaw + head_angle - self.head_heading, math.tau) / elapsed
+                self.head_rate = max(-0.5, min(0.5, rate))
+            elif gap:
+                self.head_rate = 0.0
+        else:
+            self.shirt = color
+        self.position, self.stamp = position, stamp
+        self.head_heading, self.box, self.missing = yaw + head_angle, tuple(detection["box"]), False
+        return True
+
+
 CAP_CONFIRM_AGE = 3.0  # s: schwächere Kappensichtungen nur kurz seit einem eindeutigen Farbtreffer zulassen
 CAP_BOX_GAP = 0.8      # s: nach einer längeren Lücke muss die Kamera das Ziel neu erkennen
 CAP_BOX_IOU = 0.4      # Mindestüberlappung zur Box im vorigen Bild (Schnittfläche / Vereinigungsfläche)
@@ -132,7 +190,7 @@ def _overlap(a, b):
     return common / union if union > 0 else 0
 
 
-def _same_cap_face(a, b):
+def _same_pose(a, b):
     """Zwei Boxen im selben Bild: dieselbe Nase und dieselben Augen trotz unterschiedlich großer Körperboxen."""
     if _overlap(a["box"], b["box"]) < CAP_BOX_IOU or a.get("kpts") is None or b.get("kpts") is None:
         return False
@@ -151,6 +209,13 @@ def _same_cap_face(a, b):
         return False
     offsets = left[visible, :2] - right[visible, :2]  # auch beide Ohren prüfen, soweit auf beiden Posen sichtbar
     return bool((np.linalg.norm(offsets, axis=1) <= CAP_FACE_DRIFT * eye_span).all())
+
+
+def distinct_person(matches):
+    """Einzelne Person trotz doppelter Pose, sonst (None, mehrdeutig)."""
+    if any(not _same_pose(a, b) for a, b in combinations(matches, 2)):
+        return None, True
+    return max(matches, key=lambda d: d.get("conf", 0), default=None), False
 
 
 class WhiteCapTracker:
@@ -182,7 +247,7 @@ class WhiteCapTracker:
         if not eligible:
             return None, False
         # Paarweise prüfen, damit eine dritte Box zwei verschiedene Köpfe nicht verbinden kann.
-        if any(not _same_cap_face(a, b) for a, b in combinations(candidates, 2)):
+        if any(not _same_pose(a, b) for a, b in combinations(candidates, 2)):
             self.box = None
             return None, True
         chosen = max(eligible, key=lambda d: (_overlap(self.box, d["box"]) if continuing else 0, d.get("conf", 0)))

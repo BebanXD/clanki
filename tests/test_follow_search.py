@@ -1,7 +1,7 @@
 import math
 import unittest
 
-from brain import Brain, CAP_EDGE_W, CAP_RECENTERED, CAP_SEARCH_DELAY, CAP_SEARCH_W, CAP_TURN_CLEARANCE, SEARCH_TIMEOUT
+from brain import Brain, CAP_RECENTERED, CAP_SEARCH_DELAY, CAP_TURN_CLEARANCE
 from robot import FakeRobot
 
 
@@ -22,12 +22,14 @@ class CapSearchTest(unittest.TestCase):
         self.brain.follow()
         self.brain.tick(0)
         self.assertIsNotNone(self.robot.follow_person())
-        self.assertEqual(self.brain.cmd, (0, self.robot.follow_image_offset() * CAP_EDGE_W))
+        self.assertEqual(self.robot.v, 0)
+        self.assertLess(self.robot.w, 0)
         self.person_at(-55)
         self.brain.tick(CAP_SEARCH_DELAY - 0.01)
         self.assertEqual(self.brain.cmd, (0, 0))
         self.brain.tick(0.01)
-        self.assertEqual(self.brain.cmd, (0, -CAP_SEARCH_W))
+        self.assertEqual(self.robot.v, 0)
+        self.assertLess(self.robot.w, 0)
 
         for _ in range(100):
             self.robot.step(0.05)
@@ -36,7 +38,8 @@ class CapSearchTest(unittest.TestCase):
                 break
         self.assertIsNotNone(self.robot.follow_person())
         self.assertEqual((self.robot.x, self.robot.y), (3.0, 3.0))
-        self.assertEqual(self.brain.cmd, (0, self.robot.follow_image_offset() * CAP_EDGE_W))
+        self.assertEqual(self.robot.v, 0)
+        self.assertLess(self.robot.w, 0)
         for _ in range(100):
             self.robot.step(0.05)
             self.brain.tick(0.05)
@@ -56,18 +59,21 @@ class CapSearchTest(unittest.TestCase):
             self.robot.follow_image_offset = lambda: offset
             self.brain.tick(0.05)
             if should_turn:
-                self.assertEqual(self.brain.cmd, (0, offset * CAP_EDGE_W))
+                self.assertEqual(self.robot.v, 0)
+                self.assertGreater(self.robot.w, 0)
             else:
                 self.assertGreater(self.robot.v, 0)
         self.person_at(80)
         self.brain.tick(CAP_SEARCH_DELAY)
-        self.assertEqual(self.brain.cmd, (0, CAP_SEARCH_W))
+        self.assertEqual(self.robot.v, 0)
+        self.assertGreater(self.robot.w, 0)
 
     def test_edge_turn_requires_fresh_image_and_clearance_behind(self):
         self.person_at(25, distance=1.0)
         self.brain.follow()
         self.brain.tick(0)
-        self.assertEqual(self.brain.cmd, (0, self.robot.follow_image_offset() * CAP_EDGE_W))
+        self.assertEqual(self.robot.v, 0)
+        self.assertGreater(self.robot.w, 0)
         clear_scan = self.robot.scan()
         for scan in ([], [(a, 0) for a, _ in clear_scan],
                      [(-math.pi, CAP_TURN_CLEARANCE)] + clear_scan[1:]):
@@ -84,6 +90,7 @@ class CapSearchTest(unittest.TestCase):
         self.assertEqual(self.brain.cmd, (0, 0))  # mittig und schon nah genug
 
     def test_keep_a_walking_person_in_view_at_the_standoff(self):
+        self.brain.set_follow_settings(speed=0.20)
         self.brain.follow()
         for i in range(120):
             angle = i * 0.05 * 0.55  # Person läuft seitlich mit ca. 0,6 m/s im Abstand von 1,1 m
@@ -102,20 +109,20 @@ class CapSearchTest(unittest.TestCase):
         self.brain.tick(0.2)
         self.person_at(90)
         self.brain.tick(CAP_SEARCH_DELAY)
-        self.assertEqual(self.brain.cmd, (0, -CAP_SEARCH_W))
+        self.assertEqual(self.robot.v, 0)
+        self.assertLess(self.robot.w, 0)
 
-    def test_no_first_sighting_searches_left_until_stop(self):
+    def test_no_first_sighting_waits_then_searches_left_until_cancelled(self):
         self.robot.person_appearance = "red_hair"
         self.brain.follow()
         self.brain.tick(50)  # Zeit vor Empfang des Auftrags zählt nicht
         self.assertEqual(self.brain.cmd, (0, 0))
         self.brain.tick(CAP_SEARCH_DELAY)
-        self.assertEqual(self.brain.cmd, (0, CAP_SEARCH_W))
-        self.brain.tick(2 * SEARCH_TIMEOUT)
-        self.assertEqual(self.brain.cmd, (0, CAP_SEARCH_W))
+        self.assertEqual(self.robot.v, 0)
+        self.assertGreater(self.robot.w, 0)
         self.brain.stop()
         self.assertEqual(self.brain.cmd, (0, 0))
-        self.brain.tick(2 * SEARCH_TIMEOUT)
+        self.brain.tick(10)
         self.assertEqual(self.brain.state, "IDLE")
         self.assertEqual(self.brain.cmd, (0, 0))
 

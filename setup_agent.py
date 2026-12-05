@@ -30,9 +30,10 @@ ratchet = Bit-Ratsche, pump_pliers = Wasserpumpenzange, pliers = Kombizange.
 
 # Goal
 1. Will jemand ein Werkzeug: bring_tool. Bei unklarem Werkzeug kurz nachfragen oder what_do_you_see nutzen.
-2. "Komm her": come_here.
-   "Folge mir" startet clanki_follow_person mit appearance white_cap. Dasselbe gilt für eine weiße Kappe.
-   Bei "Folge der Person mit roten Haaren" verwende appearance red_hair.
+2. "Komm her" fährt einmal zur erfassten Position der gewählten Zielperson: come_here.
+   "Folge mir" startet clanki_follow_person ohne Parameter und folgt der gewählten Zielperson fortlaufend.
+   Gibt der Nutzer ein Ziel ausdrücklich an, verwende appearance white_cap für eine weiße Kappe,
+   red_hair für rote Haare oder person für eine Person ohne weiteres Merkmal.
 3. Hat die Person das Werkzeug genommen ("hab's", "danke"): release.
 4. "Stopp" oder Gefahr: sofort stop. This step is important.
 5. Hinweise "[Status vom Roboter, schon gesagt]" hat der Roboter bereits selbst ausgesprochen: nicht wiederholen,
@@ -44,22 +45,22 @@ ratchet = Bit-Ratsche, pump_pliers = Wasserpumpenzange, pliers = Kombizange.
 VOICE_ID = "lzDxUN3dLV33trpJXejv"  # "Clänki weinerlich" (ElevenLabs Voice Design, 05.12.)
 
 
-def client_tool(name, description, param=None, param_description=None, values=None):
+def client_tool(name, description, param=None, param_description=None, values=None, *, required=True):
     tool = {"type": "client", "name": name, "description": description,
             "expects_response": True, "response_timeout_secs": 10}
     if param:
-        tool["parameters"] = {"type": "object", "required": [param],
+        tool["parameters"] = {"type": "object", "required": [param] if required else [],
                               "properties": {param: {"type": "string", "description": param_description, "enum": values}}}
     return tool
 
 
-FOLLOW_TOOL = client_tool("clanki_follow_person", "Folgt einer sichtbaren Person mit dem gewünschten Merkmal.",
-                          "appearance", "red_hair für rote Haare, white_cap für eine weiße Kappe",
-                          list(FOLLOW_NAMES))
+FOLLOW_TOOL = client_tool("clanki_follow_person", "Folgt der gewählten Zielperson fortlaufend.",
+                          "appearance", "Nur bei ausdrücklicher Zielwahl angeben: person, red_hair oder white_cap.",
+                          list(FOLLOW_NAMES), required=False)
 TOOL_DEFS = [
     client_tool("bring_tool", "Fährt zur Person und reicht ihr dort ein Werkzeug vom eigenen Tisch (auch bei 'gib mir …').",
                 "tool", "Welches Werkzeug die Person will", TOOLS),
-    client_tool("come_here", "Fährt zur Person, die spricht."),
+    client_tool("come_here", "Fährt einmal zur erfassten Position der gewählten Zielperson."),
     FOLLOW_TOOL,
     client_tool("set_table", "Fährt den Tisch auf eine Höhe.",
                 "level", "low = unten, grab = Greifhöhe, handover = Übergabehöhe", TABLE_LEVELS),
@@ -69,13 +70,21 @@ TOOL_DEFS = [
 ]
 
 
+def _current_follow_schema(tool):
+    params = getattr(tool, "parameters", None)
+    if not params:
+        return False
+    appearance = (params.properties or {}).get("appearance")
+    return appearance is not None and not params.required and set(appearance.enum or []) == set(FOLLOW_NAMES)
+
+
 def follow_tool_update(api, prompt):
-    """Ergänzt das Folge-Tool am vorhandenen Agenten, auch bei erneutem Aufruf nach einem abgebrochenen Update."""
+    """Ergänzt oder aktualisiert das Folge-Tool am vorhandenen Agenten unter seiner bisherigen ID."""
     name = FOLLOW_TOOL["name"]
-    if any(tool.name == name for tool in prompt.tools or []):
-        return {}
     if not prompt.tool_ids and prompt.tools:  # ältere Agenten mit direkt im Prompt gespeicherten Tools
-        return {"tools": [*(tool.model_dump(exclude_none=True) for tool in prompt.tools), FOLLOW_TOOL]}
+        if any(tool.name == name and _current_follow_schema(tool) for tool in prompt.tools):
+            return {}
+        return {"tools": [*(t.model_dump(exclude_none=True) for t in prompt.tools if t.name != name), FOLLOW_TOOL]}
     ids = list(prompt.tool_ids or [])
     candidate, cursor = None, None
     while True:
@@ -83,14 +92,18 @@ def follow_tool_update(api, prompt):
         for tool in page.tools:
             if tool.tool_config.name == name:
                 if tool.id in ids:
+                    if not _current_follow_schema(tool.tool_config):
+                        api.tools.update(tool.id, request=ToolRequestModel(tool_config=FOLLOW_TOOL))
                     return {}
-                candidate = tool.id
+                candidate = tool
         cursor = page.next_cursor
         if not cursor:
             break
-    if not candidate:
-        candidate = api.tools.create(request=ToolRequestModel(tool_config=FOLLOW_TOOL)).id
-    return {"tool_ids": [*ids, candidate]}
+    if candidate is None:
+        candidate = api.tools.create(request=ToolRequestModel(tool_config=FOLLOW_TOOL))
+    elif not _current_follow_schema(candidate.tool_config):
+        api.tools.update(candidate.id, request=ToolRequestModel(tool_config=FOLLOW_TOOL))
+    return {"tool_ids": [*ids, candidate.id]}
 
 
 def main():

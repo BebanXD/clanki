@@ -14,7 +14,7 @@ from brain import Brain
 from robot import TOOLS, FakeRobot
 
 S = 100  # Pixel pro Meter
-KEYS = "F Kappe folgen  G roten Haaren folgen  M Merkmal wechseln  S Stopp  1-6 Werkzeug  C komm her  H hab's  R neu  T Höhe  Leertaste reden"
+KEYS = "Folgen: A alle, F Kappe, G rote Haare  M Merkmal  S Stopp  1-6 Werkzeug  C komm her  H hab's  R neu  T Höhe  Leertaste reden"
 
 
 def main():
@@ -66,8 +66,10 @@ def main():
                     say(brain.bring(TOOLS[int(k) - 1]))
                 elif k == "c":
                     say(brain.come())
+                elif k == "a":
+                    say(brain.follow("person"))
                 elif k == "f":
-                    say(brain.follow())
+                    say(brain.follow("white_cap"))
                 elif k == "g":
                     say(brain.follow("red_hair"))
                 elif k == "m":

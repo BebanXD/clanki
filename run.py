@@ -1,6 +1,6 @@
 """Clanki auf dem echten Roboter: Ablaufsteuerung + RealRobot (+ Sprache).
 
-  uv run run.py            Befehle tippen: bring <werkzeug> | come | follow [white_cap|red_hair] | folge mir
+  uv run run.py            Befehle tippen: bring <werkzeug> | come | follow [person|white_cap|red_hair] | folge mir
                            table <höhe> | release | stop | see | quit
   uv run run.py --voice    Sprache (Wake-Word bzw. Enter = reden)
   --http [PORT]            Stream + Knöpfe im Browser (Standard 8080), --full Vollbild am Pi-Monitor
@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 
-from brain import DEFAULT_FOLLOW, Brain
+from brain import Brain
 from real_robot import CHAT, RealRobot, compose, serve
 from robot import TOOLS
 
@@ -25,13 +25,15 @@ def command(brain, line):
     actions = {
         "bring": lambda: brain.bring(arg),
         "come": brain.come,
-        "follow": lambda: brain.follow(arg.strip() or DEFAULT_FOLLOW),
+        "follow": lambda: brain.follow(arg.strip()) if arg.strip() else brain.follow(),
         "table": lambda: brain.set_table(arg),
         "release": brain.release,
         "stop": brain.stop,
         "see": brain.describe,
     }
-    return actions[cmd]() if cmd in actions else f"Befehle: {', '.join(actions)}, quit. Werkzeuge: {', '.join(TOOLS)}"
+    return actions[cmd]() if cmd in actions else (
+        f"Befehle: {', '.join(actions)}, quit. follow nutzt das gewählte Ziel. Möglich sind auch "
+        f"follow person, follow white_cap und follow red_hair. Werkzeuge: {', '.join(TOOLS)}")
 
 
 def main():
@@ -57,7 +59,7 @@ def main():
     if "--http" in sys.argv:
         i = sys.argv.index("--http")
         port = int(sys.argv[i + 1]) if i + 1 < len(sys.argv) and sys.argv[i + 1].isdigit() else 8080
-        serve(robot, port, wake=voice.wake if voice else None, stop=brain.stop,
+        serve(robot, port, wake=voice.wake if voice else None, stop=brain.stop, brain=brain,
               command=lambda line: command(brain, line),
               abort=lambda: brain.state != "IDLE" and brain.stop())  # nur einen laufenden Auftrag abbrechen
     print(f"LiDAR: Modell {robot.lidar.info['model']}, {robot.lidar.health}. Tippe 'help'.", flush=True)

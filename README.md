@@ -38,14 +38,16 @@ Die [Übersicht](faces/overview.png) und die [animierte Vorschau](faces/preview.
 
 ```sh
 uv run face_display.py --list                 # alle Gesichter und ihre IDs
-uv run face_display.py --clip turn_left       # einzelnes Gesicht auswählen
+uv run face_display.py --clip happy           # ein Gesicht mit Ton ausprobieren
 uv run face_display.py --full                 # Vollbildvorschau ohne Roboter
 uv run run.py --face --voice --http 8080       # Live-Gesicht auf dem Pi
 ```
 
 In der Vorschau wechseln Pfeiltasten und Leertaste das Gesicht. Im Live-Betrieb weckt die Leertaste den Sprachmodus, wenn er aktiv ist. Escape schließt das Fenster. Für den Pi-Monitor wählt man `--face` (Gesicht) oder `--full` (Kamera und Radar). Die Bedienung per Browser (`--http`) lässt sich mit beiden kombinieren.
 
-Im Leerlauf wird Clanki nach 45 Sekunden müde und schaut beim nächsten Wake-Word kurz überrascht. Die Animationen liegen als vorab gerenderte, indizierte PNG-Kacheln mit 320 × 192 Pixeln und 10 Bildern pro Sekunde vor. Der Player hält bis zu vier Bildbögen im Cache und zeichnet bei einem sichtbaren Bildwechsel neu. Für die reine Vorschau genügen Python, Pygame, `face_display.py` und der Ordner `faces/`. Die Bildbögen und Vorschaudateien lassen sich mit `python faces/render.py` und Pillow neu erzeugen.
+Im Leerlauf wird Clanki nach 45 Sekunden müde und schaut beim nächsten Wake-Word kurz überrascht. Die Animationen liegen als vorab gerenderte, indizierte PNG-Kacheln mit 320 × 192 Pixeln und 10 Bildern pro Sekunde vor. Der Player hält bis zu vier Bildbögen im Cache und zeichnet bei einem sichtbaren Bildwechsel neu. Die Bildbögen und Vorschaudateien lassen sich mit `python faces/render.py` und Pillow neu erzeugen.
+
+Die [Hörprobe](sounds/preview.wav) enthält zwölf kurze Robotertöne. Die Gesichtsvorschau, die Simulation und Clanki spielen die Töne bei passenden Gesichtswechseln ab. Beim Aufwecken erklingt der Zuhörton oder nach dem Einschlafen der Überraschungston. Die Töne teilen sich mit ElevenLabs dieselbe PyAudio-Ausgabe und lassen vor und nach jedem Roboterton mindestens eine halbe Sekunde Pause. Wartende Gesichtstöne verfallen beim nächsten Gesichtswechsel. Mit `python sounds/render.py` lassen sich die WAV-Dateien neu erzeugen.
 
 ## ElevenLabs-Agent einrichten
 

@@ -7,6 +7,8 @@ import time
 
 import pygame
 
+from emote_audio import EmoteAudio
+
 FACE_ASSETS = Path(__file__).with_name("faces")
 ATLAS_CACHE_SIZE = 4
 
@@ -113,9 +115,14 @@ def main():
     if args.clip not in player.clips:
         parser.error(f"Unbekannter Clip {args.clip!r}. Alle Clips stehen unter --list.")
 
-    clips = list(player.clips)
-    index = clips.index(args.clip)
     screen = open_face_screen(player, full=args.full)
+    with EmoteAudio() as audio:
+        preview(player, screen, args.clip, audio)
+
+
+def preview(player, screen, start_clip, audio):
+    clips = list(player.clips)
+    index = clips.index(start_clip)
     clock = pygame.time.Clock()
     shown_clip = None
     try:
@@ -134,6 +141,7 @@ def main():
             clip = clips[index]
             if clip != shown_clip:
                 pygame.display.set_caption(f"Clanki · {player.clips[clip]['label']}")
+                audio.face(clip, preview=True)
                 shown_clip = clip
             if player.draw(screen, clip, force=refresh):
                 pygame.display.flip()

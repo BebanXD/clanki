@@ -11,6 +11,7 @@ import threading
 import pygame
 
 from brain import Brain
+from emote_audio import EmoteAudio
 from face_display import FacePlayer
 from robot import TOOLS, FakeRobot
 
@@ -19,6 +20,11 @@ KEYS = "1-6 Werkzeug holen  C komm her  H hab's  S stopp  R Tisch neu  T TischhÃ
 
 
 def main():
+    with EmoteAudio() as audio:
+        run(audio)
+
+
+def run(audio):
     robot = FakeRobot()
     log = []
     voice = None
@@ -32,14 +38,15 @@ def main():
     brain = Brain(robot, say=say)
     if "--voice" in sys.argv:
         from voice import Voice
-        voice = Voice(brain, log=lambda t: (print(t), log.append(t)))
+        voice = Voice(brain, audio=audio, log=lambda t: (print(t), log.append(t)))
         voice.start()
 
     cam = {"frame": None}
     if "--cam" in sys.argv or "--image" in sys.argv:
         threading.Thread(target=watch_table, args=(robot, cam), daemon=True).start()
 
-    pygame.init()
+    pygame.display.init()
+    pygame.font.init()
     room_w, room_h = int(robot.ROOM[0] * S), int(robot.ROOM[1] * S)
     screen = pygame.display.set_mode((room_w + 320, room_h + 30))
     pygame.display.set_caption("Clanki Sim")
@@ -104,7 +111,9 @@ def main():
                          to_px(robot.x + 0.4 * math.cos(robot.th), robot.y + 0.4 * math.sin(robot.th)), 3)
 
         # --- Seitenleiste ---
-        face.draw(screen, brain.face, face_box, force=True)
+        clip = brain.face
+        audio.face(clip)
+        face.draw(screen, clip, face_box, force=True)
         x0 = face_box.x
         lines = [f"{brain.state} Â· Person: {'ja' if seen else 'nein'}",
                  f"Tisch: {robot.level}", f"Arm: {robot.arm} {robot.holding or ''}",

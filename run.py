@@ -10,8 +10,10 @@ import os
 import sys
 import threading
 import time
+from contextlib import nullcontext
 
 from brain import Brain
+from emote_audio import EmoteAudio
 from real_robot import CHAT, RealRobot, compose, serve
 from robot import TOOLS
 
@@ -39,6 +41,14 @@ def command(brain, line):
 def main():
     if "--face" in sys.argv and "--full" in sys.argv:
         raise SystemExit("Für den Monitor entweder --face (Gesicht) oder --full (Diagnose) wählen.")
+    # CLANKI_VOICE=0 (z. B. in ~/.config/clanki.env): ohne ElevenLabs, Steuerung nur über Browser/Tastatur
+    voice_enabled = "--voice" in sys.argv and os.environ.get("CLANKI_VOICE", "1") != "0"
+    audio = EmoteAudio()
+    with audio if "--face" in sys.argv or voice_enabled else nullcontext():
+        run(audio, voice_enabled)
+
+
+def run(audio, voice_enabled):
     robot = RealRobot()
     voice = None
 
@@ -53,10 +63,9 @@ def main():
         CHAT.append(text)
 
     brain = Brain(robot, say=say)
-    # CLANKI_VOICE=0 (z. B. in ~/.config/clanki.env): ohne ElevenLabs, Steuerung nur über Browser/Tastatur
-    if "--voice" in sys.argv and os.environ.get("CLANKI_VOICE", "1") != "0":
+    if voice_enabled:
         from voice import Voice
-        voice = Voice(brain, log=chat_log)
+        voice = Voice(brain, audio=audio, log=chat_log)
         voice.start()
     if "--http" in sys.argv:
         i = sys.argv.index("--http")
@@ -111,6 +120,8 @@ def main():
         while True:
             started = time.monotonic()
             brain.tick(TICK)
+            clip = brain.face
+            audio.face(clip)
             n += 1
             if face:
                 refresh = False
@@ -124,7 +135,7 @@ def main():
                             return
                         if event.key == pygame.K_SPACE and voice:
                             voice.wake()
-                if face.draw(screen, brain.face, force=refresh):
+                if face.draw(screen, clip, force=refresh):
                     pygame.display.flip()
                 time.sleep(max(0.0, TICK - (time.monotonic() - started)))
             elif full and n % 4 == 0:  # Bildschirm mit 5 Hz reicht

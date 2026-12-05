@@ -91,7 +91,6 @@ class Brain:
         self._awake_at = clock()
         self._listening = False
         self._speaking_until = 0.0
-        self._local_speaking = False
 
     @property
     def face(self):
@@ -102,7 +101,7 @@ class Brain:
             reaction = self._reaction if now < self._reaction_until else None
             sleepy = now - self._awake_at >= FACE_SLEEP_AFTER
             listening = self._listening
-            speaking = self._local_speaking or now < self._speaking_until
+            speaking = now < self._speaking_until
 
         if self.state == "IDLE" and (motion := self._manual_face()):
             return motion
@@ -207,15 +206,11 @@ class Brain:
     def speak_audio(self, seconds):
         """Die Wiedergabedauer der neuen Audioblöcke addieren; 0 bei Unterbrechung."""
         with self._face_lock:
-            if seconds > 0 and self._listening:
+            if seconds > 0:
+                self._awake_at = self._clock()
                 self._speaking_until = max(self._clock(), self._speaking_until) + seconds
             else:
                 self._speaking_until = 0.0
-
-    def set_local_speaking(self, active):
-        with self._face_lock:
-            self._local_speaking = active
-            self._awake_at = self._clock()
 
     def _react(self, face):
         with self._face_lock:

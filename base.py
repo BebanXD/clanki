@@ -14,7 +14,7 @@ LEFT, RIGHT = 11, 12
 # Vorwärts dreht links rückwärts, rechts vorwärts (getestet 05.12.: +800/-800 fuhr gerade rückwärts)
 SIGN = {LEFT: -1, RIGHT: +1}
 # Kalibrierknöpfe: an der echten Basis nachmessen
-WHEEL_D = 0.10        # m Raddurchmesser
+WHEEL_D = 0.073       # m Raddurchmesser (Konrad 05.12.)
 TRACK = 0.40          # m Abstand der Antriebsräder (Mitte zu Mitte)
 STEPS_REV = 4096      # Servo-Schritte je Umdrehung
 MAX_STEPS = 2400      # Schritte/s, höchste Raddrehzahl

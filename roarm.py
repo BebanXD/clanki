@@ -130,6 +130,19 @@ class RoArm:
         self.send(T=104, x=round(x, 1), y=round(y, 1), z=round(z, 1), t=self.t, spd=spd)
         return self.wait() is not None if wait else True
 
+    def settle(self, target=None, still_mm=1.0, near_mm=15.0, timeout=5.0):
+        """Warten, bis der Arm wirklich steht: zwei Messungen hintereinander auf still_mm gleich (und, mit target,
+        höchstens near_mm vom Ziel). -> (Position, Wartezeit s) oder (letzte Position, None) bei Zeitüberschreitung."""
+        t0, last = time.monotonic(), None
+        while time.monotonic() - t0 < timeout:
+            p = self.position()
+            if p and last and max(abs(a - b) for a, b in zip(p, last)) <= still_mm and (
+                    target is None or max(abs(a - b) for a, b in zip(p, target)) <= near_mm):
+                return p, time.monotonic() - t0
+            last = p
+            time.sleep(0.15)
+        return last, None
+
     def torque(self, on):
         """Motoren fest (True) oder locker (False): locker lässt sich der Arm von Hand führen."""
         self.send(T=210, cmd=1 if on else 0)
@@ -260,6 +273,8 @@ def selftest():
     cmds = [c for c in arm.s.sent if c["T"] != 105]  # Positionsabfragen dazwischen ignorieren
     assert cmds[-2]["cmd"] == GRIP_OPEN and cmds[-1]["T"] == 102 and cmds[-1]["elbow"] == REST[2], cmds[-3:]
     assert not any(c["T"] == 100 for c in arm.s.sent), "keine langsame Grundstellung im Ablauf"
+    p, dt = arm.settle((250, -40, Z_ABOVE), timeout=1.0)  # FakeSerial meldet die zuletzt befohlene Position
+    assert dt is not None and p[:2] == (250, -40), (p, dt)
     print("ok")
 
 

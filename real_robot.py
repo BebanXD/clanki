@@ -753,10 +753,18 @@ def autocal(robot):
                 ARMCAL["msg"] = f"Automatisch einmessen: Punkt {k + 1} von {len(targets)} …"
                 a.grip(True)
                 a.move(x, y, z_table + AUTOCAL_Z)
-                time.sleep(0.8)
+                # erst knipsen, wenn der Arm wirklich steht (Antwort der Firmware kam teils vor dem Stillstand)
+                p, dt = a.settle((x, y, z_table + AUTOCAL_Z))
+                log(f"Einmessen Punkt {k + 1}: Ziel ({x:.0f}, {y:.0f}), steht bei "
+                    f"{p and tuple(round(v) for v in p)}, gewartet {'-' if dt is None else f'{dt:.1f} s'}")
+                if dt is None:
+                    continue  # nicht zur Ruhe gekommen oder nicht angekommen: Punkt auslassen
+                time.sleep(0.3)  # Kamera: ein frisches Bild nach dem Stillstand
                 closed = grab().copy()
                 a.grip(False)
                 time.sleep(AUTOCAL_SETTLE)  # Arm wackelt nach dem Öffnen kurz nach
+                a.settle()
+                time.sleep(0.3)
                 jaw = vision.jaw_pixel(closed, grab().copy())
                 if jaw:
                     pix.append(jaw)

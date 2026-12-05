@@ -362,6 +362,49 @@ def armcal_action(robot, action, query):
     return ""
 
 
+ARMTEST = {"msg": "", "running": False}
+
+
+def armtest_page(robot):
+    tools = robot.tools() if robot.arm_dev else {}
+    links = " ".join(f'<a href="/armtest/{n}" style="color:#8f8;font-size:1.2em">{n}</a>' for n in tools) or \
+        "keine Werkzeuge erkannt (im Bereich der 4 Kreuze?)"
+    return f"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">
+<title>Greiftest</title><body style="margin:0;padding:8px;background:#111;color:#ddd;font-family:sans-serif">
+<h3>Greiftest</h3><p style="color:#ff8">{ARMTEST["msg"]}</p>
+<p>Clanki greift das Werkzeug, hebt es an, legt es an derselben Stelle ab und fährt in die Grundstellung.
+<b>Neben dem Arm bleiben</b>, notfalls Strom am Arm trennen.</p><p>{links}</p>
+<img src="/table" style="max-width:100%"><p><a href="/armtest" style="color:#aaa">neu erkennen</a> ·
+<a href="/" style="color:#aaa">zum Stream</a></p>"""
+
+
+def armtest_run(robot, name):
+    if robot.arm_dev is None:
+        return "Kein Arm gefunden."
+    if ARMTEST["running"]:
+        return "Läuft schon."
+    pos = robot.tools().get(name)
+    if pos is None:
+        return f"{name} gerade nicht erkannt."
+    x, y = pos[0] * 1000, pos[1] * 1000
+
+    def run():
+        ARMTEST["running"] = True
+        try:
+            a = robot.arm_dev
+            a.pick(x, y)
+            time.sleep(1.0)
+            a.place(x, y)
+            a.home()
+            ARMTEST["msg"] = f"Fertig: {name} bei x {x:.0f}, y {y:.0f} mm gegriffen und abgelegt."
+        except Exception as e:
+            ARMTEST["msg"] = f"Arm-Fehler: {e}"
+        finally:
+            ARMTEST["running"] = False
+    threading.Thread(target=run, daemon=True).start()
+    return f"Greife {name} bei x {x:.0f}, y {y:.0f} mm …"
+
+
 def armcal_page():
     n = len(ARMCAL["pairs"]) + 1
     loose = ('<p><a href="/armcal/loose" style="color:#f88;font-size:1.2em">Motoren locker</a> '
@@ -430,7 +473,7 @@ PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=
 </div><p style="padding:0 8px"><a href="/wake" style="color:#ff8;font-size:1.3em">Clanki ansprechen</a> ·
 <a href="/calibrate" style="color:#f8f">Kalibrierung starten</a>
 (25 s in 1,5–3 m Abstand quer vor dem Roboter gehen, sonst niemand im Bild)
-· <a href="/teach" style="color:#8f8">Werkzeuge anlernen</a> · <a href="/armcal" style="color:#8cf">Arm einmessen</a></p>"""
+· <a href="/teach" style="color:#8f8">Werkzeuge anlernen</a> · <a href="/armcal" style="color:#8cf">Arm einmessen</a> · <a href="/armtest" style="color:#8cf">Greiftest</a></p>"""
 
 
 def serve(robot, port, wake=None):
@@ -458,6 +501,19 @@ def serve(robot, port, wake=None):
                 self.send_header("Content-Type", kind)
                 self.end_headers()
                 self.wfile.write(body)
+                return
+            if url.path.startswith("/armtest"):
+                name = url.path[len("/armtest/"):]
+                if name:
+                    ARMTEST["msg"] = armtest_run(robot, name)
+                    self.send_response(303)
+                    self.send_header("Location", "/armtest")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(armtest_page(robot).encode())
                 return
             if self.path == "/wake" and wake:  # wie das Wake-Word, für laute Umgebungen
                 wake()

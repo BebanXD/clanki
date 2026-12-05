@@ -113,6 +113,13 @@ class RoArm:
         self.grip(True)
         self.move(x_mm, y_mm, Z_ABOVE)
 
+    def place(self, x_mm, y_mm):
+        """Gegriffenes Werkzeug bei (x, y) ablegen: drüber, runter, auf, hoch."""
+        self.move(x_mm, y_mm, Z_ABOVE)
+        self.move(x_mm, y_mm, Z_GRAB)
+        self.grip(False)
+        self.move(x_mm, y_mm, Z_ABOVE)
+
     def handover(self):
         self.move(*HANDOVER)
 

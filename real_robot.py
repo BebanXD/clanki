@@ -65,7 +65,7 @@ def load_front_calib():
 # Übergabe an die Hand (Vorderkamera, Pose-Modell). Kalibrierknöpfe – an der echten Montage nachmessen:
 CAM_IN_ARM = (0.40, 0.20, 0.15)  # m: Vorderkamera im Arm-System (x = Arm geradeaus, y links, z hoch); Konrad 05.12.
 CAM_YAW = -90.0     # Grad: Blickrichtung der Kamera im Arm-System (links positiv); schaut quer nach rechts
-HAND_AHEAD = 0.25   # m: so weit hält man die Hand vor den Körper (LiDAR misst den Körper)
+HAND_AHEAD = 0.30   # m: so weit hält man die Hand vor den Körper (LiDAR misst den Körper); 05.12.: 0.25 lag zu weit weg
 REACH = (0.15, 0.40)  # m: waagerechte Reichweite des Arms mit Werkzeug
 HAND_Z = (0.00, 0.30)  # m: Höhe über der Arm-Basis, in der übergeben wird
 HAND_WAIT = 3.0     # s auf eine Hand warten, sonst Standard-Übergabepose

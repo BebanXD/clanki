@@ -73,18 +73,22 @@
     return draft && isPoint(draft.image_size) && draft.raw_pixels.every(isPoint) && draft.arm_mm.every(isPoint);
   }
   function invalidInput() {
-    return Array.from(root.querySelectorAll('input[type=number]:not(#cal-probe-height)')).find(input => !input.validity.valid);
+    return Array.from(root.querySelectorAll('input[type=number]:not(#cal-probe-height)')).find(input =>
+      !input.closest("#arbeitsraum") && !input.validity.valid);
   }
   function controls() {
     const blocked = saving || busyAction;
-    root.querySelectorAll("input,[data-mark],#cal-clear").forEach(control => { control.disabled = !draft; });
-    $("cal-save").disabled = blocked || Boolean(status.auto || status.grip_running) || !dirty() || !geometryReady() || Boolean(invalidInput());
-    $("cal-read").disabled = !draft || blocked || status.arm_available === false || Boolean(status.auto || status.grip_running);
+    const motion = Boolean(status.auto || status.grip_running || status.teach_running);
+    root.querySelectorAll("input,[data-mark],#cal-clear").forEach(control => {
+      if (!control.closest("#arbeitsraum")) control.disabled = !draft;
+    });
+    $("cal-save").disabled = blocked || motion || !dirty() || !geometryReady() || Boolean(invalidInput());
+    $("cal-read").disabled = !draft || blocked || status.arm_available === false || motion;
     root.querySelectorAll("[data-cal-action]").forEach(button => {
       const action = button.dataset.calAction;
       const physical = ["loose", "auto", "grip", "reset"].includes(action);
       button.disabled = blocked || (physical && status.arm_available === false)
-        || Boolean(status.auto || status.grip_running) || (["grip", "auto"].includes(action) && (!draft || Boolean(dirty())))
+        || motion || (["grip", "auto"].includes(action) && (!draft || dirty() || window.clankiWorkspace?.dirty()))
         || (action === "grip" && Boolean(status.loose));
     });
   }
@@ -352,13 +356,14 @@
   });
   function mapView() {
     const {ctx, w, h} = surface("cal-map");
-    if (!draft || !w || !h) return;
-    const references = preview?.arm_corners_mm ?? draft.arm_mm;
+    const workPoints = window.clankiWorkspace?.plotPoints() ?? [];
+    if ((!draft && !workPoints.length) || !w || !h) return;
+    const references = preview?.arm_corners_mm ?? draft?.arm_mm ?? [];
     const marks = references.filter(isPoint);
-    const camera = preview?.camera_xy_mm ?? (Number.isFinite(draft.camera_x_m) && Number.isFinite(draft.camera_y_m)
+    const camera = preview?.camera_xy_mm ?? (Number.isFinite(draft?.camera_x_m) && Number.isFinite(draft?.camera_y_m)
       ? [draft.camera_x_m * 1000, draft.camera_y_m * 1000] : null);
     const probe = preview?.probe, gripper = preview?.arm;
-    const points = [[0, 0], ...marks, camera, probe?.xy_mm, probe?.grip_mm, gripper?.xy_mm].filter(isPoint);
+    const points = [[0, 0], ...marks, ...workPoints, camera, probe?.xy_mm, probe?.grip_mm, gripper?.xy_mm].filter(isPoint);
     // +X ist im Grundriss oben, +Y links. Gleiche Längen haben auf beiden Achsen denselben Maßstab.
     const xs = points.map(p => p[0]), ys = points.map(p => p[1]);
     const loX = Math.min(...xs), hiX = Math.max(...xs), loY = Math.min(...ys), hiY = Math.max(...ys);
@@ -392,9 +397,10 @@
       ctx.fillStyle = "rgba(75,151,180,.12)"; ctx.fill();
       line(ctx, loop, colors.corner, 1.6);
     }
+    window.clankiWorkspace?.drawFootprints(ctx, project);
     references.forEach((p, i) => point(ctx, project(p), colors.corner, String(i + 1), i === selected ? "ring" : "dot"));
     point(ctx, project([0,0]), "#dce6e9", "Arm-Basis");
-    const knownCamera = Number.isFinite(draft.camera_x_m) && Number.isFinite(draft.camera_y_m);
+    const knownCamera = Number.isFinite(draft?.camera_x_m) && Number.isFinite(draft?.camera_y_m);
     point(ctx, project(camera), colors.camera, knownCamera ? "Kamera" : "Kamera ≈", "cross");
     point(ctx, project(gripper?.xy_mm), "#ffffff", "Greifer", "cross");
     if (probe) {
@@ -444,6 +450,7 @@
     else if (next.arm_available === false && status.arm_available !== false) message("cal-arm-status", "Kein Arm verbunden.");
     if (next.grip_message && next.grip_message !== status.grip_message) message("cal-grip-status", next.grip_message);
     status = next;
+    window.dispatchEvent(new CustomEvent("clanki-arm-status", {detail: status}));
     const names = Array.isArray(next.tools) ? next.tools : [];
     const key = JSON.stringify(names);
     const box = $("cal-grip-tools");
@@ -473,9 +480,9 @@
     const button = event.target.closest("[data-cal-action]");
     if (!button || button.disabled || busyAction) return;
     const action = button.dataset.calAction;
-    if (["auto", "grip"].includes(action) && dirty()) return;
+    if (["auto", "grip"].includes(action) && (dirty() || window.clankiWorkspace?.dirty())) return;
     busyAction = true; controls();
-    const target = ["grip", "tools"].includes(action) ? "cal-grip-status" : "cal-arm-status";
+    const target = button.closest("#arbeitsraum") ? "zone-arm-status" : ["grip", "tools"].includes(action) ? "cal-grip-status" : "cal-arm-status";
     try {
       const request = {action};
       if (button.dataset.name) request.name = button.dataset.name;
@@ -487,6 +494,8 @@
   });
   new ResizeObserver(render).observe($("cal-camera"));
   window.addEventListener("resize", render);
+  window.addEventListener("clanki-workspace-changed", () => { mapView(); controls(); });
+  window.addEventListener("clanki-workspace-control", event => showStatus(event.detail));
   controls(); reload(); frames(); poll();
   setInterval(poll, 2200);
   setInterval(() => {

@@ -2,6 +2,7 @@
 <section id="calibration">
   <div class="cal-title">
     <hgroup><h2>Tisch und Greifer einmessen</h2><p>Armkoordinaten in Millimetern. +X zeigt vom Arm weg, +Y nach links.</p></hgroup>
+    <a href="#arbeitsraum">Sperrzonen und Greifer</a>
   </div>
   <div class="cal-workspace">
   <div class="cal-monitor" id="cal-live">
@@ -16,7 +17,8 @@
     <article><header><strong>Armkoordinaten</strong><small>Draufsicht · mm</small></header>
       <canvas id="cal-map" width="640" height="480" aria-label="Kartesischer Grundriss mit Arm, Tischmarken, Kamera und Greifziel"></canvas>
       <footer class="cal-legend"><span class="cal-corner-color">Tischmarken</span><span class="cal-probe-color">Prüfpunkt</span>
-        <span class="cal-grip-color">Greifziel</span><span class="cal-mount-color">Kamera</span></footer>
+        <span class="cal-grip-color">Greifziel</span><span class="cal-mount-color">Kamera</span>
+        <span class="zone-active-color" id="zone-legend" hidden>Sperrzone</span></footer>
     </article>
   </div>
   <p id="cal-preview-state" class="cal-state" role="status"></p>
@@ -82,6 +84,55 @@
       <label>Prüfpunkt über Tisch (mm)<input id="cal-probe-height" type="number" step="any" min="0" value="0"></label>
       <output id="cal-probe-readout">Prüfpunkt und Greifziel erscheinen nach dem Einmessen.</output>
     </article>
+    <article id="arbeitsraum">
+      <h3>Sperrzonen und Greifer</h3>
+      <p class="cal-hint">Jede Sperrzone ist ein Quader im Koordinatensystem des Arms. Zwei gegenüberliegende Ecken genügen. Weitere Punkte erweitern den Quader bis zum kleinsten und größten X, Y und Z.</p>
+      <label>Sperrzone auswählen<select id="zone-list" aria-label="Sperrzone auswählen"></select></label>
+      <div class="cal-buttons"><button type="button" class="secondary" id="zone-add">Zone anlegen</button>
+        <button type="button" class="secondary outline" id="zone-remove">Zone entfernen</button></div>
+      <div id="zone-editor" hidden>
+        <label>Name der Zone<input id="zone-name" maxlength="80"></label>
+        <label>Messpunkt<select id="zone-points"></select></label>
+        <div class="cal-fields cal-triplet">
+          <label>X (mm)<input type="number" step="any" min="-2000" max="2000" data-zone-axis="0"></label>
+          <label>Y (mm)<input type="number" step="any" min="-2000" max="2000" data-zone-axis="1"></label>
+          <label>Z (mm)<input type="number" step="any" min="-2000" max="2000" data-zone-axis="2"></label>
+        </div>
+        <div class="cal-buttons zone-compact">
+          <button type="button" id="zone-capture">Armposition hinzufügen</button>
+          <button type="button" class="secondary outline" id="zone-point-add">Punkt eingeben</button>
+          <button type="button" class="secondary" id="zone-move">Punkt langsam anfahren</button>
+          <button type="button" class="secondary outline" id="zone-remeasure">Punkt neu messen</button>
+          <button type="button" class="secondary outline" id="zone-point-remove">Punkt entfernen</button>
+        </div>
+        <p class="cal-hint">Zum Führen von Hand den Arm festhalten und die Motoren lösen. Zum Anfahren die Motoren festsetzen. Dabei gelten die gespeicherten Sperrzonen. Mit „Punkt neu messen“ die erreichte Position übernehmen.</p>
+        <div class="cal-buttons zone-compact">
+          <button type="button" class="secondary" data-cal-action="loose">Motoren lösen</button>
+          <button type="button" class="secondary" data-cal-action="reset">Motoren festsetzen</button>
+        </div>
+        <p id="zone-arm-status" role="status" class="cal-hint"></p>
+      </div>
+      <figure id="zone-section" hidden>
+        <figcaption>Seitenansicht X/Z · mm</figcaption>
+        <canvas id="zone-elevation" width="600" height="180" aria-label="Seitenansicht der Sperrzonen mit Höhe relativ zur Arm-Basis"></canvas>
+        <p id="zone-dimensions" class="cal-hint"></p>
+      </figure>
+      <h4>Greifer für die Kollisionsprüfung</h4>
+      <div class="cal-fields">
+        <label>Länge (mm)<input type="number" min="0" max="1000" step="any" data-work-field="gripper_length_mm"></label>
+        <label>Breite (mm)<input type="number" min="0" max="1000" step="any" data-work-field="gripper_width_mm"></label>
+        <label>Höhe (mm)<input type="number" min="0" max="1000" step="any" data-work-field="gripper_height_mm"></label>
+        <label>Sicherheitsabstand (mm)<input type="number" min="0" max="1000" step="any" data-work-field="clearance_mm"></label>
+      </div>
+      <h4>Greifbare Werkzeuge</h4>
+      <div class="cal-fields">
+        <label>Maximale Backenöffnung (mm)<input type="number" min="0" max="300" step="any" data-grasp-field="max_opening_mm"></label>
+        <label>Maximale Schräglage (°)<input type="number" min="0" max="90" step="any" data-grasp-field="max_skew_deg"></label>
+      </div>
+      <div class="cal-buttons"><button type="button" id="zone-save" disabled>Sperrzonen und Greifer speichern</button>
+        <button type="button" class="secondary outline" id="zone-reload">Neu laden</button></div>
+      <p class="cal-state" id="zone-state" role="status">Arbeitsraum wird geladen …</p>
+    </article>
     <article id="greiftest">
       <h3>Greiftest</h3>
       {{GREIFTEST}}
@@ -90,4 +141,5 @@
   </div>
   <a href="#cal-live" class="cal-return">Zur Liveansicht</a>
 </section>
+<script src="/workspace.js" defer></script>
 <script src="/calibration.js" defer></script>

@@ -9,9 +9,16 @@ from typing import Protocol
 
 TOOLS = ["screwdriver", "wrench", "t_wrench", "ratchet", "pump_pliers", "pliers"]
 TABLE_LEVELS = ["low", "grab", "handover"]
+FIST_OFFER_RANGE_MM = 450.0  # Kalibrierknopf: maximaler Handabstand für ein Angebot am stehenden Roboter
+FIST_CLEARANCE_MM = 150.0  # Kalibrierknopf: Abstand, vor dem die simulierte Annäherung endet
 
 
 class Robot(Protocol):
+    arm: str
+    holding: str | None
+    manual_grip: bool
+    v: float
+    w: float
     def drive(self, v: float, w: float) -> None: ...  # m/s vorwärts, rad/s links
     def scan(self) -> list[tuple[float, float]]: ...  # LiDAR: [(winkel, distanz)], 0 = vorn
     def person(self) -> tuple[float, float] | None: ...  # Vorderkamera: (winkel, distanz) oder None
@@ -20,6 +27,10 @@ class Robot(Protocol):
     def arm_pick(self, name: str, x: float, y: float) -> None: ...
     def arm_handover(self) -> None: ...
     def arm_release(self) -> None: ...  # Greifer auf, Arm zurück in Ruhepose
+    def operator_grip(self, closed: bool) -> str: ...  # nur die Backen an Ort und Stelle betätigen
+    def offer_fistbump(self) -> None: ...  # gezieltes Angebot oder ValueError mit Grund
+    def fistbump_ready(self) -> bool: ...  # stationär bereit; bei Handverlust ValueError
+    def end_fistbump(self) -> None: ...  # an Ort und Stelle beenden
     def busy(self) -> bool: ...
 
 
@@ -50,6 +61,9 @@ class FakeRobot:
         self.arm = "home"  # home | holding | handover
         self.holding = None
         self._busy_until = 0.0
+        self.manual_grip = False
+        self.gripper_mm = (260.0, 0.0, 150.0)
+        self._fist_stroke = None
 
     # --- Robot-Schnittstelle ---
     def drive(self, v, w):
@@ -97,7 +111,64 @@ class FakeRobot:
 
     def arm_release(self):
         self.holding, self.arm = None, "home"
+        self.manual_grip = False
         self._hold(1.5)
+
+    def operator_grip(self, closed):
+        if self.holding is not None or self.busy():
+            raise ValueError("Der Arm ist belegt.")
+        self.manual_grip = closed
+        return "Greifer an Ort und Stelle geschlossen." if closed else "Greifer an Ort und Stelle geöffnet."
+
+    def _seen_hand_mm(self):
+        person = self.person()
+        if person is None:
+            return None
+        angle, distance = person
+        hand_distance = max(0.0, distance - 0.30) * 1000
+        return (hand_distance * math.cos(angle), hand_distance * math.sin(angle), 150.0)
+
+    def offer_fistbump(self):
+        hand = self._seen_hand_mm()
+        if hand is None:
+            raise ValueError("Keine aktuelle Hand im Bild. Bitte die Hand zeigen.")
+        if self.holding is not None or self.busy() or self.v or self.w:
+            raise ValueError("Für einen Fistbump müssen Fahrbasis und leerer Arm frei stehen.")
+        distance = math.dist(hand, self.gripper_mm)
+        if distance > FIST_OFFER_RANGE_MM:
+            raise ValueError("Die Hand ist zu weit vom Greifer entfernt.")
+        if distance < FIST_CLEARANCE_MM and not self.manual_grip:
+            raise ValueError("Hand zum Schließen des leeren Greifers etwas zurücknehmen.")
+        self.manual_grip = True
+        # Ein fester, höchstens 20 mm langer Hub in einer Sekunde. Die Hand bestimmt
+        # das Ziel nur zu Beginn und legt den restlichen Weg zum stehenden Greifer zurück.
+        travel = min(20.0, max(0.0, distance - FIST_CLEARANCE_MM))
+        self._fist_stroke = None
+        if travel:
+            target = tuple(a + (b - a) * travel / distance for a, b in zip(self.gripper_mm, hand))
+            self._fist_stroke = (self.gripper_mm, target, self.clock())
+        self.arm = "fistbump"
+
+    def fistbump_ready(self):
+        hand = self._seen_hand_mm()
+        if hand is None or math.dist(hand, self.gripper_mm) > FIST_OFFER_RANGE_MM or self.v or self.w:
+            raise ValueError("Hand verloren oder Basis bewegt.")
+        if self._fist_stroke:
+            start, target, stamp = self._fist_stroke
+            progress = min(1.0, max(0.0, self.clock() - stamp))
+            next_pos = tuple(a + (b - a) * progress for a, b in zip(start, target))
+            if math.dist(hand, next_pos) < FIST_CLEARANCE_MM:
+                raise ValueError("Die Hand ist der Annäherung zu nahe gekommen.")
+            self.gripper_mm = next_pos
+            if progress < 1:
+                return False
+            self._fist_stroke = None
+        return True
+
+    def end_fistbump(self):
+        self._fist_stroke = None
+        if self.arm == "fistbump":
+            self.arm = "home"
 
     def busy(self):
         return self.clock() < self._busy_until

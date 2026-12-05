@@ -1,6 +1,6 @@
 """Clanki auf dem echten Roboter: Ablaufsteuerung + RealRobot (+ Sprache).
 
-  uv run run.py            Befehle tippen: bring <werkzeug> | come | table <höhe> | release | stop | see | quit
+  uv run run.py            Befehle tippen: bring <werkzeug> | come | table <höhe> | grip | open | fistbump | release | stop | see | quit
   uv run run.py --voice    Sprache (Wake-Word bzw. Enter = reden)
   --http [PORT]            Stream + Knöpfe im Browser (Standard 8080), --full Vollbild am Pi-Monitor
 """
@@ -23,7 +23,11 @@ def command(brain, line):
         "bring": lambda: brain.bring(arg),
         "come": brain.come,
         "table": lambda: brain.set_table(arg),
-        "release": brain.release,
+        "release": lambda: brain.open_grip() if brain.state == "IDLE" and brain.robot.holding is None else brain.release(),
+        "grip": brain.grip,
+        "open": brain.open_grip,
+        "fistbump": brain.fistbump,
+        "armstatus": lambda: brain.operator_status,
         "stop": brain.stop,
         "see": brain.describe,
     }

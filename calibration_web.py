@@ -19,6 +19,36 @@ class CalibrationConflict(ValueError):
     """Der Entwurf passt nicht mehr zur gespeicherten Einmessung."""
 
 
+WORKSPACE_FIELDS = ("arm_workspace", "grasp_settings")
+
+
+def section_revision(data):
+    encoded = json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def camera_revision(record):
+    return section_revision({key: value for key, value in record.items() if key not in WORKSPACE_FIELDS})
+
+
+def grasp_settings(record):
+    from vision import GRIP_MAX_MM, MAX_SKEW
+    values = record.get("grasp_settings", {})
+    if not isinstance(values, dict):
+        raise ValueError("Greifereinstellungen müssen Zahlen für Öffnung und Schräglage enthalten.")
+    width = finite(values.get("max_opening_mm", GRIP_MAX_MM))
+    angle = finite(values.get("max_skew_deg", math.degrees(MAX_SKEW)))
+    if not 0 < width <= 300 or not 0 <= angle <= 90:
+        raise ValueError("Öffnungsweite muss über 0 bis 300 mm, Schräglage zwischen 0 und 90 Grad liegen.")
+    return {"max_opening_mm": width, "max_skew_deg": angle}
+
+
+def workspace_state(record):
+    from arm_workspace import Workspace
+    settings = {"arm_workspace": Workspace.from_record(record).as_dict(), "grasp_settings": grasp_settings(record)}
+    return {**settings, "revision": section_revision(settings)}
+
+
 def read_record(path):
     try:
         content = Path(path).read_bytes()

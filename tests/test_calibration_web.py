@@ -109,6 +109,50 @@ class CalibrationWebTests(unittest.TestCase):
             self.api("/armcal/control", {"action": "loose"})
         self.assertEqual(err.exception.code, 409)
 
+    def test_workspace_works_without_camera_and_survives_a_pending_camera_save(self):
+        camera = self.api("/armcal/state")
+        initial = self.api("/armcal/workspace")
+        payload = json.loads(json.dumps(initial))
+        payload["arm_workspace"]["zones"] = [
+            {"name": "Kamerahalter", "points_mm": [[200, 150, 100], [240, 190, 160]]}]
+        payload["grasp_settings"] = {"max_opening_mm": 35, "max_skew_deg": 20}
+        with patch.object(self.robot, "table_raw_frame", side_effect=RuntimeError("Kamera aus")):
+            saved = self.api("/armcal/workspace", payload)
+            self.assertEqual(self.api("/armcal/workspace"), saved)
+            self.assertEqual(self.robot.grasp_settings, payload["grasp_settings"])
+            with self.assertRaises(HTTPError) as err:
+                self.api("/armcal/workspace", initial)
+            self.assertEqual(err.exception.code, 409)
+        camera["draft"]["raw_pixels"] = self.fixture.corners
+        self.api("/armcal/save", camera)
+        self.assertEqual(self.api("/armcal/workspace"), saved)
+        self.assertEqual(cal.read_record(self.path)[0]["arm_workspace"], saved["arm_workspace"])
+
+    def test_invalid_workspace_edits_keep_last_saved_profile(self):
+        state = self.api("/armcal/workspace")
+        state["arm_workspace"]["zones"] = [{"name": "Werkbank", "points_mm": [[0, 0, 0], [1, 1, 0]]}]
+        with self.assertRaises(HTTPError) as err:
+            self.api("/armcal/workspace", state)
+        self.assertEqual(err.exception.code, 400)
+        state["arm_workspace"]["zones"] = []
+        state["grasp_settings"]["max_skew_deg"] = -1
+        with self.assertRaises(HTTPError) as err:
+            self.api("/armcal/workspace", state)
+        self.assertEqual(err.exception.code, 400)
+        self.assertFalse(self.path.exists())
+
+    def test_grasp_limits_apply_at_the_measured_grasp_point(self):
+        v = self.robot._table[0]
+        v.H = np.diag([.001, .001, 1.])
+        self.robot.table_dets = [{"name": "pliers", "center": (250, 0), "angle": 0.1, "conf": 1,
+                                 "poly": [[220, -20], [280, -20], [280, 20], [220, 20]]}]
+        self.robot.grasp_settings = {"max_opening_mm": 45, "max_skew_deg": 15}
+        self.assertIsNone(self.robot.grasp_problem("pliers"))
+        self.robot.grasp_settings["max_opening_mm"] = 39
+        self.assertEqual(self.robot.grasp_problem("pliers"), "wide")
+        self.robot.grasp_settings["max_skew_deg"] = 5
+        self.assertEqual(self.robot.grasp_problem("pliers"), "skew")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ gegeben wird nur, wenn die Person wirklich da ist.
 import math
 import queue
 import random
+import time
 
 from robot import TABLE_LEVELS
 
@@ -54,6 +55,7 @@ RELEASE_DELAY = 1.0  # s nach dem Ankommen an der Hand, bevor auf "danke" losgel
 STUCK_AFTER = 6.0  # s ohne Fortschritt
 PROGRESS = 0.15    # m: so viel näher zählt als Fortschritt
 WAIT_FOR_PERSON = 60.0  # s warten, dass die Person herkommt, dann aufgeben
+FIST_OFFER_SECONDS = 8.0  # Kalibrierknopf: danach endet das Angebot an Ort und Stelle
 
 
 class Brain:
@@ -66,12 +68,18 @@ class Brain:
         self.timer = 0.0
         self.cmd = (0.0, 0.0)
         self.last = None
+        self.operator_status = ""
+        self._operator_generation = 0
 
     def _say(self, key, **kw):
         self.say(random.choice(LINES[key]).format(**kw))
 
     # --- Befehle (thread-sicher) ---
     def bring(self, tool):
+        if self.robot.arm == "blocked":
+            return "Armauftrag abgebrochen. Greifer prüfen und mit „Loslassen“ vor Ort öffnen."
+        if getattr(self.robot, "manual_grip", False):
+            return "Der Greifer wurde manuell geschlossen. Vor einem Holauftrag Loslassen wählen."
         seen = self.robot.tools(max_age=5)  # gemerkte Erkennung: Antwort im Gespräch sofort statt nach 1–2 s
         if tool not in seen:
             return f"{tool} liegt nicht auf dem Tisch. Ich sehe: {', '.join(seen) or 'nichts'}."
@@ -91,12 +99,44 @@ class Brain:
         return "Okay."
 
     def release(self):
+        if self.state == "FISTBUMP" or self.robot.arm == "blocked" or (
+                self.state == "IDLE" and self.robot.holding is None and getattr(self.robot, "manual_grip", False)):
+            return self.open_grip()
         if self.robot.arm != "handover" and self.state != "HANDOVER":
             return "Ich halte gerade nichts hin, da gibt es nichts loszulassen."  # ehrlich, sonst behauptet der Agent es
         self.q.put(("release", None))
         return "Lasse los."
 
+    def grip(self):
+        return self._request_operator("grip")
+
+    def open_grip(self):
+        return self._request_operator("open")
+
+    def fistbump(self):
+        return self._request_operator("fistbump")
+
+    def _request_operator(self, action):
+        if self.robot.holding is not None:
+            return "Der Greifer hält ein Werkzeug. Bei der Übergabe Loslassen verwenden."
+        if self.state != "IDLE" and not (self.state == "FISTBUMP" and action == "open"):
+            return "Der Roboter hat einen laufenden Auftrag."
+        if self.robot.arm == "blocked" and action != "open":
+            return "Armposition prüfen. Erst mit Loslassen den Greifer an Ort und Stelle öffnen."
+        self.q.put((action, self._operator_generation))
+        return "Fistbump angefragt." if action == "fistbump" else "Greiferbefehl angefragt."
+
+    def _operator_message(self, message):
+        self.operator_status = message
+        self.say(message)
+
+    def _finish_fistbump(self, message):
+        self.robot.end_fistbump()
+        self._to("IDLE")
+        self._operator_message(message)
+
     def stop(self):
+        self._operator_generation += 1
         self._drive(0, 0)  # sofort, nicht erst im nächsten tick
         self.q.put(("stop", None))
         return "Gestoppt."
@@ -109,6 +149,14 @@ class Brain:
 
     # --- Hauptschleife ---
     def tick(self, dt):
+        if reason := getattr(self.robot, "arm_error", None):
+            self.robot.arm_error = None
+            self._drive(0, 0)
+            if self.state == "FISTBUMP":
+                self.robot.end_fistbump()
+            self._to("IDLE")
+            self.say(f"Armauftrag abgebrochen: {reason}")
+            return
         while not self.q.empty():
             self._handle(*self.q.get())
         r = self.robot
@@ -129,7 +177,20 @@ class Brain:
                     self._to("PICK")  # neu erkennen, neu greifen
                 return
 
-        if self.state == "PICK" and not r.busy():
+        if self.state == "FISTBUMP":
+            if self.timer >= FIST_OFFER_SECONDS or time.monotonic() >= self._offer_deadline:
+                self._finish_fistbump("Fistbump-Angebot beendet. Der Greifer bleibt an Ort und Stelle.")
+            else:
+                try:
+                    ready = r.fistbump_ready()
+                except (ValueError, RuntimeError, OSError) as exc:
+                    self._finish_fistbump(f"Fistbump beendet. {exc}")
+                else:
+                    if ready and not self._fist_ready:
+                        self._fist_ready = True
+                        self._operator_message("Fistbump bereit. Der Greifer steht still. Du kannst ihn sanft antippen.")
+
+        elif self.state == "PICK" and not r.busy():
             if r.level != "grab":
                 r.table("grab")
             elif r.arm != "holding":
@@ -254,10 +315,44 @@ class Brain:
 
     def _handle(self, cmd, arg):
         r = self.robot
+        if self.state == "FISTBUMP":
+            if cmd in ("stop", "open"):
+                self._finish_fistbump("Fistbump abgebrochen. Der Greifer bleibt an Ort und Stelle.")
+            else:
+                self._operator_message("Der Fistbump läuft. Zum Beenden Stopp drücken.")
+                return
         if cmd == "stop":
             self._drive(0, 0)
             self._to("IDLE")
+        elif cmd in ("fistbump", "grip", "open"):
+            if arg != self._operator_generation:
+                return
+            if (self.state != "IDLE" or r.holding is not None or r.busy() or r.v or r.w
+                    or (r.arm == "blocked" and cmd != "open")):
+                self._operator_message("Arm oder Fahrbasis ist belegt. Bedienbefehl verworfen.")
+                return
+            try:
+                if cmd == "fistbump":
+                    r.offer_fistbump()
+                    if arg != self._operator_generation:
+                        r.end_fistbump()
+                        self._operator_message("Fistbump abgebrochen.")
+                        return
+                    self._to("FISTBUMP")
+                    self._fist_ready = False
+                    self._offer_deadline = time.monotonic() + FIST_OFFER_SECONDS
+                    self.operator_status = "Fistbump wird vorbereitet."
+                else:
+                    self._operator_message(r.operator_grip(cmd == "grip"))
+            except (ValueError, RuntimeError, OSError) as exc:
+                self._operator_message(str(exc))
         elif cmd == "bring":
+            if r.arm == "blocked":
+                self.say("Greifzustand ungeklärt. Vor dem nächsten Auftrag den Greifer prüfen.")
+                return
+            if getattr(r, "manual_grip", False):
+                self.say("Manueller Griff aktiv. Erst mit Loslassen vor Ort öffnen.")
+                return
             self.goal, self.tool, self.drops = "bring", arg, 0
             self._to("FIND_PERSON")
         elif cmd == "come":

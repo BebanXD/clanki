@@ -267,26 +267,32 @@ MAX_SKEW = math.radians(45)  # so schräg zur Armrichtung geht noch
 GRIP_MAX_MM = 60.0           # Öffnungsweite des Greifers (nachmessen!)
 
 
-def grasp_check(H, poly, center, angle):
+def grasp_check(H, poly, center, angle, *, max_opening_mm=GRIP_MAX_MM, max_skew_deg=math.degrees(MAX_SKEW)):
     """Kann der Greifer hier überhaupt zupacken? -> None, "skew" (zu schräg) oder "wide" (zu breit)."""
     p = np.array(to_table(H, center))
     q = np.array(to_table(H, (center[0] + 10 * math.cos(angle), center[1] + 10 * math.sin(angle))))
     radial = math.atan2(p[1], p[0])
     axis = math.atan2(*(q - p)[::-1])
-    if abs(math.remainder(axis - radial, math.pi)) > MAX_SKEW:
+    if abs(math.remainder(axis - radial, math.pi)) > math.radians(max_skew_deg):
         return "skew"
     # Breite quer zur Armrichtung durch den Greifpunkt, in mm auf dem Tisch
     mm = cv2.perspectiveTransform(np.float32(poly).reshape(-1, 1, 2), H).reshape(-1, 2) * 1000
     across = np.array([-math.sin(radial), math.cos(radial)])
-    inside = [cv2.pointPolygonTest(mm, tuple(map(float, p * 1000 + t * across)), False) >= 0 for t in range(-150, 151)]
-    if not inside[150]:
+    def inside(t):
+        return cv2.pointPolygonTest(mm, tuple(map(float, p * 1000 + t * across)), False) >= 0
+
+    if not inside(0):
         return None  # Greifpunkt knapp neben der Kontur (Rundung): nicht blockieren
-    lo = hi = 150
-    while lo > 0 and inside[lo - 1]:
+    lo = hi = 0
+    while inside(lo - 1):
         lo -= 1
-    while hi < 300 and inside[hi + 1]:
+        if -lo > max_opening_mm:
+            return "wide"
+    while inside(hi + 1):
         hi += 1
-    return "wide" if hi - lo > GRIP_MAX_MM else None
+        if hi - lo > max_opening_mm:
+            return "wide"
+    return None
 
 
 GRIP_DIFF = 35      # Graustufen: so viel Unterschied zum Bild vor dem Griff = Arm

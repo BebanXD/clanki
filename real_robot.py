@@ -164,6 +164,8 @@ class RealRobot:
         self._hand = None  # ((x, y) Pixel, (h, w) Bild, zeitpunkt) der ausgestreckten Hand (Vorderkamera)
         self.front_person = None  # Erkennung der Hauptperson (nächste per LiDAR), für die Anzeige
         self._arm_lock = threading.Lock()
+        if self.arm_dev:  # Arm beim Start aus dem Kamerabild
+            threading.Timer(0.5, lambda: self._arm_job(lambda a: a.rest(), 0)).start()
         self._front = self._table = None
         self._table_lock = threading.Lock()
         self._detect_lock = threading.Lock()
@@ -792,7 +794,7 @@ def armtest_run(robot, name):
             ok = a.pick(x, y)
             time.sleep(1.0)
             a.place(x, y)
-            a.park()
+            a.rest()
             held = "Greifer hielt es" if ok else "Greifer war leer (ganz zu), also daneben gegriffen"
             ARMTEST["msg"] = f"Fertig: {name} bei x {x:.0f}, y {y:.0f} mm gegriffen und abgelegt. {held}."
         except Exception as e:

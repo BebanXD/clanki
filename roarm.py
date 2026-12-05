@@ -30,9 +30,10 @@ def set_table_height(z_table_mm):
     Z_GRAB, Z_ABOVE = z_table_mm + GRAB_TABLE, z_table_mm + ABOVE_TABLE
 GRIP_OPEN, GRIP_CLOSED = 1.57, 3.14   # rad, aus json_cmd.h ("release"/"grab")
 HANDOVER = (300.0, 0.0, 200.0)        # mm: Übergabepose ohne gesehene Hand: geradeaus nach vorn zur Person
-# mm: Parkpose nah über dem Sockel, aus dem Blick der Tischkamera. Statt der Grundstellung (T:100 liegt weit vorn
-# über dem Tisch bei x≈320 und wird langsam angefahren) - spart bei jedem Loslassen/Fehlgriff Sekunden. Kalibrierknopf
-PARK = (150.0, 0.0, 150.0)
+# Ruhepose (rad, per Gelenkwinkel T:102): Oberarm senkrecht hoch, Unterarm senkrecht nach unten eingeklappt - steht
+# schmal neben dem Sockel und stört die Tischkamera nicht (Konrad 05.12.). base, shoulder (+ = runter), elbow (+ = runter,
+# 1.57 = waagerecht, 3.14 = senkrecht nach unten). Kalibrierknopf
+REST = (0.0, 0.0, 3.14)
 # Geschwindigkeiten (Firmware "spd", linear: 2x Wert = 2x so schnell; Beispiel dort 0.25). Jede Fahrt der Firmware
 # beschleunigt und bremst sanft (Bezier). Tragend begrenzt man die Beschleunigung, sonst rutscht das Werkzeug raus:
 # langsam losreißen, dann zügig.
@@ -177,13 +178,17 @@ class RoArm:
     def handover(self):
         self.move(*HANDOVER, spd=SPEED_CARRY)
 
-    def park(self):
-        self.move(*PARK)
+    def rest(self):
+        """In die Ruhepose (aus dem Kamerabild). Greifer bleibt, wie er ist."""
+        self.s.reset_input_buffer()
+        b, sh, el = REST
+        self.send(T=102, base=b, shoulder=sh, elbow=el, hand=self.t, spd=0, acc=10)
+        self.wait()
 
     def release(self):
         self.grip(False, wait=False)
         time.sleep(0.4)  # erst loslassen, dann wegziehen
-        self.park()
+        self.rest()
 
     def close(self):
         self.s.close()
@@ -243,7 +248,7 @@ def selftest():
     assert grips == [GRIP_OPEN, GRIP_CLOSED]
     arm.release()
     cmds = [c for c in arm.s.sent if c["T"] != 105]  # Positionsabfragen dazwischen ignorieren
-    assert cmds[-2]["cmd"] == GRIP_OPEN and (cmds[-1]["x"], cmds[-1]["y"], cmds[-1]["z"]) == PARK, cmds[-3:]
+    assert cmds[-2]["cmd"] == GRIP_OPEN and cmds[-1]["T"] == 102 and cmds[-1]["elbow"] == REST[2], cmds[-3:]
     assert not any(c["T"] == 100 for c in arm.s.sent), "keine langsame Grundstellung im Ablauf"
     print("ok")
 

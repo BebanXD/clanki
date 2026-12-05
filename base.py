@@ -11,11 +11,11 @@ import threading
 import time
 
 LEFT, RIGHT = 11, 12
-# Vorwärts dreht links rückwärts, rechts vorwärts (getestet 05.12.: +800/-800 fuhr gerade rückwärts)
+# Vorwärts dreht links rückwärts, rechts vorwärts (getestet 05.12.: +800/-800 fuhr rückwärts, drive(0.1, 0) vorwärts)
 SIGN = {LEFT: -1, RIGHT: +1}
 # Kalibrierknöpfe: an der echten Basis nachmessen
 WHEEL_D = 0.073       # m Raddurchmesser (Konrad 05.12.)
-TRACK = 0.40          # m Abstand der Antriebsräder (Mitte zu Mitte)
+TRACK = 0.40          # m Abstand der Antriebsräder (Mitte zu Mitte), gemessen 05.12.
 STEPS_REV = 4096      # Servo-Schritte je Umdrehung
 MAX_STEPS = 2400      # Schritte/s, höchste Raddrehzahl
 ACC = 50              # Servo-Beschleunigung (0 = sofort)

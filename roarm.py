@@ -55,7 +55,7 @@ def find_port(exclude=()):
     for port in dict.fromkeys(os.path.realpath(p) for p in ports):
         try:
             arm = RoArm(port)
-            for _ in range(2):  # falls der ESP32 doch neu startet: kurz warten, nochmal fragen
+            for _ in range(5):  # der ESP32 antwortet nach dem Öffnen erst nach ~2 s (gemessen 05.12.)
                 if arm.position():
                     return arm
                 time.sleep(0.8)

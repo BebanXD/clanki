@@ -73,6 +73,7 @@ class RoArm:
         self.s.setRTS(False)
         self.s.setDTR(False)
         self.t = GRIP_OPEN
+        self.pos = None  # (x, y, z) mm, zuletzt gemeldet
 
     def send(self, **cmd):
         self.s.write((json.dumps(cmd) + "\n").encode())
@@ -97,7 +98,9 @@ class RoArm:
     def position(self):
         """-> (x, y, z) in mm oder None."""
         m = self.feedback()
-        return (m["x"], m["y"], m["z"]) if m else None
+        if m:
+            self.pos = (m["x"], m["y"], m["z"])
+        return self.pos if m else None
 
     def wait(self):
         """Bis die laufende Fahrt fertig ist. Die Firmware arbeitet Befehle nacheinander ab und antwortet während
@@ -110,7 +113,8 @@ class RoArm:
             if line.startswith("{") and '"T":1051' in line.replace(" ", ""):
                 try:
                     m = json.loads(line)
-                    return m["x"], m["y"], m["z"]
+                    self.pos = (m["x"], m["y"], m["z"])  # zuletzt gemeldete Greiferposition (Werkzeugerkennung)
+                    return self.pos
                 except (ValueError, KeyError):
                     pass
         return None

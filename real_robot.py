@@ -211,6 +211,8 @@ class RealRobot:
             v, grab = self.table_source()
             frame = grab()
             with self._detect_lock:  # Stream-Auffrischung, Anfragen und Anlernen teilen sich das Modell
+                p = self.arm_dev.pos if self.arm_dev else None
+                v.arm_xy = (p[0] / 1000, p[1] / 1000) if p else None  # Arm selbst aus der Erkennung rechnen
                 all_dets = v.detect(frame)
             self.table_dets, self.table_frame = all_dets, frame  # Anzeige zeigt alles, auch "unknown"
             dets = [d for d in all_dets if d["name"] in TOOLS]

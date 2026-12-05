@@ -175,8 +175,25 @@ class Vision:
             out += [{"name": "person", "conf": c, "box": b, "center": ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2),
                      "angle": 0.0, "poly": None, "kpts": k} for c, b, k in self.person_detector(frame)]
         if self.tool_finder:
-            out += [d for d in self.tool_finder.detect(frame, self.roi) if not self.near_arm(d["poly"])]
+            out += [d for d in self.tool_finder.detect(frame, self.roi)
+                    if not self.near_arm(d["poly"]) and not self.on_arm(d["poly"])]
         return out
+
+    def on_arm(self, poly, share=0.5):
+        """Liegt das Teil überwiegend im Streifen Sockel -> Greifer (arm_xy = aktuelle Greiferposition in m, setzt
+        RealRobot vor jeder Erkennung)? Dann ist es der Arm selbst."""
+        if self.H is None or getattr(self, "arm_xy", None) is None:
+            return False
+        pts = cv2.perspectiveTransform(np.float32(poly).reshape(-1, 1, 2), self.H).reshape(-1, 2)
+        g = np.array(self.arm_xy, float)
+        length = float(np.linalg.norm(g))
+        if length < 1e-3:
+            return False
+        u = g / length
+        along = pts @ u
+        across = np.abs(pts @ np.array([-u[1], u[0]]))
+        inside = (along > -0.02) & (along < length + ARM_TIP_EXTRA) & (across < ARM_HALF_W)
+        return float(inside.mean()) > share
 
     def near_arm(self, poly):
         """Teil liegt am Arm-Sockel (Arm-Basis = (0, 0) der Tisch-Kalibrierung): Sockel/Arm, kein Werkzeug."""
@@ -234,6 +251,8 @@ def grasp(poly, at=None):
 
 
 ARM_ZONE_M = 0.10  # so nah an der Arm-Basis ist alles Sockel/Arm (wurde sonst als Ratsche erkannt)
+ARM_HALF_W = 0.05  # m: halbe Breite des Streifens Sockel -> Greifer, in dem der Arm von oben liegt (Kalibrierknopf)
+ARM_TIP_EXTRA = 0.06  # m: Streifen reicht so weit über die Greifermitte hinaus (Backen)
 
 # Greifer ohne drehbares Handgelenk, Backen schließen seitlich (quer zur Richtung Arm-Basis -> Greifpunkt):
 # das Werkzeug muss dort ungefähr in Armrichtung liegen und schmal genug sein. Kalibrierknöpfe:
@@ -543,6 +562,12 @@ def selftest():
     noisy[4] = (noisy[4][0] + 120, noisy[4][1])  # ein falsch erkannter Greifer
     Hf, err = fit_table(noisy, arm_pts)
     assert sorted(err)[-2] < 4 and max(err) > 50, err  # Ausreißer fällt auf, der Rest passt auf wenige mm
+    # Arm über dem Tisch (Greifer bei 0,3 | 0): Teil auf der Linie Sockel -> Greifer = Arm, daneben = Werkzeug
+    va = SimpleNamespace(H=H1, arm_xy=(0.3, 0.0))
+    on_line = [(150, -10), (280, -10), (280, 10), (150, 10)]
+    beside = [(150, 120), (280, 120), (280, 140), (150, 140)]
+    assert Vision.on_arm(va, on_line) and not Vision.on_arm(va, beside)
+    assert not Vision.on_arm(SimpleNamespace(H=H1, arm_xy=None), on_line)
     # Personenrichtung: links im Bild = positiver Winkel
     assert bearing(0, 640) > 0 > bearing(640, 640) and bearing(320, 640) == 0
     print("ok")

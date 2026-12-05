@@ -731,7 +731,8 @@ img.shot{width:100%;border-radius:var(--pico-border-radius)}
 
 def html(title, body, here=""):
     """Seitenrahmen für alle Browser-Seiten: Pico.css (liegt in web/, geht ohne Internet) + Navigation."""
-    links = [("/", "Stream"), ("/teach", "Anlernen"), ("/armcal", "Einmessen"), ("/armtest", "Greiftest")]
+    links = [("/", "Stream"), ("/drive", "Fahren"), ("/teach", "Anlernen"), ("/armcal", "Einmessen"),
+             ("/armtest", "Greiftest")]
     nav = "".join(f'<li><a href="{u}"{" aria-current=page" if u == here else ""}>{t}</a></li>' for u, t in links)
     return f"""<!doctype html><html lang=de data-theme=dark><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>{title} · Clanki</title>
@@ -909,7 +910,49 @@ PAGE = html("Stream", """<div class=cams>
 <small class=hint>25 s in 1,5–3 m Abstand quer vor dem Roboter gehen, sonst niemand im Bild</small></div>""", here="/")
 
 
-def serve(robot, port, wake=None, stop=None):
+def drive_page():
+    """Handsteuerung: Steuerkreuz (gedrückt halten = fahren, loslassen = stehen) + Aufträge per Knopf."""
+    tools = "".join(f'<button class=secondary data-cmd="bring {t}">{t}</button>' for t in TOOLS)
+    return html("Fahren", f"""<hgroup><h2>Fahren</h2><p>Pfeil gedrückt halten (Maus, Finger oder Pfeiltasten),
+loslassen hält an. Ein Fahrbefehl bricht einen laufenden Auftrag ab.</p></hgroup>
+<div class=cams><article><img src="/front" alt="Vorderkamera"></article>
+<article class=pad><div class=pad3>
+<span></span><button data-v=1 data-w=0 aria-label="vorwärts">▲</button><span></span>
+<button data-v=0 data-w=1 aria-label="links drehen">◀</button><button class=stop data-v=0 data-w=0>■</button>
+<button data-v=0 data-w=-1 aria-label="rechts drehen">▶</button>
+<span></span><button data-v=-1 data-w=0 aria-label="rückwärts">▼</button><span></span></div>
+<label>Tempo <output id=sv>0.15</output> m/s<input id=speed type=range min=0.05 max=0.3 step=0.05 value=0.15
+oninput="sv.value=this.value"></label>
+<h4>Aufträge</h4><div class=actions>{tools}</div>
+<div class=actions><button data-cmd="come">Komm her</button><button data-cmd="release">Loslassen</button>
+<button class=secondary data-cmd="table handover">Tisch hoch</button>
+<button class=secondary data-cmd="table low">Tisch runter</button></div>
+<p id=msg class=msg></p></article></div>
+<style>.pad3{{display:grid;grid-template-columns:repeat(3,4.5rem);gap:.5rem;justify-content:center;margin-bottom:1rem}}
+.pad3 button{{height:4.5rem;font-size:1.6rem;margin:0;touch-action:none}}</style>
+<script>
+let timer = null, cur = null;
+const send = (v, w) => fetch(`/drive?v=${{v}}&w=${{w}}`, {{method: "POST"}});
+function go(b) {{
+  const s = +speed.value, v = b.dataset.v * s, w = b.dataset.w * s * 4;
+  stopDrive(); cur = b; send(v, w); timer = setInterval(() => send(v, w), 200);
+}}
+function stopDrive() {{ if (timer) clearInterval(timer); timer = null; if (cur) send(0, 0); cur = null; }}
+document.querySelectorAll(".pad3 button").forEach(b => {{
+  b.addEventListener("pointerdown", e => {{ e.preventDefault(); b.setPointerCapture(e.pointerId); go(b); }});
+  ["pointerup", "pointercancel", "lostpointercapture"].forEach(t => b.addEventListener(t, stopDrive));
+}});
+const pads = [...document.querySelectorAll(".pad3 button")].filter(b => b.dataset.v !== undefined);
+const byKey = {{ArrowUp: pads[0], ArrowLeft: pads[1], ArrowRight: pads[3], ArrowDown: pads[4]}};
+addEventListener("keydown", e => {{ if (byKey[e.key] && !e.repeat) {{ e.preventDefault(); go(byKey[e.key]); }} }});
+addEventListener("keyup", e => {{ if (byKey[e.key]) stopDrive(); }});
+addEventListener("blur", stopDrive);
+document.querySelectorAll("[data-cmd]").forEach(b => b.addEventListener("click", () =>
+  fetch("/cmd", {{method: "POST", body: b.dataset.cmd}}).then(r => r.text()).then(t => msg.textContent = t)));
+</script>""", here="/drive")
+
+
+def serve(robot, port, wake=None, stop=None, command=None, abort=None):
     """MJPEG-Stream von compose() unter http://<pi>:port/ (im Browser öffnen)."""
     import cv2
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -998,6 +1041,12 @@ def serve(robot, port, wake=None, stop=None):
                 self.send_header("Location", "/")
                 self.end_headers()
                 return
+            if self.path == "/drive":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(drive_page().encode())
+                return
             if self.path in ("/teach", "/teach.jpg"):
                 if self.path == "/teach.jpg":  # das beim Seitenaufruf eingefrorene Bild
                     body, kind = TEACH.get("jpg", b""), "image/jpeg"
@@ -1056,6 +1105,24 @@ def serve(robot, port, wake=None, stop=None):
         def do_POST(self):
             if self.path == "/stop":
                 self._stop()
+                return
+            if self.path.startswith("/drive"):  # Handsteuerung: v m/s, w rad/s (RealRobot begrenzt beides)
+                from urllib.parse import parse_qs, urlparse
+                q = {k: float(v[0]) for k, v in parse_qs(urlparse(self.path).query).items()}
+                v, w = q.get("v", 0.0), q.get("w", 0.0)
+                if (v or w) and abort:
+                    abort()  # laufenden Auftrag abbrechen, sonst steuern zwei gleichzeitig
+                robot.drive(v, w)
+                self.send_response(204)
+                self.end_headers()
+                return
+            if self.path == "/cmd" and command:  # Auftrag per Knopf, wie getippt (bring <werkzeug>, come, …)
+                line = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
+                answer = command(line)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(str(answer).encode())
                 return
             from urllib.parse import parse_qs
             form = {k: v[0] for k, v in parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode()).items()}

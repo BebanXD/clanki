@@ -45,14 +45,17 @@ def main():
         CHAT.append(text)
 
     brain = Brain(robot, say=say)
-    if "--voice" in sys.argv:
+    # CLANKI_VOICE=0 (z. B. in ~/.config/clanki.env): ohne ElevenLabs, Steuerung nur über Browser/Tastatur
+    if "--voice" in sys.argv and os.environ.get("CLANKI_VOICE", "1") != "0":
         from voice import Voice
         voice = Voice(brain, log=chat_log)
         voice.start()
     if "--http" in sys.argv:
         i = sys.argv.index("--http")
         port = int(sys.argv[i + 1]) if i + 1 < len(sys.argv) and sys.argv[i + 1].isdigit() else 8080
-        serve(robot, port, wake=voice.wake if voice else None, stop=brain.stop)
+        serve(robot, port, wake=voice.wake if voice else None, stop=brain.stop,
+              command=lambda line: command(brain, line),
+              abort=lambda: brain.state != "IDLE" and brain.stop())  # nur einen laufenden Auftrag abbrechen
     print(f"LiDAR: Modell {robot.lidar.info['model']}, {robot.lidar.health}. Tippe 'help'.", flush=True)
 
     def read_input():

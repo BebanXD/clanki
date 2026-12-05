@@ -68,11 +68,19 @@ def main():
         # stdin zu (Hintergrundbetrieb ohne Tastatur): weiterlaufen, Bedienung über Sprache/Browser
 
     threading.Thread(target=read_input, daemon=True).start()
-    full = "--full" in sys.argv
+    # Ohne laufenden Desktop bricht Qt hart ab (nicht abfangbar): vorher nach dem X-Socket sehen
+    display = os.environ.get("DISPLAY", "")
+    full = "--full" in sys.argv and os.path.exists(f"/tmp/.X11-unix/X{display.lstrip(':').split('.')[0] or 0}")
+    if "--full" in sys.argv and not full:
+        print("Kein Bildschirm/Desktop gefunden, ohne Vollbild weiter.", flush=True)
     if full:
         import cv2
-        cv2.namedWindow("Clanki", cv2.WINDOW_NORMAL)
-        cv2.setWindowProperty("Clanki", cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+        try:
+            cv2.namedWindow("Clanki", cv2.WINDOW_NORMAL)
+            cv2.setWindowProperty("Clanki", cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+        except cv2.error as e:  # kein Monitor/Desktop: ohne Vollbild weiter, Stream und Sprache laufen trotzdem
+            print(f"Kein Bildschirm, ohne Vollbild weiter: {e}", flush=True)
+            full = False
     n = 0
     while True:
         brain.tick(TICK)

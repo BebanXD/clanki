@@ -1,0 +1,21 @@
+# Clanki beim Hochfahren starten und nach Abstürzen neu starten (systemd-Benutzerdienst).
+# Installation: deploy/install-autostart.sh
+[Unit]
+Description=Clanki (Sprache, Stream, Vollbild)
+After=pipewire.service wireplumber.service
+
+[Service]
+WorkingDirectory=%h/clanki
+# Geräte-Einstellungen (Kamera-Nummern, Lautsprecher-Adresse) stehen lokal, nicht im Repo
+EnvironmentFile=-%h/.config/clanki.env
+Environment=DISPLAY=:0 WAYLAND_DISPLAY=wayland-0
+# auf den Desktop warten (für das Vollbild), höchstens 60 s
+ExecStartPre=/bin/sh -c 'for i in $(seq 60); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && exit 0; sleep 1; done; exit 0'
+# Bluetooth-Lautsprecher verbinden, Fehler ignorieren (dann eben ohne Ton)
+ExecStartPre=-/bin/sh -c '[ -n "$CLANKI_SPEAKER" ] && bluetoothctl connect "$CLANKI_SPEAKER"'
+ExecStart=%h/clanki/.venv/bin/python run.py --voice --http 8080 --full
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

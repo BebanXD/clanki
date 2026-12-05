@@ -210,6 +210,9 @@ class RealRobot:
     def scan(self):
         return self.lidar.scan()
 
+    def measured_scan(self):
+        return self.lidar.scan(measured=True)
+
     def set_follow_appearance(self, appearance, *, lock_target=False):
         from vision import PersonTrack, WhiteCapTracker
         cap = WhiteCapTracker() if appearance == "white_cap" else None

@@ -80,6 +80,8 @@ Nach dem Einschalten wartet Clanki auf einen Auftrag. Auf der Seite „Fahren“
 
 Auf der Fahrseite gelten **Tempo** (0,05–0,30 m/s, anfangs 0,15 m/s) und **maximaler Suchwinkel** (0–180°, anfangs 180°) für alle Zielauswahlen, auch bei „Komm her“ und „Bring mir …“. Das Steuerkreuz nutzt dasselbe Tempo. Der **Stoppabstand beim Folgen** (0,6–3,0 m, anfangs 1,5 m) legt den Abstand für die kontinuierliche Verfolgung fest. Clanki bremst bereits 60 cm vor diesem Abstand ab. Für „Komm her“ und die Werkzeugübergabe gilt weiterhin ein eigener Ankunftsabstand von 0,75 m. Änderungen gelten im laufenden Betrieb auch für andere geöffnete Fahrseiten.
 
+Ist die Person beim **Folgen** mehr als 10 cm näher als der eingestellte Stoppabstand, fährt Clanki gerade rückwärts. Er nutzt dabei höchstens das halbe eingestellte Tempo und hält, sobald höchstens 2 cm zum Sollabstand fehlen. Ein Hindernis hinter ihm lässt ihn früher bremsen und anhalten. Fehlen aktuelle LiDAR-Messungen im Rückraum, bleibt er stehen. Verliert er die Zielperson, endet die Rückfahrt und die gerichtete Suche übernimmt.
+
 Mit **Erkennungsrate** direkt neben **Tempo** stellst du ein, wie viele neue Bilder der Frontkamera Clanki pro Sekunde höchstens auswertet. Der Regler reicht von 2 bis 8 Bildern/s und startet bei 3. Er gilt für alle Zielpersonen und Aufträge. Bei 2 Bildern/s liegen mindestens 0,5 Sekunden zwischen zwei Auswertungen. Das spart Rechenarbeit, schnell bewegte Personen können sich zwischen den Bildern aber weiter bewegen. LiDAR und Fahrsteuerung behalten ihren eigenen Takt.
 
 | Tippbefehl | Sprachbefehl |

@@ -11,6 +11,7 @@ import queue
 import random
 import threading
 
+from lidar import BINS, bin_angle
 from robot import DETECTION_FPS_DEFAULT, TABLE_LEVELS, valid_scan
 
 V_MAX = 0.8        # m/s im Freien
@@ -22,6 +23,12 @@ FOLLOW_LIMITS = {"speed": (0.05, 0.30), "detection_fps": (2, 8), "search_angle":
                  "stop_distance": (0.6, 3.0)}
 FOLLOW_BRAKE_RANGE = 0.6  # Kalibrierknopf: ab diesem Abstand vor dem Haltepunkt linear verlangsamen (m)
 FOLLOW_STOP_MARGIN = 0.02  # Kalibrierknopf: innerhalb von 2 cm vor dem Haltepunkt stehen bleiben
+FOLLOW_REVERSE_TRIGGER = 0.10  # m unter dem Sollabstand, bevor ein neuer Rückzug beginnt
+REAR_STOP = 0.60  # m vom LiDAR bis zum Mindestabstand hinter der Basis
+LIDAR_HALF_BIN = math.pi / BINS
+# Rückraum bis zu beiden Seitenkanten, einschließlich Sektoren, die 90° berühren.
+REAR_SECTORS = tuple((i, bin_angle(i)) for i in range(BINS)
+                     if abs(bin_angle(i)) >= math.pi / 2 - LIDAR_HALF_BIN - 1e-9)
 FOLLOW_W_MAX = 1.0  # rad/s, Drehgrenze der Fahrbasis
 SEARCH_COMMAND_HORIZON = 0.75  # s: 0,5 s Basis-Watchdog plus Spielraum für Prüftakt und Regellatenz
 SEARCH_ANGLE_TOL = math.radians(0.20)  # Kalibrierknopf: unter dieser Restdrehung Räder ausschalten
@@ -352,12 +359,17 @@ class Brain:
         self.search_complete = False
         self._remember_follow_side(offset)
         if self.goal == "follow":
+            gap = dist - settings["stop_distance"]
+            margin = FOLLOW_STOP_MARGIN if self.cmd[0] < 0 else FOLLOW_REVERSE_TRIGGER
+            if dist < settings["stop_distance"] - margin:
+                # Erst Abstand schaffen, auch wenn die nahe Person am Bildrand steht.
+                self._back_away(-gap, speed)
+                return
             threshold = CAP_RECENTERED if self.recentering else CAP_EDGE
             self.recentering = abs(offset) >= threshold
             if self.recentering:
                 self._follow_turn(CAP_EDGE_W * turn_scale * offset, scan)
                 return
-            gap = dist - settings["stop_distance"]
             if gap <= FOLLOW_STOP_MARGIN:
                 self._drive(0, 0)
                 return
@@ -389,6 +401,28 @@ class Brain:
             self._follow_turn(w, scan)
         else:
             self._drive(v, w)
+
+    def _back_away(self, deficit, speed):
+        scan = self.robot.measured_scan()
+        if len(scan) != BINS:
+            self._drive(0, 0)
+            return
+        room = deficit
+        for i, sector in REAR_SECTORS:
+            angle, distance = scan[i]
+            if not (abs(angle - sector) <= LIDAR_HALF_BIN + 1e-9 and 0 < distance < math.inf):
+                room = 0  # keine verlässliche Sicht in diesen Teil des Rückraums
+                break
+            # Die kürzeste Messung kann irgendwo im 5°-Sektor liegen.
+            off_axis = math.pi - abs(angle)  # 0 = gerade nach hinten
+            lateral = distance * math.sin(max(0, off_axis - LIDAR_HALF_BIN))
+            if lateral <= HALF_WIDTH:
+                behind = distance * math.cos(min(math.pi / 2, off_axis + LIDAR_HALF_BIN))
+                room = min(room, behind - REAR_STOP)
+                if room <= FOLLOW_STOP_MARGIN:
+                    room = 0  # Auch vor einem Hindernis vollständig zum Stillstand kommen.
+                    break
+        self._drive(-0.5 * speed * max(0.0, min(1.0, room / FOLLOW_BRAKE_RANGE)), 0)
 
     def _stuck(self, dist, dt):
         if dist < self.best - PROGRESS:

@@ -22,6 +22,7 @@ class Robot(Protocol):
 
     def drive(self, v: float, w: float) -> None: ...  # m/s vorwärts, rad/s links
     def scan(self) -> list[tuple[float, float]]: ...  # LiDAR: [(winkel, distanz)], 0 = vorn
+    def measured_scan(self) -> list[tuple[float, float]]: ...  # 72 Sektoren rundum, 0 m bei fehlendem Nachweis
     def person(self) -> tuple[float, float] | None: ...  # Vorderkamera: (winkel, distanz) oder None
     def pose(self) -> tuple[float, float, float]: ...  # x, y, Fahrtrichtung in der Karte
     def set_follow_appearance(self, appearance: str | None, *, lock_target: bool = False) -> None: ...
@@ -88,6 +89,9 @@ class FakeRobot:
                 best = min(best, t)
             out.append((a, best))
         return out
+
+    def measured_scan(self):
+        return self.scan()  # In der Simulation trifft jeder Strahl die Raumgrenze oder ein Hindernis.
 
     def person(self):
         dx, dy = self.person_pos[0] - self.x, self.person_pos[1] - self.y

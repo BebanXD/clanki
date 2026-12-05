@@ -95,7 +95,18 @@ TABLE_SECONDS = 0.0  # so lange "fährt" der Tisch; 0, solange es keinen Hubtisc
 CORRECT_MAX = 0.04  # m: größte Korrektur aus dem Nachmessen per Kamera (sonst Fehlmessung)
 PICK_CHECK_M = 0.03  # liegt das Werkzeug nach dem Greifen noch so nah an der alten Stelle: daneben gegriffen
 GRASPLOG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grasplog")  # jeder Greifversuch: Bilder + Daten
-PICK_OFFSET = [0.0, 0.0]  # mm (x vom Arm weg, y nach links): Korrektur fürs Greifen, aus calib.json
+PICK_OFFSET = [0.0, 0.0]
+# mm quer zur Armrichtung (links positiv): eine Backe des RoArm-Greifers ist fest, die Mitte zwischen den
+# geöffneten Backen liegt neben der Armmitte. Mittig angefahren landet die feste Backe AUF dem Werkzeug und
+# schiebt es weg (grasplog 05.12.). Im Greiftest einstellbar, kommt aus calib.json
+GRIP_SIDE = [10.0]
+
+
+def pick_mm(x, y):
+    """Werkzeugposition (m, Arm-System) -> Greifbefehl in mm: + Versatz (fest) + seitlich zur Armrichtung."""
+    a = math.atan2(y, x)
+    return (x * 1000 + PICK_OFFSET[0] - GRIP_SIDE[0] * math.sin(a),
+            y * 1000 + PICK_OFFSET[1] + GRIP_SIDE[0] * math.cos(a))  # mm (x vom Arm weg, y nach links): Korrektur fürs Greifen, aus calib.json
 
 
 def load_table_height():
@@ -106,6 +117,7 @@ def load_table_height():
     if os.path.exists(vision.CALIB):
         c = json.load(open(vision.CALIB))
         PICK_OFFSET[:] = c.get("pick_offset_mm", [0.0, 0.0])
+        GRIP_SIDE[0] = c.get("grip_side_mm", GRIP_SIDE[0])
         roarm.GRAB_TABLE = c.get("grab_table_mm", roarm.GRAB_TABLE)
         z = c.get("z_table_mm")
         if z is not None:
@@ -310,7 +322,7 @@ class RealRobot:
         self._attempt = (self.table_frame, max(dets, key=lambda d: d["conf"])) if dets else None
 
         def job(a):
-            self._grip_ok = a.pick((x + corr[0]) * 1000 + PICK_OFFSET[0], (y + corr[1]) * 1000 + PICK_OFFSET[1],
+            self._grip_ok = a.pick(*pick_mm(x + corr[0], y + corr[1]),
                                    at_bottom=lambda: self._measure_grip(name, (x, y), corr))
             log(f"Greifer hält etwas: {'ja' if self._grip_ok else 'nein'}")
             if self._grip_ok:
@@ -335,7 +347,10 @@ class RealRobot:
             if c is None:
                 log("Greifer im Bild nicht gefunden, keine Korrektur")
                 return
-            err = (target[0] - c[0], target[1] - c[1])
+            # gewollt steht die Armmitte um GRIP_SIDE neben dem Greifpunkt (feste Backe), das ist kein Fehler
+            ang = math.atan2(target[1], target[0])
+            want = (target[0] - GRIP_SIDE[0] / 1000 * math.sin(ang), target[1] + GRIP_SIDE[0] / 1000 * math.cos(ang))
+            err = (want[0] - c[0], want[1] - c[1])
             log(f"Greifer steht {err[0] * 1000:+.0f} / {err[1] * 1000:+.0f} mm neben dem Greifpunkt")
             total = (applied[0] + err[0], applied[1] + err[1])
             if math.hypot(*total) <= CORRECT_MAX:
@@ -706,9 +721,11 @@ def armtest_page(robot):
 <article class=pad><form action="/armtest/offset"><h4>Feinjustierung</h4>
 <div class=grid><label>vom Arm weg (mm)<input name=dx type=number value="{PICK_OFFSET[0]:.0f}"></label>
 <label>nach links (mm)<input name=dy type=number value="{PICK_OFFSET[1]:.0f}"></label>
+<label>seitlich zum Arm (mm)<input name=ds type=number value="{GRIP_SIDE[0]:.0f}"></label>
 <label>Greifhöhe (mm)<input name=dz type=number value="{_grab_table():.0f}"></label></div>
 <small class=hint>Zu weit links: „nach links“ verkleinern (z. B. -20). Zu weit vorn: „vom Arm weg“ verkleinern.
-Zu hoch: Greifhöhe (über dem Tisch) verkleinern.</small><button style="margin-top:1rem">Speichern</button></form>
+Zu hoch: Greifhöhe (über dem Tisch) verkleinern. Schiebt die feste Backe das Werkzeug weg: „seitlich zum Arm“
+ändern (links von der Armrichtung positiv) - gilt in jeder Armstellung, auch schräg.</small><button style="margin-top:1rem">Speichern</button></form>
 </article></div>""", here="/armtest")
 
 
@@ -720,7 +737,7 @@ def armtest_run(robot, name):
     pos = robot.tools().get(name)
     if pos is None:
         return f"{name} gerade nicht erkannt."
-    x, y = pos[0] * 1000 + PICK_OFFSET[0], pos[1] * 1000 + PICK_OFFSET[1]
+    x, y = pick_mm(*pos)
 
     def run():
         ARMTEST["running"] = True
@@ -884,12 +901,15 @@ def serve(robot, port, wake=None):
                     PICK_OFFSET[:] = [float(q.get("dx", 0)), float(q.get("dy", 0))]
                     c = json.load(open(vision.CALIB)) if os.path.exists(vision.CALIB) else {}
                     c["pick_offset_mm"] = PICK_OFFSET
+                    if "ds" in q:
+                        GRIP_SIDE[0] = c["grip_side_mm"] = float(q["ds"])
                     if "dz" in q:
                         roarm.GRAB_TABLE = c["grab_table_mm"] = float(q["dz"])
                         if "z_table_mm" in c:
                             roarm.set_table_height(c["z_table_mm"])
                     json.dump(c, open(vision.CALIB, "w"), indent=1)
                     ARMTEST["msg"] = (f"Gespeichert: {PICK_OFFSET[0]:+.0f} mm weg, {PICK_OFFSET[1]:+.0f} mm links, "
+                                      f"{GRIP_SIDE[0]:+.0f} mm seitlich zum Arm, "
                                       f"Greifhöhe {roarm.GRAB_TABLE:.0f} mm über dem Tisch (z {roarm.Z_GRAB:.0f}).")
                 except ValueError:
                     ARMTEST["msg"] = "Versatz: bitte Zahlen in mm."
@@ -1194,6 +1214,12 @@ elif __name__ == "__main__":
     follow.hand_target = next_target
     RealRobot._follow_hand(follow, (300, 0, 100))
     assert moves == [(380, 0, 100)], moves
+    # Greifbefehl: seitlicher Versatz steht immer quer zur Armrichtung (geradeaus -> y, zur Seite -> x)
+    side, GRIP_SIDE[0] = GRIP_SIDE[0], 10.0
+    assert all(abs(a - b) < 1e-6 for a, b in zip(pick_mm(0.3, 0.0), (300 + PICK_OFFSET[0], 10 + PICK_OFFSET[1])))
+    gx, gy = pick_mm(0.0, -0.3)  # Arm zeigt nach rechts: "links davon" ist +x
+    assert abs(gx - (10 + PICK_OFFSET[0])) < 1e-6 and abs(gy - (-300 + PICK_OFFSET[1])) < 1e-6, (gx, gy)
+    GRIP_SIDE[0] = side
     # Kalibrierung: 100°-Kamera, 4° verdreht, Person 1 m hoch im Bild bei Abstand 1/0,5 = 2 m -> Faktor 1,0
     samples = [(x, 0.5, math.radians(x * 50 + 4), 2.0) for x in (-0.9, -0.6, -0.2, 0.1, 0.4, 0.7, 0.8, 0.95)]
     hfov, offset, k = fit_front(samples)

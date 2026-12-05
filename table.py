@@ -174,10 +174,13 @@ def ref_feats(items, embed):
     return feats, np.array(names)
 
 
-def save_refs(items, keep=True):
-    feats, names = ref_feats(items, Embedder())
+def save_refs(items, keep=True, embed=None):
+    """Vorlagen speichern (und an bestehende anhängen). -> Anzahl Vorlagen je Name."""
+    feats, names = ref_feats(items, embed or Embedder())
     if keep and os.path.exists(REFS):  # bestehende Vorlagen behalten, neue dazu
         old = np.load(REFS)
         feats, names = np.concatenate([old["feats"], feats]), np.concatenate([old["names"], names])
     np.savez(REFS, feats=feats, names=names)
-    print("Vorlagen:", {n: int((names == n).sum()) // 2 for n in dict.fromkeys(names)}, "->", REFS)
+    counts = {str(n): int((names == n).sum()) // 2 for n in dict.fromkeys(names)}
+    print("Vorlagen:", counts, "->", REFS)
+    return counts

@@ -59,6 +59,8 @@ class RealRobot:
         self._person, self._person_stamp = None, 0.0
         self._front = self._table = None
         self._table_lock = threading.Lock()
+        self._detect_lock = threading.Lock()
+        self.table_frame = None
         self.table_watchers = 0  # offene /table-Streams; nur dann läuft die teure Erkennung für die Anzeige
         self.front_view = None
         self.table_dets = []
@@ -80,8 +82,10 @@ class RealRobot:
         try:
             v, grab = self.table_source()
             frame = grab()
-            dets = [d for d in v.detect(frame) if d["name"] in TOOLS]
-            self.table_dets = dets  # für die Live-Anzeige
+            with self._detect_lock:  # Stream-Auffrischung, Anfragen und Anlernen teilen sich das Modell
+                all_dets = v.detect(frame)
+            self.table_dets, self.table_frame = all_dets, frame  # Anzeige zeigt alles, auch "unknown"
+            dets = [d for d in all_dets if d["name"] in TOOLS]
         except Exception as e:  # keine Kamera, kein Problem: dann liegt eben nichts auf dem Tisch
             log(f"Tischkamera: {e}")
             return {}
@@ -222,13 +226,60 @@ def compose_table(robot):
     return img
 
 
+TEACH = {}  # eingefrorenes Bild + Erkennungen fürs Anlernen im Browser
+
+
+def teach_snapshot(robot):
+    """Aktuelles Tischbild einfrieren; -> JPEG mit nummerierten Umrissen."""
+    import cv2
+    robot.tools()  # frische Erkennung
+    frame, dets = robot.table_frame, robot.table_dets
+    TEACH.update(frame=frame, dets=dets)
+    img = frame.copy()
+    for i, d in enumerate(dets):
+        cv2.polylines(img, [d["poly"].astype("int32")], True, (0, 200, 0), 2)
+        x, y = map(int, d["center"])
+        cv2.putText(img, str(i + 1), (x - 8, y + 8), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 0, 255), 3)
+    TEACH["jpg"] = cv2.imencode(".jpg", img)[1].tobytes()
+
+
+def teach_page():
+    rows = "".join(
+        f'<p>{i + 1}: <select name="{i}"><option value="">ignorieren</option>'
+        + "".join(f'<option{" selected" if t == d["name"] else ""}>{t}</option>' for t in TOOLS)
+        + f'</select> <small>erkannt: {d["name"]} {d["conf"]:.2f}</small></p>'
+        for i, d in enumerate(TEACH.get("dets", [])))
+    return f"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">
+<title>Clanki anlernen</title><body style="margin:0;padding:8px;background:#111;color:#ddd;font-family:sans-serif">
+<p>Jedes Teil mit dem richtigen Namen versehen, dann speichern. Falsch erkannte Teile korrigieren,
+Hände oder Fremdes auf „ignorieren“. Am besten mehrmals mit anders hingelegten Werkzeugen.</p>
+<img src="/teach.jpg" style="max-width:100%"><form method=post action="/teach">{rows}
+<button style="font-size:1.2em">Vorlagen speichern</button> <a href="/" style="color:#aaa">abbrechen</a></form>"""
+
+
+def teach_save(robot, form):
+    """Formular -> neue Vorlagen; die Erkennung nutzt sie sofort. -> Text fürs Ergebnis."""
+    import numpy as np
+    import table
+    items = [(TEACH["frame"], d["poly"].astype("int32").reshape(-1, 1, 2), form[str(i)])
+             for i, d in enumerate(TEACH.get("dets", [])) if form.get(str(i)) in TOOLS]
+    if not items:
+        return "Nichts ausgewählt, nichts gespeichert."
+    finder = robot.table_source()[0].tool_finder
+    with robot._detect_lock:
+        counts = table.save_refs(items, embed=finder.embed)
+        finder.refs = np.load(table.REFS)
+    return f"Gespeichert: {len(items)} Vorlagen. Bestand: " + ", ".join(f"{n} {c}x" for n, c in counts.items())
+
+
 PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">
 <title>Clanki</title><body style="margin:0;background:#111;color:#ddd;font-family:sans-serif">
 <div style="display:flex;flex-wrap:wrap;gap:8px;padding:8px">
 <figure style="margin:0;flex:1 1 480px"><figcaption>Vorn</figcaption><img src="/front" style="width:100%"></figure>
 <figure style="margin:0;flex:1 1 480px"><figcaption>Tisch</figcaption><img src="/table" style="width:100%"></figure>
 </div><p style="padding:0 8px"><a href="/calibrate" style="color:#f8f">Kalibrierung starten</a>
-(25 s in 1,5–3 m Abstand quer vor dem Roboter gehen, sonst niemand im Bild)</p>"""
+(25 s in 1,5–3 m Abstand quer vor dem Roboter gehen, sonst niemand im Bild)
+· <a href="/teach" style="color:#8f8">Werkzeuge anlernen</a></p>"""
 
 
 def serve(robot, port):
@@ -245,6 +296,17 @@ def serve(robot, port):
                 self.send_response(303)
                 self.send_header("Location", "/")
                 self.end_headers()
+                return
+            if self.path in ("/teach", "/teach.jpg"):
+                if self.path == "/teach.jpg":  # das beim Seitenaufruf eingefrorene Bild
+                    body, kind = TEACH.get("jpg", b""), "image/jpeg"
+                else:  # Seite und Bild aus demselben eingefrorenen Moment
+                    teach_snapshot(robot)
+                    body, kind = teach_page().encode(), "text/html; charset=utf-8"
+                self.send_response(200)
+                self.send_header("Content-Type", kind)
+                self.end_headers()
+                self.wfile.write(body)
                 return
             view = {"/front": compose, "/table": compose_table}.get(self.path)
             if view is None:  # Übersichtsseite mit beiden Bildern
@@ -267,6 +329,17 @@ def serve(robot, port):
                 pass  # Browser zu
             finally:
                 robot.table_watchers -= view is compose_table
+
+        def do_POST(self):
+            from urllib.parse import parse_qs
+            form = {k: v[0] for k, v in parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode()).items()}
+            msg = teach_save(robot, form) if self.path == "/teach" else "?"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(f'<meta charset=utf-8><body style="background:#111;color:#ddd;font-family:sans-serif;'
+                             f'padding:8px"><p>{msg}</p><p><a href="/teach" style="color:#8f8">nochmal</a> · '
+                             f'<a href="/" style="color:#aaa">zum Stream</a></p>'.encode())
 
         def log_message(self, *args):
             pass

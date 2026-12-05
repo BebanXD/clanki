@@ -47,13 +47,23 @@ Linux braucht für PyAudio `portaudio` (Arch: `sudo pacman -S portaudio`).
 
 ## Auf dem Raspberry Pi 5 + AI HAT+
 
-Raspberry Pi OS 64-bit (Trixie), `sudo apt install hailo-all portaudio19-dev`, dann:
+Raspberry Pi OS 64-bit (Trixie), `sudo apt install hailo-all portaudio19-dev pipewire-alsa` (ohne pipewire-alsa sieht PyAudio weder Mikro noch Bluetooth-Lautsprecher), dann:
 
 ```
 git clone https://github.com/K-Lorenz/clanki && cd clanki
 uv venv --python /usr/bin/python3 --system-site-packages   # Hailo + picamera2 kommen aus apt
 UV_PYTHON=/usr/bin/python3 uv sync
 ```
+
+Clanki komplett starten (Sprache, Stream unter `http://<pi>:8080`, Vollbild am Monitor):
+
+```
+CLANKI_TABLE_CAM=0 uv run run.py --voice --http 8080 --full
+```
+
+Im Stream: „Clanki ansprechen“ (statt Wake-Word), „Kalibrierung starten“ (Kamera gegen LiDAR), „Werkzeuge anlernen“.
+Netzteil: offizielles 27-W-Pi-5-Netzteil oder Step-Down 5,1 V/≥5 A; Powerbanks/Hubs (5 V/3 A) führen unter Last zu Abstürzen.
+PCIe auf Gen 2 lassen (`dtparam=pciex1_gen=2`), mit Gen 3 fiel der Hailo aus.
 
 Die Personenerkennung nutzt dort automatisch den Hailo-8 (`yolov8s_h8.hef`, ~11 ms/Bild), die Werkzeugerkennung läuft auf der CPU (~1–2 s, nur auf Anfrage).
 

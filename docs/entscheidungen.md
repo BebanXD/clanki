@@ -42,7 +42,7 @@ Ein durchgehender Ablauf: *„Hey Clanki, bring mir die Ratsche.“* → Clanki 
 - Text-Prompts liefern für Werkzeuge Konfidenzen von 0,05–0,5 und verwechseln Namen; für bestimmte, einzelne Werkzeuge taugt Wiedererkennung an Vorlagen deutlich besser.
 - Video übers Netz: Erkennung langsamer als die Kamera → Bilder stauen sich, Verzögerung wächst. Lösung: Lese-Thread hält nur das neueste Bild.
 
-- Wake-Word „hey clanki“: openWakeWord-Pipeline, ~25k synthetische Beispiele (englische + deutsche Piper-Stimmen, sonst sagt deutsche TTS „hai klanki“ und das Modell erkennt nichts). Auf fremden Stimmen 69 % Treffer bei 0,5; Fehlauslöser nur „Hey Frankie“. Ganze Phrase nötig, „Clanki“ allein zählt nicht.
+- Wake-Word „hey clänki“ (ä wie engl. „clanky“; Modell bleibt `models/hey_clanki.onnx`): openWakeWord-Pipeline, ~28k synthetische Positive (LibriTTS + deutsche MLS/Pavoque + L2-ARCTIC/VCTK), Negative aus dem ersten Lauf übernommen. Auf fremden Stimmen 58 % Treffer bei 0,5, 66 % bei 0,3, 0/240 Fehlauslöser (altes „Klanki“-Modell: 39 %, 4 Fehlauslöser). „Hey Klanki“ löst noch etwa jedes zweite Mal aus.
 
 ## Offen
 

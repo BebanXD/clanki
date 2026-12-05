@@ -20,7 +20,7 @@ from openwakeword.model import Model
 _OWN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models/hey_clanki.onnx")
 WAKEWORD = os.environ.get("CLANKI_WAKEWORD") or (_OWN if os.path.exists(_OWN) else os.path.join(
     os.path.dirname(openwakeword.__file__), "resources/models/hey_jarvis_v0.1.onnx"))
-THRESHOLD = 0.5  # Kalibrierknopf: 0.3 wenn echte Stimmen überhört werden; "Hey Frankie" löst schon jetzt aus
+THRESHOLD = 0.4  # Kalibrierknopf: 0.3 wenn echte Stimmen überhört werden (Test: 0 Fehlauslöser bis 0.3)
 STOP_WORDS = ("stopp", "stop", "halt")
 # Wegschicken ohne Umweg übers Sprachmodell: Session sofort zu. Dazu kurze Danksagungen ("Danke Clanki"),
 # aber nicht "Danke, bring mir noch …".

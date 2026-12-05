@@ -86,8 +86,9 @@ HAND_FOLLOW_MM = 30.0  # Hand so weit bewegt -> Arm fährt nach (kleiner = zappe
 HAND_STALE = 0.6    # s; ältere Hand-Sichtung zählt nicht
 HAND_LIDAR_WIN = math.radians(12)  # ± um die Richtung der Hand (Kamera) bzw. Person: dort sucht der LiDAR
 HAND_LIDAR_AHEAD = 0.10  # m: so weit vor dem Körper zählt der nächste LiDAR-Punkt als hingehaltene Hand
-HAND_Z_DEFAULT = 0.15    # m über der Arm-Basis, wenn die Kamera keine Hand sieht (nur LiDAR)
+LIDAR_Z = CAM_IN_ARM[2] + 0.10  # m: Höhe der LiDAR-Ebene über der Arm-Basis (10 cm über der Kamera, Konrad 05.12.)
 # ponytail: LiDAR waagerecht an der Stelle der Vorderkamera angenommen; sonst eigene Position eintragen
+GRIP_CHECK = 0.5    # s: so oft prüfen, ob der Greifer das Werkzeug noch hält
 SLAM_HZ = 4.0       # Karten-Updates je Sekunde (jeder Scan = ~10/s fraß ein Viertel der CPU)
 FRONT_FPS = 10.0    # Personen-/Handerkennung je Sekunde (die Kamera liefert bis zu 30)
 TABLE_SECONDS = 0.0  # so lange "fährt" der Tisch; 0, solange es keinen Hubtisch gibt (dann echte Rückmeldung)
@@ -149,6 +150,8 @@ class RealRobot:
         self.slam = Slam()
         self._goal = None  # (x, y, zeitpunkt) in der Karte, von route()
         threading.Thread(target=self._map, daemon=True).start()
+        self.dropped = False  # Greifer ging leer zu, während er etwas halten sollte (Ablaufsteuerung reagiert)
+        threading.Thread(target=self._watch_grip, daemon=True).start()
 
     # --- Wahrnehmung (echt) ---
     def scan(self):
@@ -215,6 +218,27 @@ class RealRobot:
                     log(f"Karte: {e}")
                 time.sleep(1 / SLAM_HZ)  # ponytail: feste Rate; mit Fahrbasis ggf. höher, solange er fährt
             time.sleep(0.02)
+
+    def _watch_grip(self):
+        """Solange der Arm etwas hält: Greiferwinkel prüfen. Ganz zu = Werkzeug ist weg (rausgefallen oder
+        genommen) -> dropped. Nur wenn gerade keine Armbewegung läuft (Lock frei; die Firmware antwortet während
+        einer Fahrt nicht)."""
+        import roarm
+        while True:
+            time.sleep(GRIP_CHECK)
+            if self.arm not in ("holding", "handover") or not self.arm_dev or self.dropped:
+                continue
+            if not self._arm_lock.acquire(blocking=False):
+                continue
+            try:
+                m = self.arm_dev.feedback()
+            except Exception:
+                m = None
+            finally:
+                self._arm_lock.release()
+            if m and m.get("t") is not None and m["t"] >= roarm.EMPTY_T and self.arm in ("holding", "handover"):
+                log(f"Greifer leer (t={m['t']:.2f}): Werkzeug weg")
+                self.dropped = True
 
     def pose(self):
         """(x, y, theta) in der Karte; Start = (0, 0, 0)."""
@@ -326,7 +350,8 @@ class RealRobot:
         try:
             finder = self.table_source()[0].tool_finder
             with self._detect_lock:
-                table.save_grasps([(frame, contour, name, d["center"], ok)], embed=finder.embed)
+                if ok:  # nur gute Stellen: Fehlgriffe lagen meist an der Position, nicht an der Stelle am Werkzeug
+                    table.save_grasps([(frame, contour, name, d["center"], True)], embed=finder.embed)
                 # ponytail: keine Erkennungs-Vorlagen mehr automatisch - zerlegte Werkzeuge lernten Bruchstücke
                 # als "Zange" an. Vorlagen nur noch über die Anlern-Seite.
                 finder.reload()
@@ -367,12 +392,13 @@ class RealRobot:
             bearing = p[0]
         near = lidar_hand(getattr(self.lidar, "points", []), bearing)
         if near and near[2] - near[1] >= HAND_LIDAR_AHEAD:
-            bearing, d = near[0], near[1]  # LiDAR sieht die Hand vor dem Körper
+            bearing, d = near[0], near[1]  # LiDAR sieht die Hand vor dem Körper: sie ist in seiner Ebene
+            cz = LIDAR_Z
         elif cam:
             d = max((near[2] if near else p[1] if p else 0.8) - HAND_AHEAD, 0.2)
+            cz = CAM_IN_ARM[2] + d * math.tan(elev)
         else:
             return None  # weder Hand im Bild noch vor dem Körper: Standard-Übergabepose
-        cz = CAM_IN_ARM[2] + d * math.tan(elev) if elev is not None else HAND_Z_DEFAULT
         # Kamera-System (x Blickrichtung, y links, z hoch) -> um CAM_YAW drehen -> an CAM_IN_ARM verschieben
         yaw = math.radians(CAM_YAW) + bearing
         x = CAM_IN_ARM[0] + d * math.cos(yaw)
@@ -1118,7 +1144,7 @@ elif __name__ == "__main__":
     fake.person = lambda: (0.0, 1.0)
     fake.lidar.points = body + [(math.radians(3), 0.7)]
     x, y, z = RealRobot.hand_target(fake)
-    assert abs(z - (HAND_Z_DEFAULT + HAND_ABOVE) * 1000) < 1, z
+    assert abs(z - (LIDAR_Z + HAND_ABOVE) * 1000) < 1, z
     fake.lidar.points = body  # nichts vor dem Körper, keine Hand im Bild -> Standardpose
     assert RealRobot.hand_target(fake) is None
     # Hand folgen: kleine Zitterbewegung (10 mm) ignorieren, echte Bewegung (80 mm) nachfahren, nach Loslassen aufhören

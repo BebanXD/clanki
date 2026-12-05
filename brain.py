@@ -35,6 +35,7 @@ LINES = {
     "giveup": ["Ich warte nicht länger. Sag Bescheid, wenn du es noch brauchst.",
                "Okay, dann nicht. Ruf mich, wenn du's doch brauchst."],
     "handover": ["Hier, bitte.", "Bitte schön.", "Da hast du's.", "Einmal frisch geliefert."],
+    "dropped": ["Hoppla, runtergefallen. Ich hol's nochmal.", "Mist, entwischt. Zweiter Anlauf."],
     "retry": ["Daneben, nochmal.", "Hoppla, abgerutscht. Nochmal.", "Moment, das krieg ich gleich."],
     "skew": ["Ich krieg {t} so schräg nicht zu fassen. Leg das Werkzeug bitte so, dass es von meinem Arm weg zeigt.",
              "So schräg krieg ich {t} nicht zu fassen. Dreh das Werkzeug bitte Richtung Arm."],
@@ -44,6 +45,7 @@ LINES = {
                "Klappt nicht, das rutscht mir immer weg. Kannst du es anders hinlegen?"],
 }
 PICK_TRIES = 3  # Greifversuche, bevor er aufgibt
+DROP_TRIES = 2  # so oft nach einem Herunterfallen neu greifen
 RELEASE_DELAY = 1.0  # s nach dem Ankommen an der Hand, bevor auf "danke" losgelassen wird (zugreifen lassen)
 # Kommt er nicht näher (keine Fahrbasis, Räder blockiert, eingeklemmt): Person bitten herzukommen
 STUCK_AFTER = 6.0  # s ohne Fortschritt
@@ -108,6 +110,21 @@ class Brain:
             self._handle(*self.q.get())
         r = self.robot
         self.timer += dt
+        if getattr(r, "dropped", False):  # Greifer ging leer zu (RealRobot._watch_grip)
+            r.dropped = False
+            if self.state == "HANDOVER" and self.offered is not None:
+                self._to("RELEASE")  # an der Hand leer: die Person hat es genommen
+                return
+            if self.state in ("PICK", "HANDOVER") and self.goal == "bring":
+                r.arm_release()
+                self.drops += 1
+                if self.drops > DROP_TRIES:
+                    self._say("failed")
+                    self._to("IDLE")
+                else:
+                    self._say("dropped")
+                    self._to("PICK")  # neu erkennen, neu greifen
+                return
 
         if self.state == "PICK" and not r.busy():
             if r.level != "grab":
@@ -237,7 +254,7 @@ class Brain:
             self._drive(0, 0)
             self._to("IDLE")
         elif cmd == "bring":
-            self.goal, self.tool = "bring", arg
+            self.goal, self.tool, self.drops = "bring", arg, 0
             self._to("FIND_PERSON")
         elif cmd == "come":
             self.goal = "come"
@@ -302,6 +319,23 @@ if __name__ == "__main__":
     assert brain.release() == "Lasse los."
     run(10, until=lambda: brain.state == "IDLE")
     assert robot.holding is None and robot.arm == "home", (robot.holding, robot.arm)
+
+    # Werkzeug fällt beim Tragen raus -> neu greifen; an der Hand leer -> die Person hat es -> fertig
+    robot.person_pos = [robot.x + 0.6, robot.y]
+    said.clear()
+    brain.bring("pliers") if "pliers" in robot.tools() else brain.bring(next(iter(robot.tools())))
+    run(30, until=lambda: brain.state == "HANDOVER")
+    tool = robot.holding
+    robot.on_table[tool] = (0.2, 0.0)  # liegt wieder auf dem Tisch
+    robot.dropped = True
+    run(0.1)
+    assert brain.state == "PICK" and said[-1] in LINES["dropped"], (brain.state, said)
+    run(30, until=lambda: brain.state == "HANDOVER" and brain.offered is not None)
+    robot.dropped = True
+    run(0.1)
+    run(10, until=lambda: brain.state == "IDLE")
+    assert brain.state == "IDLE" and robot.holding is None, brain.state
+    del robot.dropped
 
     robot.person_pos = [7.5, 0.5]  # hinter dem Roboter
     brain.come()

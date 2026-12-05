@@ -345,14 +345,14 @@ def calibrate(seconds=25):
             continue
         m = lidar_match(robot.scan(), math.radians(x * FRONT_HFOV / 2 + FRONT_OFFSET))
         if m:
-            samples.append((x, (y2 - y1) / h, *m))
+            samples.append((float(x), float((y2 - y1) / h), *m))
             print(f"  Bild {x:+.2f}  LiDAR {math.degrees(m[0]):+5.1f}° {m[1]:.2f} m", flush=True)
     robot.stop()
     fit = fit_front(samples)
     if not fit:
         print(f"Zu wenige Messungen ({len(samples)}) oder zu wenig Seitenweg, nochmal.", flush=True)
         return
-    hfov, offset, person_k = fit
+    hfov, offset, person_k = map(float, fit)  # Hailo liefert NumPy-Zahlen, die json nicht schreibt
     json.dump({"hfov": hfov, "offset": offset, "person_k": person_k}, open(CALIB_FRONT, "w"), indent=1)
     print(f"Sichtfeld {hfov:.0f}°, Verdrehung {offset:+.1f}°, Abstandsfaktor {person_k:.2f} "
           f"({len(samples)} Messungen) -> {CALIB_FRONT}", flush=True)

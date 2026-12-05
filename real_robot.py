@@ -56,6 +56,7 @@ def load_table_height():
     if os.path.exists(vision.CALIB):
         c = json.load(open(vision.CALIB))
         PICK_OFFSET[:] = c.get("pick_offset_mm", [0.0, 0.0])
+        roarm.GRAB_TABLE = c.get("grab_table_mm", roarm.GRAB_TABLE)
         z = c.get("z_table_mm")
         if z is not None:
             roarm.set_table_height(z)
@@ -370,6 +371,11 @@ def armcal_action(robot, action, query):
 ARMTEST = {"msg": "", "running": False}
 
 
+def _grab_table():
+    import roarm
+    return roarm.GRAB_TABLE
+
+
 def armtest_page(robot):
     tools = robot.tools() if robot.arm_dev else {}
     links = " ".join(f'<a href="/armtest/{n}" style="color:#8f8;font-size:1.2em">{n}</a>' for n in tools) or \
@@ -381,7 +387,9 @@ def armtest_page(robot):
 <b>Neben dem Arm bleiben</b>, notfalls Strom am Arm trennen.</p><p>{links}</p>
 <form action="/armtest/offset">Versatz beim Greifen (mm): vom Arm weg
 <input name=dx size=4 value="{PICK_OFFSET[0]:.0f}"> nach links <input name=dy size=4 value="{PICK_OFFSET[1]:.0f}">
-<button>speichern</button> <small>Greift er zu weit links, dy verkleinern (z. B. -20); zu weit vorn, dx verkleinern.</small></form>
+Greifhöhe über dem Tisch <input name=dz size=4 value="{_grab_table():.0f}">
+<button>speichern</button> <small>Greift er zu weit links, dy verkleinern (z. B. -20); zu weit vorn, dx verkleinern;
+zu hoch, Greifhöhe verkleinern.</small></form>
 <img src="/table" style="max-width:100%"><p><a href="/armtest" style="color:#aaa">neu erkennen</a> ·
 <a href="/" style="color:#aaa">zum Stream</a></p>"""
 
@@ -515,11 +523,17 @@ def serve(robot, port, wake=None):
                 import vision
                 q = {k: v[0] for k, v in parse_qs(url.query).items()}
                 try:
+                    import roarm
                     PICK_OFFSET[:] = [float(q.get("dx", 0)), float(q.get("dy", 0))]
                     c = json.load(open(vision.CALIB)) if os.path.exists(vision.CALIB) else {}
                     c["pick_offset_mm"] = PICK_OFFSET
+                    if "dz" in q:
+                        roarm.GRAB_TABLE = c["grab_table_mm"] = float(q["dz"])
+                        if "z_table_mm" in c:
+                            roarm.set_table_height(c["z_table_mm"])
                     json.dump(c, open(vision.CALIB, "w"), indent=1)
-                    ARMTEST["msg"] = f"Versatz gespeichert: {PICK_OFFSET[0]:+.0f} mm weg, {PICK_OFFSET[1]:+.0f} mm links."
+                    ARMTEST["msg"] = (f"Gespeichert: {PICK_OFFSET[0]:+.0f} mm weg, {PICK_OFFSET[1]:+.0f} mm links, "
+                                      f"Greifhöhe {roarm.GRAB_TABLE:.0f} mm über dem Tisch (z {roarm.Z_GRAB:.0f}).")
                 except ValueError:
                     ARMTEST["msg"] = "Versatz: bitte Zahlen in mm."
                 self.send_response(303)

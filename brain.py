@@ -14,6 +14,7 @@ import time
 from collections import deque
 
 from alignment import DEFAULT_TOLERANCE_DEG, axis_error, plan_nudge
+from direct_motion import DirectCommands
 from lidar import BINS, bin_angle
 from robot import DETECTION_FPS_DEFAULT, valid_scan
 
@@ -95,11 +96,11 @@ FACE_STOP_TIME = 1.2  # s
 FACE_SLEEP_AFTER = 45.0  # s ohne Bewegung, Befehl oder Gespräch
 FACE_REACTION_TIMES = {  # s
     "happy": 1.8, "excited": 1.6, "curious": 3.0, "surprised": 0.7,
-    "confused": 2.0, "disappointed": 2.6,
+    "confused": 2.0, "disappointed": 2.6, "light_on": 1.8, "worried": 2.0, "fistbump": 1.5,
 }
 FACE_STATUS = {
     "gone": "confused", "lost": "disappointed", "here": "excited",
-    "blocked": "disappointed", "giveup": "disappointed", "dropped": "surprised",
+    "blocked": "worried", "stuck": "worried", "giveup": "disappointed", "dropped": "surprised",
     "retry": "confused", "skew": "confused", "wide": "confused", "failed": "disappointed",
 }
 
@@ -110,7 +111,7 @@ VISION_MISSIONS = frozenset(("FIND_PERSON", "DRIVE", "FOLLOW", "PICK", "HANDOVER
 VISION_OFF_MESSAGE = "Die Bilderkennung ist aus. Schalte sie im Stream auf Auto oder Ein."
 
 
-class Brain:
+class Brain(DirectCommands):
     def __init__(self, robot, say=print, *, clock=time.monotonic):
         self.robot = robot
         self.say = say  # Meldungen an den Nutzer (Voice-Agent oder print)
@@ -123,9 +124,9 @@ class Brain:
         self._follow_settings = dict(speed=FOLLOW_SPEED, detection_fps=DETECTION_FPS_DEFAULT,
                                      search_angle=180.0, stop_distance=1.5, target=DEFAULT_FOLLOW)
         self._target_revision = self._active_revision = 0
-        self._stop_pending = False
+        self._stop_pending = None
         self.operator_status = ""
-        self._operator_generation = 0
+        self._stop_generation = 0
         self._last_nudge = None
         self._clock = clock
         self._face_lock = threading.Lock()
@@ -152,6 +153,10 @@ class Brain:
             return motion
         if stopped:
             return "stopped"
+        if self.state == "DIRECT":
+            return self._motion_face
+        if self.state == "FISTBUMP":
+            return "fistbump"
         if self._mechanism_face:
             return self._mechanism_face
         if self.state == "FIND_PERSON" or (self.state in ("DRIVE", "FOLLOW") and self.search_rate):
@@ -216,6 +221,7 @@ class Brain:
         return None
 
     def _request_alignment(self, action, name, tolerance_deg):
+        generation = self._stop_generation
         if self._vision_off():
             return VISION_OFF_MESSAGE
         try:
@@ -231,22 +237,26 @@ class Brain:
             if name not in seen:
                 self.show_confusion()
                 return f"{name} liegt nicht auf dem Tisch. Ich sehe: {', '.join(seen) or 'nichts'}."
-        self.q.put((action, (name, degrees)))
+        if not self._queue_if_current(generation, action, (name, degrees)):
+            return "Werkzeugauftrag durch Stopp verworfen."
         if action == "bring":
             return f"Okay, ich hole {name}."
         return f"Ich prüfe {name or 'alle Werkzeuge'} mit {degrees:g} Grad Toleranz."
 
     def come(self):
+        generation = self._stop_generation
         if self._vision_off():
             return VISION_OFF_MESSAGE
         if self.robot.arm == "handover":  # Arm ausgestreckt mit Werkzeug: nicht losfahren (Hintergrund-"komm her")
             return "Ich halte dir das Werkzeug schon hin. Sag 'lass los', wenn du es hast."
         if self.robot.arm != "home" or self.robot.busy():
             return "Ich kann erst mit ruhendem Arm in Ruhepose fahren."
-        self.q.put(("come", None))
+        if not self._queue_if_current(generation, "come", None):
+            return "Fahrbefehl durch Stopp verworfen."
         return "Ich komme."
 
     def follow(self, appearance=None):
+        generation = self._stop_generation
         if self._vision_off():
             return VISION_OFF_MESSAGE
         if appearance is not None and (not isinstance(appearance, str) or appearance not in FOLLOW_NAMES):
@@ -254,6 +264,8 @@ class Brain:
         if self.robot.arm != "home" or self.robot.busy():
             return "Folgen geht nur mit ruhendem Arm in Ruhepose."
         with self._control_lock:
+            if generation != self._stop_generation or self._stop_pending:
+                return "Folgeauftrag durch Stopp verworfen."
             if appearance is None:
                 appearance = self._follow_settings["target"]
             else:
@@ -293,21 +305,34 @@ class Brain:
             self._follow_settings.update(updates)
             return self._follow_settings.copy()
 
-    def set_arm_light(self, enabled):
+    def set_light(self, enabled):
+        if type(enabled) is not bool:
+            return "Armlampe konnte nicht geschaltet werden. Bitte Licht ein oder aus angeben."
         try:
             self.robot.set_arm_light(enabled)
         except (ValueError, RuntimeError, OSError) as exc:
+            self.show_confusion()
             return f"Armlampe konnte nicht geschaltet werden. {exc}"
+        if enabled:
+            self._react("light_on")
+        else:
+            with self._face_lock:
+                if self._reaction == "light_on":
+                    self._reaction_until = 0.0
         return "Einschaltbefehl für die Armlampe gesendet." if enabled else "Ausschaltbefehl für die Armlampe gesendet."
 
+    set_arm_light = set_light
+
     def release(self):
+        generation = self._stop_generation
         if self.state in ("FIST_WAIT", "FISTBUMP") or self.robot.arm == "blocked" or (
                 self.state == "IDLE" and self.robot.holding is None and getattr(self.robot, "manual_grip", False)):
             return self.open_grip()
         parked_holding = self.state == "IDLE" and self.robot.arm == "holding"
         if self.robot.arm != "handover" and self.state != "HANDOVER" and not parked_holding:
             return "Ich halte gerade nichts hin, da gibt es nichts loszulassen."  # ehrlich, sonst behauptet der Agent es
-        self.q.put(("release", None))
+        if not self._queue_if_current(generation, "release", None):
+            return "Loslassen durch Stopp verworfen."
         return "Lasse los."
 
     def grip(self):
@@ -320,6 +345,7 @@ class Brain:
         return self._request_operator("fistbump")
 
     def _request_operator(self, action):
+        generation = self._stop_generation
         if action == "fistbump" and self._vision_off():
             return VISION_OFF_MESSAGE
         if self.robot.holding is not None:
@@ -328,7 +354,8 @@ class Brain:
             return "Der Roboter hat einen laufenden Auftrag."
         if self.robot.arm == "blocked" and action != "open":
             return "Armposition prüfen. Erst mit Loslassen den Greifer an Ort und Stelle öffnen."
-        self.q.put((action, self._operator_generation))
+        if not self._queue_if_current(generation, action, generation):
+            return "Greiferbefehl durch Stopp verworfen."
         return "Fistbump angefragt." if action == "fistbump" else "Greiferbefehl angefragt."
 
     def _operator_message(self, message):
@@ -343,18 +370,21 @@ class Brain:
 
     def _offer_fistbump(self, generation):
         r = self.robot
-        if generation != self._operator_generation or self._vision_off():
+        if generation != self._stop_generation or self._vision_off():
             self._finish_fistbump("Fistbump abgebrochen.")
             return
         if r.holding is not None or r.busy() or r.v or r.w or r.arm == "blocked":
             self._finish_fistbump("Arm oder Fahrbasis ist belegt. Bedienbefehl verworfen.")
             return
+        self._react("fistbump")
         try:
             r.offer_fistbump()
         except (ValueError, RuntimeError, OSError) as exc:
+            if generation == self._stop_generation and (not isinstance(exc, ValueError) or r.arm == "blocked"):
+                self.show_confusion()
             self._finish_fistbump(str(exc))
             return
-        if generation != self._operator_generation or self._vision_off():
+        if generation != self._stop_generation or self._vision_off():
             r.end_fistbump()
             self._finish_fistbump("Fistbump abgebrochen.")
             return
@@ -365,12 +395,47 @@ class Brain:
 
     def stop(self):
         with self._control_lock:
-            self._operator_generation += 1
-            self._stop_pending = True
-            self._brake_now()  # auch ein noch laufender Regeltakt darf nicht erneut anfahren
-            self.q.put(("stop", None))
+            self._stop_generation += 1
+            enqueue_stop = not self._stop_pending
+            self._stop_pending = "stop"
+            try:
+                self._brake_now()
+            finally:
+                if enqueue_stop:
+                    self.q.put(("stop", None))
         self._show_stopped()
         return "Gestoppt."
+
+    def drive_manually(self, v, w):
+        """Manuelle Fahrt übernimmt die Basis, bevor der alte Auftrag erneut senden kann."""
+        with self._control_lock:
+            if self._stop_pending == "stop":
+                return
+            self._stop_generation += 1
+            enqueue_stop = not self._stop_pending
+            self._stop_pending = "manual"
+            if enqueue_stop:
+                self.q.put(("stop", None))
+                if self.goal == "bring":
+                    self.robot.set_follow_appearance(None)
+            self.robot.drive(v, w)
+
+    def _queue_if_current(self, generation, cmd, arg):
+        # Eine vor Stopp begonnene Prüfung darf danach keinen Auftrag nachreichen.
+        with self._control_lock:
+            if generation != self._stop_generation or self._stop_pending:
+                return False
+            self.q.put((cmd, arg))
+            return True
+
+    def _drain_commands(self):
+        while True:
+            try:
+                cmd, arg = self.q.get_nowait()
+            except queue.Empty:
+                return
+            if cmd == "stop" or not self._stop_pending:
+                self._handle(cmd, arg)
 
     def _brake_now(self):
         self._drive(0, 0)
@@ -443,7 +508,7 @@ class Brain:
             self._keep_awake()
         if reason := getattr(self.robot, "arm_error", None):
             self.robot.arm_error = None
-            self._drive(0, 0)
+            self.stop()
             if self.state == "FISTBUMP":
                 self.robot.end_fistbump()
             elif self.state in ("ALIGN", "PICK"):
@@ -456,8 +521,7 @@ class Brain:
             # Während des letzten Zeitintervalls galt der vorige Befehl; Pausen und Randkorrekturen zählen nicht.
             self.search_swept += abs(self.search_rate) * dt
             self.search_rate = 0.0
-        while not self.q.empty():
-            self._handle(*self.q.get())
+        self._drain_commands()
         r = self.robot
         if self.state in VISION_MISSIONS and self._vision_off():
             if self.state in ("FIST_WAIT", "FISTBUMP"):
@@ -507,7 +571,10 @@ class Brain:
             self._say("lost")
             return
 
-        if self.state == "FIST_WAIT":
+        if self.state == "DIRECT":
+            self._tick_motion(dt)
+
+        elif self.state == "FIST_WAIT":
             if self.timer >= FIST_WAIT_SECONDS:
                 self._finish_fistbump("Fistbump abgebrochen. Kein aktuelles Bild der Vorderkamera.")
             elif r.front_ready():
@@ -843,13 +910,20 @@ class Brain:
         v *= max(0.0, math.cos(target))  # erst drehen, dann fahren
         return v, max(-1.5, min(1.5, 1.5 * target))
 
-    def _drive(self, v, w):
+    def _drive(self, v, w, *, direct=False):
         with self._control_lock:
-            cancelled = self._stop_pending or (
-                self.goal in NAVIGATION_GOALS and self._active_revision != self._target_revision
+            if self._stop_pending == "manual":
+                # Die Warteschlange räumt nur den alten Auftrag auf; das Steuerkreuz hat die Basis übernommen.
+                self.cmd = (0.0, 0.0)
+                return
+            cancelled = (
+                self._stop_pending
+                or (direct and self.state != "DIRECT")
+                or (self.goal in NAVIGATION_GOALS and self._active_revision != self._target_revision)
             )
             requested = (0.0, 0.0) if cancelled else (v, w)
-            vision_drive = getattr(self.robot, "vision_drive", None)
+            # Ausschließlich der LiDAR-geprüfte Direktauftrag fährt ohne Kamerafreigabe.
+            vision_drive = None if direct else getattr(self.robot, "vision_drive", None)
             if vision_drive is not None:
                 self.cmd = vision_drive(*requested)
             else:
@@ -858,6 +932,12 @@ class Brain:
 
     def _handle(self, cmd, arg):
         r = self.robot
+        if self.state == "DIRECT" and cmd != "stop":
+            self.say("Ein Fahrbefehl läuft. Erst stoppen.")
+            return
+        if cmd == "motion":
+            self._begin_motion(arg)
+            return
         if cmd in VISION_COMMANDS and self._vision_off():
             return
         if self.state in ("FIST_WAIT", "FISTBUMP"):
@@ -876,9 +956,9 @@ class Brain:
             with self._control_lock:
                 self._drive(0, 0)
                 self._to("IDLE")
-                self._stop_pending = False
+                self._stop_pending = None
         elif cmd in ("fistbump", "grip", "open"):
-            if arg != self._operator_generation:
+            if arg != self._stop_generation:
                 return
             if (self.state != "IDLE" or r.holding is not None or r.busy() or r.v or r.w
                     or (r.arm == "blocked" and cmd != "open")):

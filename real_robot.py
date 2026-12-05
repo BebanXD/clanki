@@ -614,8 +614,11 @@ class RealRobot:
         elif mode.lock_target:
             self._hand = None
 
-    # --- Aktoren (Platzhalter) ---
-    # ponytail: Fahrbasis, Tisch und RoArm-M2 fehlen noch; hier deren Ansteuerung einsetzen
+    # --- Aktoren ---
+    @property
+    def drive_available(self) -> bool:
+        return self.base is not None
+
     def vision_drive(self, v, w):
         """Befehle der Ablaufsteuerung mit dem Moduswechsel synchronisieren."""
         with self._vision_lock:
@@ -2036,7 +2039,7 @@ showArmStatus();
 </script>""", here="/drive")
 
 
-def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=None, *, host="::"):
+def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=None, *, host="::", manual_drive=None):
     """MJPEG-Stream von compose() unter http://<pi>:port/ (im Browser öffnen)."""
     import cv2
     import json
@@ -2338,9 +2341,12 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
                 except ValueError as exc:
                     self._json({"error": str(exc)}, 400)
                     return
-                if (v or w) and abort:
-                    abort()  # laufenden Auftrag abbrechen, sonst steuern zwei gleichzeitig
-                robot.drive(v, w)
+                if manual_drive is not None:
+                    manual_drive(v, w)
+                else:
+                    if (v or w) and abort:
+                        abort()  # laufenden Auftrag abbrechen, sonst steuern zwei gleichzeitig
+                    robot.drive(v, w)
                 self.send_response(204)
                 self.end_headers()
                 return

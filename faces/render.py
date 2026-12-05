@@ -39,9 +39,9 @@ MOVEMENTS = {
     "turn_left": Clip("Nach links drehen", "#8abfff", "side", "half", "left", look=-22, drift=3, tilt=-4),
     "turn_right": Clip("Nach rechts drehen", "#8abfff", "side", "half", "right", look=22, drift=3, tilt=4),
     "stopped": Clip("Stopp", "#ff8c9a", "cross", "flat", "stop", 8, 8),
-    "raising_grab": Clip("Auf Greifhöhe heben", "#ffcd83", "open", "round", "up", bob=5),
-    "raising_handover": Clip("Auf Übergabehöhe heben", "#ffda88", "wide", "smile", "up_high", bob=6),
-    "lowering": Clip("Tisch senken", "#f7b685", "low", "flat", "down", bob=-5),
+    "light_on": Clip("Licht einschalten", "#ffe394", "wide", "smile", "bulb", 20, bob=1, blink=True),
+    "fistbump": Clip("Fistbump anbieten", "#ffb8a4", "wink", "half", "fist", 22, 5,
+                     look=5, drift=2, bob=2, tilt=-2),
     "picking": Clip("Werkzeug greifen", "#ffd099", "focus", "tense", "grip", 14, 3, bob=-3),
     "offering": Clip("Werkzeug reichen", "#dac0ff", "arc", "smile", "give", 14, 4, bob=3),
     "releasing": Clip("Loslassen", "#f1b8f1", "open", "grin", "release", 14, 3, bob=-3, blink=True),
@@ -137,14 +137,15 @@ def draw_eye(canvas, clip, side, x, y, look, blink):
         star(canvas, x, y, 24 + blink*5, color)
         star(canvas, x, y, 8, blend(color, "#ffffff", .58))
         return
-    if clip.eyes == "arc":
+    if clip.eyes == "arc" or (clip.eyes == "wink" and side == -1):
         canvas.curve((x-21, y+7), (x-14, y-20), (x+14, y-20), (x+21, y+7), color, 8)
         return
     if clip.eyes == "sleep" or blink < .13:
         canvas.curve((x-19, y), (x-7, y+10), (x+7, y+10), (x+19, y), color, 5)
         return
 
-    heights = {"open": 44, "wide": 57, "focus": 30, "side": 42, "peek": 39, "low": 24, "worry": 36}
+    heights = {"open": 44, "wide": 57, "focus": 30, "side": 42, "peek": 39, "low": 24, "worry": 36,
+               "wink": 41}
     height = heights[clip.eyes]
     if clip.eyes == "peek":
         height += 12 * side
@@ -160,7 +161,7 @@ def draw_eye(canvas, clip, side, x, y, look, blink):
     if clip.eyes == "low":
         canvas.line(((x-19, top-1), (x+19, top-1)), "#0e1b28", 5)
     px = x + look * .51
-    py = y + (4 if clip.cue in ("down", "grip", "drop") else -4 if clip.cue.startswith("up") else 0)
+    py = y + (4 if clip.cue in ("grip", "drop") else -4 if clip.cue == "bulb" else 0)
     size = min(9, height * .27)
     canvas.pill((px-size*.80, py-size, px+size*.80, py+size), INK, size*.64)
     if size > 5:
@@ -205,19 +206,35 @@ def draw_signal(canvas, clip, i):
     phase = math.tau*i/clip.count
     wave = (1 + math.cos(phase)) / 2
     muted = blend(color, INK, .70)
-    if cue in ("left", "right", "up", "up_high", "down"):
-        if cue in ("left", "right"):
-            direction = -1 if cue == "left" else 1
-            tip = 49 if direction < 0 else 271
-            for n in range(2):
-                x = tip - direction*(n*10+(i*16//clip.count)%8)
-                canvas.line(((x-direction*6, 79), (x, 85), (x-direction*6, 91)), color if n == 0 else muted, 3)
-        else:
-            direction = 1 if cue == "down" else -1
-            for x in (51, 269):
-                for n in range(2 if cue == "up_high" else 1):
-                    y = 81 + direction*((i*21//clip.count)%13 - n*11)
-                    canvas.line(((x-5, y-direction*5), (x, y), (x+5, y-direction*5)), color if n == 0 else muted, 3)
+    if cue in ("left", "right"):
+        direction = -1 if cue == "left" else 1
+        tip = 49 if direction < 0 else 271
+        for n in range(2):
+            x = tip - direction*(n*10+(i*16//clip.count)%8)
+            canvas.line(((x-direction*6, 79), (x, 85), (x-direction*6, 91)), color if n == 0 else muted, 3)
+    elif cue == "bulb":
+        canvas.dot(160, 38, 13 + 2*wave, blend(color, INK, .89))
+        canvas.dot(160, 37, 9.5, color)
+        canvas.polygon(((152, 41), (168, 41), (164, 49), (156, 49)), color)
+        canvas.line(((157, 38), (160, 41), (163, 38)), "#ac6d36", 1.5)
+        canvas.line(((160, 41), (160, 47)), "#ac6d36", 1.5)
+        canvas.line(((156, 51), (164, 51)), "#ffbd80", 2)
+        canvas.line(((158, 54), (162, 54)), "#d19e72", 1.8)
+        for degrees in (-180, -135, -90, -45, 0):
+            dx, dy = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+            outer = 18 + 2*wave
+            canvas.line(((160 + 15*dx, 37 + 15*dy), (160 + outer*dx, 37 + outer*dy)),
+                        blend("#b7864e", color, .4 + .6*wave), 1.8)
+    elif cue == "fist":
+        # Eine einzelne Roboterfaust bleibt ausgestreckt, bis die Einladung endet.
+        x, y = 258 + 3*wave, 120 - 2*wave
+        canvas.pill((x-9, y-5, x+3, y+7), muted, 3)
+        canvas.pill((x-13, y-7, x-6, y+9), color, 3)
+        canvas.pill((x, y-10, x+20, y+10), "#ee927f", 6)
+        for n, length in enumerate((16, 20, 19, 15)):
+            top = y - 10 + n*5
+            canvas.pill((x+8, top, x+length, top+4), "#ffe2cc", 2)
+        canvas.curve((x+2, y), (x+1, y-8), (x+5, y-13), (x+11, y-12), color, 4)
     elif cue in ("speed", "reverse"):
         for side in (-1, 1):
             for n in range(3):
@@ -324,7 +341,7 @@ def export_overview(rendered, fonts):
     draw.text((40, 26), "Clanki", font=fonts[69], fill="#eafbfa")
     draw.text((45, 114), "Gesichter für den Werkstatt-Roboter", font=fonts[24], fill="#a2bcc8")
     draw.line((42, 163, w-42, 163), fill="#2b4853", width=2)
-    for group, heading, top in ((MOVEMENTS, "Fahren, heben & greifen", 188), (EMOTIONS, "Stimmung & Dialog", 852)):
+    for group, heading, top in ((MOVEMENTS, "Aktionen & Gesten", 188), (EMOTIONS, "Stimmung & Dialog", 852)):
         draw.text((42, top), heading, font=fonts[32], fill="#a8f4d9")
         for n, (name, clip) in enumerate(group.items()):
             x = 42 + (n%4)*312
@@ -340,8 +357,8 @@ def export_preview(rendered, clips, manifest, fonts):
     order = (
         "idle", "sleepy", "surprised", "listening", "speaking", "curious",
         "searching", "turn_left", "turn_right", "forward", "reverse", "stopped",
-        "worried", "disappointed", "confused", "excited", "raising_grab", "picking",
-        "lowering", "raising_handover", "offering", "holding", "releasing", "happy",
+        "worried", "disappointed", "confused", "excited", "light_on", "picking",
+        "offering", "holding", "releasing", "fistbump", "happy",
     )
     template = Image.new("RGB", (360, 248), "#0b121c")
     draw = ImageDraw.Draw(template)

@@ -39,6 +39,9 @@ class Robot(Protocol):
     v: float
     w: float
 
+    @property
+    def drive_available(self) -> bool: ...
+
     def drive(self, v: float, w: float) -> None: ...  # m/s vorwärts, rad/s links
     def scan(self) -> list[tuple[float, float]]: ...  # LiDAR: [(winkel, distanz)], 0 = vorn
     def measured_scan(self) -> list[tuple[float, float]]: ...  # 72 Sektoren rundum, 0 m bei fehlendem Nachweis
@@ -77,6 +80,7 @@ def _ray_circle(ox, oy, dx, dy, cx, cy, r):
 
 
 class FakeRobot:
+    drive_available = True
     RADIUS = 0.3
     ROOM = (8.0, 6.0)
     CAM_FOV = math.radians(70)

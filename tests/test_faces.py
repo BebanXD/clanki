@@ -11,10 +11,9 @@ from robot import FakeRobot
 
 
 ASSETS = Path(__file__).resolve().parents[1] / "faces"
-LEGACY_TABLE_CLIPS = {"raising_grab", "raising_handover", "lowering"}
 MOVEMENTS = {
     "searching", "forward", "reverse", "turn_left", "turn_right", "stopped",
-    "picking", "offering", "releasing",
+    "picking", "offering", "releasing", "light_on", "fistbump",
 }
 EMOTIONS = {
     "idle", "listening", "speaking", "holding", "happy", "curious", "excited",
@@ -198,13 +197,14 @@ class FaceAssetTests(unittest.TestCase):
         clips = manifest["clips"]
         self.assertEqual((width, height), (320, 192))
         self.assertEqual(manifest["fps"], 10)
-        self.assertEqual(set(clips), MOVEMENTS | EMOTIONS | LEGACY_TABLE_CLIPS)
+        self.assertEqual(set(clips), MOVEMENTS | EMOTIONS)
+        self.assertEqual({atlas.stem for atlas in ASSETS.glob("*.png")}, set(clips) | {"overview"})
 
         sequences = set()
         for clip_id, clip in clips.items():
             with self.subTest(clip=clip_id):
                 self.assertTrue(clip["label"].strip())
-                group = "movement" if clip_id in MOVEMENTS | LEGACY_TABLE_CLIPS else "emotion"
+                group = "movement" if clip_id in MOVEMENTS else "emotion"
                 self.assertEqual(clip["group"], group)
                 atlas = pygame.image.load(str(ASSETS / f"{clip_id}.png"))
                 self.assertEqual(atlas.get_width(), columns * width)

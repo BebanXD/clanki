@@ -29,7 +29,7 @@ def set_table_height(z_table_mm):
     global Z_GRAB, Z_ABOVE
     Z_GRAB, Z_ABOVE = z_table_mm + GRAB_TABLE, z_table_mm + ABOVE_TABLE
 GRIP_OPEN, GRIP_CLOSED = 1.57, 3.14   # rad, aus json_cmd.h ("release"/"grab")
-GRIP_HALF = 2.3    # rad: zum Greifen/Loslassen reicht halb offen (schneller auf und zu). Kalibrierknopf: kleiner = weiter auf
+GRIP_HALF = GRIP_OPEN  # rad: Öffnung zum Greifen/Loslassen. Halb offen (2.3) war schneller, aber zu knapp (05.12.)
 HANDOVER = (300.0, 0.0, 200.0)        # mm: Übergabepose ohne gesehene Hand: geradeaus nach vorn zur Person
 # Ruhepose (rad, per Gelenkwinkel T:102): Oberarm senkrecht hoch, Unterarm senkrecht nach unten eingeklappt - steht
 # schmal neben dem Sockel und stört die Tischkamera nicht (Konrad 05.12.). base, shoulder (+ = runter), elbow (+ = runter,
@@ -42,9 +42,9 @@ REST = (0.0, 0.0, 3.14)
 # schnell sie können. Schwingt oder verliert er Werkzeuge, hier zuerst SPEED_CARRY und SPEED_LIFT zurücknehmen
 SPEED = 3.0        # leer / ohne Werkzeug
 SPEED_DOWN = 1.0   # aufs Werkzeug absenken
-SPEED_LIFT = 0.6   # die ersten LIFT_MM mit Werkzeug
+SPEED_LIFT = 0.12  # die ersten LIFT_MM mit Werkzeug: vorsichtig losreißen (schnell war zu ruppig, 05.12.)
 SPEED_CARRY = 1.5  # mit Werkzeug weiter
-LIFT_MM = 25.0
+LIFT_MM = 40.0
 MOVE_TIMEOUT = 8.0  # s
 SETTLE = 0.2       # s unten zur Ruhe kommen, bevor der Greifer schließt
 GRIP_WAIT = 1.5    # s höchstens fürs Zugreifen; fertig, sobald der Greifer stillsteht

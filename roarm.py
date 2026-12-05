@@ -24,10 +24,15 @@ GRAB_TABLE = 12.0  # mm über der eingemessenen Tischfläche greifen (halbe Werk
 ABOVE_TABLE = 100.0  # mm über der Tischfläche anfahren
 
 
+Z_FLOOR = None      # mm: tiefster erlaubter Punkt (Tischfläche + TABLE_CLEAR), kommt aus der Einmessung
+TABLE_CLEAR = 3.0   # mm: so weit bleibt der Greifer immer über der eingemessenen Tischfläche (er knallte sonst auf)
+
+
 def set_table_height(z_table_mm):
     """Tischhöhe aus der Einmessung (real_robot: Arm einmessen) übernehmen."""
-    global Z_GRAB, Z_ABOVE
-    Z_GRAB, Z_ABOVE = z_table_mm + GRAB_TABLE, z_table_mm + ABOVE_TABLE
+    global Z_GRAB, Z_ABOVE, Z_FLOOR
+    Z_FLOOR = z_table_mm + TABLE_CLEAR
+    Z_GRAB, Z_ABOVE = max(z_table_mm + GRAB_TABLE, Z_FLOOR), z_table_mm + ABOVE_TABLE
 GRIP_OPEN, GRIP_CLOSED = 1.57, 3.14   # rad, aus json_cmd.h ("release"/"grab")
 GRIP_HALF = GRIP_OPEN  # rad: Öffnung zum Greifen/Loslassen. Halb offen (2.3) war schneller, aber zu knapp (05.12.)
 HANDOVER = (300.0, 0.0, 200.0)        # mm: Übergabepose ohne gesehene Hand: geradeaus nach vorn zur Person
@@ -41,7 +46,7 @@ REST = (0.0, 0.0, 3.14)
 # "Maxen" (Konrad 05.12.): Werte über 1 lassen die Firmware Zwischenschritte überspringen, die Servos fahren dann so
 # schnell sie können. Schwingt oder verliert er Werkzeuge, hier zuerst SPEED_CARRY und SPEED_LIFT zurücknehmen
 SPEED = 3.0        # leer / ohne Werkzeug
-SPEED_DOWN = 1.0   # aufs Werkzeug absenken
+SPEED_DOWN = 0.4   # aufs Werkzeug absenken (schneller schoss er unten übers Ziel hinaus auf den Tisch)
 SPEED_LIFT = 0.12  # die ersten LIFT_MM mit Werkzeug: vorsichtig losreißen (schnell war zu ruppig, 05.12.)
 SPEED_CARRY = 1.5  # mit Werkzeug weiter
 LIFT_MM = 40.0
@@ -129,6 +134,8 @@ class RoArm:
         return None
 
     def move(self, x, y, z, spd=SPEED, wait=True):
+        if Z_FLOOR is not None:
+            z = max(z, Z_FLOOR)  # nie in den Tisch, egal was eingestellt ist
         self.s.reset_input_buffer()
         self.send(T=104, x=round(x, 1), y=round(y, 1), z=round(z, 1), t=self.t, spd=spd)
         return self.wait() is not None if wait else True
@@ -205,7 +212,11 @@ class RoArm:
         self.move(*HANDOVER, spd=SPEED_CARRY)
 
     def rest(self):
-        """In die Ruhepose (aus dem Kamerabild). Greifer bleibt, wie er ist."""
+        """In die Ruhepose (aus dem Kamerabild). Greifer bleibt, wie er ist. Steht der Arm tief, erst senkrecht hoch:
+        das Einklappen über Gelenkwinkel zieht den Greifer sonst unterwegs über den Tisch."""
+        p = self.position()
+        if p and p[2] < Z_ABOVE:
+            self.move(p[0], p[1], Z_ABOVE)
         self.s.reset_input_buffer()
         b, sh, el = REST
         self.send(T=102, base=b, shoulder=sh, elbow=el, hand=self.t, spd=0, acc=0)  # spd/acc 0 = so schnell es geht
@@ -278,6 +289,13 @@ def selftest():
     assert cmds[-2]["cmd"] == GRIP_HALF and cmds[-1]["T"] == 102 and cmds[-1]["elbow"] == REST[2], cmds[-3:]
     assert not any(c["T"] == 100 for c in arm.s.sent), "keine langsame Grundstellung im Ablauf"
     p, dt = arm.settle((250, -40, Z_ABOVE), timeout=1.0)  # FakeSerial meldet die zuletzt befohlene Position
+    # Tischschutz: nichts unter Tischfläche + TABLE_CLEAR, auch bei negativer Greifhöhe
+    global GRAB_TABLE
+    GRAB_TABLE = -10.0
+    set_table_height(-114.0)
+    assert Z_GRAB == -114.0 + TABLE_CLEAR
+    arm.move(250, 0, -200)
+    assert arm.s.sent[-2]["z"] == -114.0 + TABLE_CLEAR, arm.s.sent[-2]
     assert dt is not None and p[:2] == (250, -40), (p, dt)
     print("ok")
 

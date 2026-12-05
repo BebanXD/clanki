@@ -4,6 +4,7 @@ Echt: LiDAR (lidar.py), Person = Richtung aus der Vorderkamera + Abstand aus dem
 Werkzeuge aus der Tischkamera. Platzhalter bis die Hardware da ist: Fahrbasis, Tisch, Arm
 (protokollieren nur und tun so, als bräuchten sie Zeit, damit die Ablaufsteuerung normal läuft).
 """
+import collections
 import math
 import os
 import socket
@@ -201,6 +202,9 @@ def compose(robot):
     cv2.putText(img, who, (10, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 220, 255), 2)
     if CAL_STATUS["text"]:
         cv2.putText(img, CAL_STATUS["text"], (10, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 120, 255), 2)
+    for i, line in enumerate(CHAT):  # Gespräch unten links
+        cv2.putText(img, line[:60], (10, img.shape[0] - 20 - 28 * (len(CHAT) - 1 - i)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
     draw_radar(img, scan, p)
     return img
 
@@ -277,18 +281,25 @@ PAGE = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=
 <div style="display:flex;flex-wrap:wrap;gap:8px;padding:8px">
 <figure style="margin:0;flex:1 1 480px"><figcaption>Vorn</figcaption><img src="/front" style="width:100%"></figure>
 <figure style="margin:0;flex:1 1 480px"><figcaption>Tisch</figcaption><img src="/table" style="width:100%"></figure>
-</div><p style="padding:0 8px"><a href="/calibrate" style="color:#f8f">Kalibrierung starten</a>
+</div><p style="padding:0 8px"><a href="/wake" style="color:#ff8;font-size:1.3em">Clanki ansprechen</a> ·
+<a href="/calibrate" style="color:#f8f">Kalibrierung starten</a>
 (25 s in 1,5–3 m Abstand quer vor dem Roboter gehen, sonst niemand im Bild)
 · <a href="/teach" style="color:#8f8">Werkzeuge anlernen</a></p>"""
 
 
-def serve(robot, port):
+def serve(robot, port, wake=None):
     """MJPEG-Stream von compose() unter http://<pi>:port/ (im Browser öffnen)."""
     import cv2
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     class Stream(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path == "/wake" and wake:  # wie das Wake-Word, für laute Umgebungen
+                wake()
+                self.send_response(303)
+                self.send_header("Location", "/")
+                self.end_headers()
+                return
             if self.path == "/calibrate":  # Kalibrierung im laufenden Stream starten
                 if not CAL_STATUS["text"].startswith("Kalibrierung: noch"):
                     CAL_STATUS["text"] = "Kalibrierung startet"
@@ -428,6 +439,7 @@ def _fit_line(samples):
 
 
 CAL_STATUS = {"text": ""}  # für die Einblendung im Stream
+CHAT = collections.deque(maxlen=4)  # letzte Gesprächszeilen (Du/Clanki) für die Einblendung
 
 
 def calibrate(robot=None, seconds=25):

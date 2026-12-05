@@ -2,6 +2,7 @@
 
   uv run run.py            Befehle tippen: bring <werkzeug> | come | table <höhe> | release | stop | see | quit
   uv run run.py --voice    Sprache (Wake-Word bzw. Enter = reden)
+  --http [PORT]            Stream + Knöpfe im Browser (Standard 8080), --full Vollbild am Pi-Monitor
 """
 import os
 import sys
@@ -9,7 +10,7 @@ import threading
 import time
 
 from brain import Brain
-from real_robot import RealRobot
+from real_robot import CHAT, RealRobot, compose, serve
 from robot import TOOLS
 
 TICK = 0.05  # s; 20 Hz Regeltakt
@@ -35,32 +36,52 @@ def main():
 
     def say(text):
         print(f"Clanki: {text}", flush=True)
+        CHAT.append(f"Clanki: {text}")
         if voice:
             voice.report(text)
+
+    def chat_log(text):  # Gesprächszeilen vom Voice-Agenten ("Du: …", "Clanki: …")
+        print(text, flush=True)
+        CHAT.append(text)
 
     brain = Brain(robot, say=say)
     if "--voice" in sys.argv:
         from voice import Voice
-        voice = Voice(brain)
+        voice = Voice(brain, log=chat_log)
         voice.start()
+    if "--http" in sys.argv:
+        i = sys.argv.index("--http")
+        port = int(sys.argv[i + 1]) if i + 1 < len(sys.argv) and sys.argv[i + 1].isdigit() else 8080
+        serve(robot, port, wake=voice.wake if voice else None)
     print(f"LiDAR: Modell {robot.lidar.info['model']}, {robot.lidar.health}. Tippe 'help'.", flush=True)
 
     def read_input():
         for line in sys.stdin:
             if line.strip() == "quit":
-                break
+                brain.stop()
+                robot.stop()
+                os._exit(0)  # aus dem Eingabe-Thread heraus den ganzen Prozess beenden
             if voice and not line.strip():
                 voice.wake()
             else:
                 print(command(brain, line), flush=True)
-        brain.stop()
-        robot.stop()
-        os._exit(0)  # aus dem Eingabe-Thread heraus den ganzen Prozess beenden
+        # stdin zu (Hintergrundbetrieb ohne Tastatur): weiterlaufen, Bedienung über Sprache/Browser
 
     threading.Thread(target=read_input, daemon=True).start()
+    full = "--full" in sys.argv
+    if full:
+        import cv2
+        cv2.namedWindow("Clanki", cv2.WINDOW_NORMAL)
+        cv2.setWindowProperty("Clanki", cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+    n = 0
     while True:
         brain.tick(TICK)
-        time.sleep(TICK)
+        n += 1
+        if full and n % 2 == 0:  # Bildschirm mit 10 Hz reicht
+            cv2.imshow("Clanki", compose(robot))
+            cv2.waitKey(1)
+        else:
+            time.sleep(TICK)
 
 
 if __name__ == "__main__":

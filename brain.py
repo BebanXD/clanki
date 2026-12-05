@@ -8,6 +8,7 @@ gegeben wird nur, wenn die Person wirklich da ist.
 """
 import math
 import queue
+import random
 
 from robot import TABLE_LEVELS
 
@@ -19,6 +20,22 @@ SEARCH_W = 0.6     # Drehgeschwindigkeit beim Suchen (rad/s)
 SEARCH_TIMEOUT = 15.0
 LOST_TIMEOUT = 4.0
 HALF_WIDTH = 0.4  # halbe Roboterbreite + Sicherheitsabstand (m)
+NAMES = {"screwdriver": "den Schraubenzieher", "wrench": "den Ringmaulschlüssel", "t_wrench": "den T-Schlüssel",
+         "ratchet": "die Ratsche", "pump_pliers": "die Wasserpumpenzange", "pliers": "die Kombizange"}
+# Meldungen spricht der Roboter selbst; mehrere Fassungen, damit er nicht immer dasselbe sagt
+LINES = {
+    "gone": ["{T} liegt nicht mehr auf dem Tisch.", "Hm, {t} ist weg. Hat das jemand mitgenommen?"],
+    "lost": ["Ich finde dich nicht. Wo bist du?", "Wo steckst du denn? Ich seh dich nicht.",
+             "Ruf nochmal, ich hab dich aus den Augen verloren."],
+    "here": ["Bin da.", "Da bin ich.", "Zur Stelle."],
+    "blocked": ["Ich komme nicht weiter zu dir durch.", "Hier geht's für mich nicht weiter, sorry.",
+                "Ich steck fest, komm lieber du zu mir."],
+    "stuck": ["Ich komm nicht näher ran. Komm bitte zu mir, dann geb ich's dir.",
+              "Weiter komm ich nicht. Hol's dir bei mir ab!", "Ich häng hier fest. Komm kurz rüber, dann kriegst du's."],
+    "giveup": ["Ich warte nicht länger. Sag Bescheid, wenn du es noch brauchst.",
+               "Okay, dann nicht. Ruf mich, wenn du's doch brauchst."],
+    "handover": ["Hier, bitte.", "Bitte schön.", "Da hast du's.", "Einmal frisch geliefert."],
+}
 # Kommt er nicht näher (keine Fahrbasis, Räder blockiert, eingeklemmt): Person bitten herzukommen
 STUCK_AFTER = 6.0  # s ohne Fortschritt
 PROGRESS = 0.15    # m: so viel näher zählt als Fortschritt
@@ -35,6 +52,9 @@ class Brain:
         self.timer = 0.0
         self.cmd = (0.0, 0.0)
         self.last = None
+
+    def _say(self, key, **kw):
+        self.say(random.choice(LINES[key]).format(**kw))
 
     # --- Befehle (thread-sicher) ---
     def bring(self, tool):
@@ -82,7 +102,8 @@ class Brain:
             elif r.arm != "holding":
                 pos = r.tools().get(self.tool)
                 if pos is None:  # in der Zwischenzeit weggenommen oder nicht mehr erkannt
-                    self.say(f"{self.tool} liegt nicht mehr auf dem Tisch.")
+                    name = NAMES.get(self.tool, self.tool)
+                    self._say("gone", t=name, T=name[0].upper() + name[1:])
                     self._to("IDLE")
                     return
                 r.arm_pick(self.tool, *pos)
@@ -95,7 +116,7 @@ class Brain:
                 self._to("DRIVE")
             elif self.timer > SEARCH_TIMEOUT:
                 self._drive(0, 0)
-                self.say("Ich finde dich nicht. Wo bist du?")
+                self._say("lost")
                 self._to("IDLE")
             else:
                 self._drive(0, SEARCH_W)
@@ -124,7 +145,7 @@ class Brain:
                 if p is None:
                     self._to("FIND_PERSON")
                 elif self.goal == "come":
-                    self.say("Bin da.")
+                    self._say("here")
                     self._to("IDLE")
                 else:
                     self._to("PICK")  # erst jetzt greifen, die Person steht ja da
@@ -132,20 +153,20 @@ class Brain:
             if self.stuck > STUCK_AFTER:
                 self._drive(0, 0)
                 if self.goal == "come":
-                    self.say("Ich komme nicht weiter zu dir durch.")
+                    self._say("blocked")
                     self._to("IDLE")
                 elif not self.waiting:
                     self.waiting = True
-                    self.say("Ich komm nicht näher ran. Komm bitte zu mir, dann geb ich's dir.")
+                    self._say("stuck")
                 elif self.stuck > STUCK_AFTER + WAIT_FOR_PERSON:
-                    self.say("Ich warte nicht länger. Sag Bescheid, wenn du es noch brauchst.")
+                    self._say("giveup")
                     self._to("IDLE")
                 return  # stehen bleiben; kommt die Person nah genug, geht es oben mit PICK weiter
             self._drive(*self._steer(bearing, dist))
 
         elif self.state == "HANDOVER" and not r.busy() and r.arm == "holding":
             r.arm_handover()
-            self.say("Hier, bitte.")
+            self._say("handover")
 
         elif self.state == "RELEASE" and not r.busy():
             if r.arm != "home":
@@ -227,7 +248,7 @@ if __name__ == "__main__":
     assert brain.state == "HANDOVER", brain.state
     assert robot.holding == "pliers" and "pliers" not in robot.tools()
     assert math.hypot(robot.x - robot.person_pos[0], robot.y - robot.person_pos[1]) < 1.0
-    assert "Hier, bitte." in said
+    assert any(s in LINES["handover"] for s in said), said
     brain.release()
     run(10, until=lambda: brain.state == "IDLE")
     assert brain.state == "IDLE" and robot.holding is None and robot.level == "low"
@@ -235,7 +256,7 @@ if __name__ == "__main__":
     robot.person_pos = [7.5, 0.5]  # hinter dem Roboter
     brain.come()
     run(60, until=lambda: brain.state == "IDLE")
-    assert said[-1] == "Bin da.", said
+    assert said[-1] in LINES["here"], said
     assert not getattr(robot, "collisions", 0), robot.collisions
 
     # Fahrbasis tot: nicht ewig "fahren", sondern Person herbitten, dann trotzdem übergeben
@@ -245,7 +266,7 @@ if __name__ == "__main__":
     said.clear()
     brain.bring("wrench")
     run(15)
-    assert brain.state == "DRIVE" and any("Komm bitte zu mir" in s for s in said), (brain.state, said)
+    assert brain.state == "DRIVE" and any(s in LINES["stuck"] for s in said), (brain.state, said)
     robot.person_pos = [robot.x + 0.6, robot.y]  # Person kommt her
     run(30, until=lambda: brain.state == "HANDOVER" and robot.arm == "handover")
     assert brain.state == "HANDOVER" and robot.holding == "wrench", brain.state
@@ -254,7 +275,7 @@ if __name__ == "__main__":
     brain.come()
     robot.person_pos = [robot.x + 3.0, robot.y]
     run(15, until=lambda: brain.state == "IDLE")
-    assert brain.state == "IDLE" and "nicht weiter" in said[-1], said
+    assert brain.state == "IDLE" and said[-1] in LINES["blocked"], said
     del robot.drive
 
     robot.person_pos = [1.0, 5.0]

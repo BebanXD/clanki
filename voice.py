@@ -49,6 +49,13 @@ class Voice:
         self.wakeword = Model(wakeword_model_paths=[WAKEWORD])
         self.trigger = threading.Event()
         self.conv = None
+        self._speaking = threading.Lock()
+        try:  # Statusmeldungen mit derselben Stimme wie der Agent
+            tts = self.client.conversational_ai.agents.get(self.agent_id).conversation_config.tts
+            self.voice_id, self.tts_model = tts.voice_id, tts.model_id
+        except Exception as e:
+            self.voice_id = None
+            self.log(f"Agent-Stimme nicht abrufbar, Statusmeldungen nur im Log: {e}")
 
     def start(self):
         threading.Thread(target=self._loop, daemon=True).start()
@@ -58,16 +65,29 @@ class Voice:
         self.trigger.set()
 
     def report(self, text):
-        """Statusmeldung vom Roboter, die der Agent aussprechen soll."""
+        """Statusmeldung vom Roboter: selbst aussprechen (auch ohne offenes Gespräch) und den Agenten still
+        informieren. Über den Agenten ging das schief: Nachrichten, während er noch spricht, verwarf er."""
         conv = self.conv
-        if conv is None:
-            # ponytail: ohne laufende Session nur Log, ggf. später Session dafür öffnen
-            self.log(f"(nicht gesprochen) {text}")
-            return
-        try:
-            conv.send_user_message(f"[Status vom Roboter] {text}")
-        except RuntimeError as e:
-            self.log(f"Status ging nicht raus: {e}")
+        if conv:
+            try:
+                conv.send_contextual_update(f"[Status vom Roboter, schon gesagt] {text}")
+            except RuntimeError as e:
+                self.log(f"Status ging nicht an den Agenten: {e}")
+        if self.voice_id:
+            threading.Thread(target=self._speak, args=(text,), daemon=True).start()
+
+    def _speak(self, text):
+        with self._speaking:  # mehrere Meldungen nacheinander, nicht übereinander
+            try:
+                pcm = b"".join(self.client.text_to_speech.convert(
+                    self.voice_id, text=text, model_id=self.tts_model, output_format="pcm_16000"))
+                pa = pyaudio.PyAudio()
+                out = pa.open(rate=16000, channels=1, format=pyaudio.paInt16, output=True)
+                out.write(pcm)
+                out.close()
+                pa.terminate()
+            except Exception as e:  # Netz/Audio weg: nicht den Roboter stören
+                self.log(f"(nicht gesprochen: {e}) {text}")
 
     def _tools(self):
         b = self.brain

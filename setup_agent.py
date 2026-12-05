@@ -30,8 +30,8 @@ ratchet = Bit-Ratsche, pump_pliers = Wasserpumpenzange, pliers = Kombizange.
 2. "Komm her": come_here.
 3. Hat die Person das Werkzeug genommen ("hab's", "danke"): release.
 4. "Stopp" oder Gefahr: sofort stop. This step is important.
-5. Nachrichten, die mit [Status vom Roboter] beginnen, kommen vom Roboter selbst: gib sie kurz in eigenen Worten
-   weiter, nie wörtlich, aber ohne den Sinn zu ändern oder etwas dazuzuerfinden.
+5. Hinweise "[Status vom Roboter, schon gesagt]" hat der Roboter bereits selbst ausgesprochen: nicht wiederholen,
+   nur als Wissen nutzen (z. B. wenn die Person nachfragt).
 6. Will die Person nichts mehr ("passt", "tschüss", "lass mich", "später") oder schweigt sie: kurz verabschieden
    und end_call. Lieber einmal zu früh auflegen als nachhaken. Das Wake-Word holt dich jederzeit zurück."""
 

@@ -22,15 +22,32 @@ FRONT_HFOV = float(os.environ.get("CLANKI_FRONT_HFOV", 110 if FRONT_CAM.startswi
 CALIB_FRONT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calib_front.json")  # aus `calibrate`
 FRONT_OFFSET = 0.0  # Grad; Verdrehung Kamera gegen LiDAR (links positiv), kommt aus calib_front.json
 PERSON_STALE = 0.5   # s; ältere Personenerkennung zählt nicht
+# Ganz nah sieht die Kamera nur noch Bauch/Beine und erkennt keine Person mehr: dann mit dem LiDAR weiterverfolgen
+TRACK_FROM = 1.5     # m: nur so nah übernimmt der LiDAR
+TRACK_STEP = 0.4     # m: so weit darf die Person zwischen zwei Abfragen springen
+TRACK_WIN = math.radians(25)  # Suchfenster um die letzte Richtung
+TRACK_MAX = 30.0     # s ohne Kamera, dann zählt es nicht mehr (sonst hält er irgendwann einen Stuhl für dich)
 FUSE_WIDTH = math.radians(10)  # Kalibrierknopf: LiDAR-Sektor um die Kamera-Richtung, aus dem der Abstand kommt
 
 
-def fuse(bearing, cam_dist, scan, width=FUSE_WIDTH, ratio=2.0):
+def fuse(bearing, cam_dist, scan, width=FUSE_WIDTH, ratio=2.0, cut=False):
     """Abstand zur Person: LiDAR in Kamera-Richtung (genau), aber nur Echos, die grob zur Kameraschätzung
-    passen (Faktor ratio). Sonst stand etwas zwischen Roboter und Person -> grobe Kameraschätzung."""
+    passen (Faktor ratio). Sonst stand etwas zwischen Roboter und Person -> grobe Kameraschätzung.
+    cut: Person oben/unten abgeschnitten (nah) -> Kameraschätzung ist nur Obergrenze, näher ist immer plausibel."""
+    lo = 0.0 if cut else cam_dist / ratio
     near = [d for a, d in scan if abs(math.remainder(a - bearing, 2 * math.pi)) <= width / 2
-            and cam_dist / ratio <= d <= cam_dist * ratio]
+            and lo <= d <= cam_dist * ratio]
     return min(near) if near else cam_dist
+
+
+def track(last, scan):
+    """Kamera hat die Person verloren: nächstes LiDAR-Echo nahe der letzten Position, oder None."""
+    if not last or last[1] > TRACK_FROM:
+        return None
+    b0, d0 = last
+    near = [(a, d) for a, d in scan if d > 0 and abs(math.remainder(a - b0, 2 * math.pi)) <= TRACK_WIN / 2
+            and abs(d - d0) <= TRACK_STEP]
+    return min(near, key=lambda p: abs(p[1] - d0) + 0.3 * abs(math.remainder(p[0] - b0, 2 * math.pi))) if near else None
 
 
 def load_front_calib():
@@ -85,6 +102,7 @@ class RealRobot:
         self.v = self.w = 0.0
         self._busy_until = 0.0
         self._person, self._person_stamp = None, 0.0
+        self._track = None  # (winkel, distanz) zuletzt, für die LiDAR-Verfolgung aus der Nähe
         self._front = self._table = None
         self._table_lock = threading.Lock()
         self._detect_lock = threading.Lock()
@@ -103,11 +121,14 @@ class RealRobot:
         return self.lidar.scan()
 
     def person(self):
-        if self._person is None or time.monotonic() - self._person_stamp > PERSON_STALE:
-            return None
-        bearing, cam_dist = self._person
-        bearing += math.radians(FRONT_OFFSET)
-        return bearing, fuse(bearing, cam_dist, self.scan())
+        age = time.monotonic() - self._person_stamp
+        if self._person is not None and age <= PERSON_STALE:
+            bearing, cam_dist, cut = self._person
+            bearing += math.radians(FRONT_OFFSET)
+            self._track = (bearing, fuse(bearing, cam_dist, self.scan(), cut=cut))
+            return self._track
+        self._track = track(self._track, self.scan()) if age <= TRACK_MAX else None
+        return self._track
 
     def tools(self):
         """Tischkamera auf Anfrage (~1–2 s auf dem Pi): name -> (x, y) in Arm-Koordinaten."""
@@ -829,6 +850,13 @@ elif __name__ == "__main__":
     assert fuse(math.radians(45), 3.0, scan) == 3.0        # dort kein Echo -> Kameraschätzung
     assert abs(fuse(math.radians(-90), 0.6, scan) - 0.4) < 1e-9
     assert fuse(0.0, 6.0, scan) == 6.0                     # 1,2 m passt nicht zu ~6 m: Hindernis davor, ignorieren
+    assert abs(fuse(0.0, 3.4, [(0.0, 0.6)], cut=True) - 0.6) < 1e-9  # nah, nur Bauch im Bild: LiDAR gilt
+    assert fuse(0.0, 3.4, [(0.0, 0.6)]) == 3.4             # ganze Person im Bild: 0,6 m wäre etwas davor
+    # LiDAR-Verfolgung aus der Nähe: folgt der Person, nicht der Wand dahinter, und lässt los, wenn sie weg ist
+    room = [(math.radians(a), 3.0) for a in range(-180, 180, 5)]
+    assert track((0.0, 0.8), room + [(math.radians(5), 0.7)]) == (math.radians(5), 0.7)
+    assert track((0.0, 0.8), room) is None
+    assert track((0.0, 2.5), room + [(0.0, 2.5)]) is None  # weit weg: das kann die Kamera
     # Kalibrierung: 100°-Kamera, 4° verdreht, Person 1 m hoch im Bild bei Abstand 1/0,5 = 2 m -> Faktor 1,0
     samples = [(x, 0.5, math.radians(x * 50 + 4), 2.0) for x in (-0.9, -0.6, -0.2, 0.1, 0.4, 0.7, 0.8, 0.95)]
     hfov, offset, k = fit_front(samples)

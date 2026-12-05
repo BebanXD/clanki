@@ -95,13 +95,15 @@ class Vision:
 
     @staticmethod
     def person(dets, shape):
-        """Vorderkamera: (winkel, distanz) der größten Person oder None."""
+        """Vorderkamera: (winkel, distanz, abgeschnitten) der größten Person oder None.
+        Abgeschnitten (Box stößt oben/unten an den Bildrand, also nah dran): Distanz ist nur eine Obergrenze."""
         people = [d for d in dets if d["name"] == "person"]
         if not people:
             return None
         h, w = shape[:2]
         x1, y1, x2, y2 = max(people, key=lambda d: d["box"][3] - d["box"][1])["box"]
-        return float(bearing((x1 + x2) / 2, w)), float(PERSON_K / max((y2 - y1) / h, 1e-3))
+        cut = y1 <= 0.02 * h or y2 >= 0.98 * h
+        return float(bearing((x1 + x2) / 2, w)), float(PERSON_K / max((y2 - y1) / h, 1e-3)), cut
 
 
 # --- Geometrie (ohne Modell testbar) ---
@@ -210,7 +212,7 @@ def draw(frame, dets, vision):
         cv2.putText(frame, label, (int(d["box"][0]), int(d["box"][1]) - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
     p = vision.person(dets, frame.shape)
     if p:
-        cv2.putText(frame, f"Person: {math.degrees(p[0]):+.0f} Grad, ~{p[1]:.1f} m", (10, 25),
+        cv2.putText(frame, f"Person: {math.degrees(p[0]):+.0f} Grad, {'<' if p[2] else '~'}{p[1]:.1f} m", (10, 25),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (60, 200, 255), 2)
 
 

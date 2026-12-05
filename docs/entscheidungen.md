@@ -27,13 +27,14 @@ Ein durchgehender Ablauf: *„Hey Clanki, bring mir die Ratsche.“* → Clanki 
 | Wake-Word | openWakeWord lokal, „hey clanki“ (Platzhalter: „hey jarvis“), Leertaste als Notlösung | Agent würde in der lauten Halle sonst auf jedes Gespräch anspringen |
 | Stopp | „stopp/stop/halt“ im Transkript hält sofort an, ohne LLM | Latenz und Sicherheit |
 | Lange Aktionen | Tools starten nur und antworten sofort; Ergebnis kommt als `[Status vom Roboter] …` in die Session | Agent hängt nicht 20 s im Tool-Call |
-| Fahren | reaktiv ohne Karte: freier, roboterbreiter Korridor Richtung Person; Person kurz aus dem Bild → letzte Position fortschreiben | A*/Nav2 erst, wenn Räume mit Sackgassen dazukommen |
+| Fahren | reaktiv: freier, roboterbreiter Korridor Richtung Person; Person kurz aus dem Bild → letzte Position fortschreiben | A* auf der SLAM-Karte erst, wenn Räume mit Sackgassen dazukommen |
+| Selbstortung | eigenes LiDAR-SLAM (`slam.py`): Rasterkarte 5 cm, Scan-Matching grob → fein, ohne Radsensoren | am echten Raum getestet: Karte sauber, Pose folgt. Ohne Odometrie nur langsame Bewegung; kein Loop-Closure |
 | Tempo | 0,8 m/s frei, ab 1,5 m abbremsen, Stopp bei 0,4 m, Hardware-Not-Aus | schnell genug für die Demo, vertretbar neben Menschen |
 | Nutzer-Ortung | Kamera (Richtung) + LiDAR (Abstand) | WLAN/BLE-RSSI ist in Hallen 2–5 m ungenau und springt |
 | Person erkennen | YOLO auf dem Hailo (Klasse „person“) | am Laptop vorerst YOLOE mit Text-Prompt „person“ |
 | Werkzeuge erkennen | OpenCV trennt sie vom hellen Tisch, DINOv2 erkennt sie an angelernten Vorlagen (`table.py`) | YOLOE mit Text-Prompts verwechselte die ähnlichen Werkzeuge (rot-schwarze Griffe), YOLOE mit Bild-Prompts ebenso; DINOv2-Wiedererkennung: 20/21 richtig |
 | Werkzeuge ablegen | flach, ohne Berührung, in markierter Zone, radial zur Arm-Basis | Bin-Picking aus einer Kiste ist in 47 h unrealistisch |
-| Greifpunkt | Mitte des kleinsten umschließenden Rechtecks; Pixel → Arm-Koordinaten per Homographie aus 4 Tischmarken | einfach; Griffmitte statt Werkzeugmitte erst, wenn das Greifen daneben geht |
+| Greifpunkt | dickste Stelle nahe dem Schwerpunkt (Distanztransformation), Winkel aus lokaler Hauptachse; Pixel → Arm-mm per Homographie aus der Einmessseite (`/armcal`), Versatz + Greifhöhe in `/armtest` | Rechteckmitte lag bei Zange/Schlüssel neben dem Werkzeug |
 
 ## Gelernt
 

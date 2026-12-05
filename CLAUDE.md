@@ -18,3 +18,5 @@ Fahrender Werkstatt-Companion für einen 47-h-Hackathon: Sprache → Ablaufsteue
 - Zielrechner ist ein Raspberry Pi 5 mit Hailo-8; Torch läuft dort nur auf der CPU. Teures (DINOv2) nur auf Anfrage rechnen, nicht pro Frame.
 - Video-Streams: immer nur das neueste Bild auswerten (`vision.open_source`), sonst wächst die Verzögerung.
 - Secrets (`ELEVENLABS_API_KEY`) nur in `.env`; `voice.load_env()` liest sie. Das SDK liest die Variable schon beim Import, darum den Key ausdrücklich an `ElevenLabs(api_key=…)` übergeben.
+- Auf dem Pi belegt der Dienst `clanki` (systemd --user) Kameras, LiDAR und Arm. Vor Skripten von Hand: `systemctl --user stop clanki`, sonst „Port belegt“/„Device unavailable“.
+- LiDAR und RoArm hängen beide an USB-Seriell: Ports nie fest annehmen, beide suchen ihren Port per Antwort.

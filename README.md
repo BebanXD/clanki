@@ -24,6 +24,7 @@ uv run sim.py              # Simulation, Steuerung per Tastatur
 | `table.py` | Werkzeuge: OpenCV trennt sie vom hellen Tisch, DINOv2 erkennt sie an angelernten Vorlagen |
 | `lidar.py` | RPLIDAR C1 → Robot-Scan (72 Sektoren, 0 = vorn, links +); `uv run lidar.py` = Live-Abstände |
 | `real_robot.py` | echter Roboter: LiDAR, Kameras; Fahrbasis/Tisch/Arm noch Platzhalter |
+| `roarm.py` | Waveshare RoArm-M2 per USB (JSON, Befehle aus dem Firmware-Quelltext); `uv run roarm.py` = Arm suchen + Position |
 | `run.py` | Clanki auf dem Pi: `uv run run.py` (Tippbefehle) oder `--voice` |
 
 Wer Fahrbasis/Tisch/Arm baut, implementiert nur die Methoden aus `Robot` in `robot.py`.
@@ -60,6 +61,10 @@ Clanki komplett starten (Sprache, Stream unter `http://<pi>:8080`, Vollbild am M
 ```
 CLANKI_TABLE_CAM=0 uv run run.py --voice --http 8080 --full
 ```
+
+Autostart beim Hochfahren (startet nach Absturz neu): `deploy/install-autostart.sh`.
+Anhalten, z. B. für Tests von Hand: `systemctl --user stop clanki`; mitlesen: `journalctl --user -u clanki -f`.
+Geräte-Einstellungen (Kameras, Lautsprecher) in `~/.config/clanki.env`.
 
 Im Stream: „Clanki ansprechen“ (statt Wake-Word), „Kalibrierung starten“ (Kamera gegen LiDAR), „Werkzeuge anlernen“.
 Netzteil: offizielles 27-W-Pi-5-Netzteil oder Step-Down 5,1 V/≥5 A; Powerbanks/Hubs (5 V/3 A) führen unter Last zu Abstürzen.

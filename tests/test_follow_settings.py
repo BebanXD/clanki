@@ -6,7 +6,7 @@ from robot import FakeRobot
 
 
 MODES = ("white_cap", "person", "red_hair")
-DEFAULTS = {"speed": 0.15, "search_angle": 180, "stop_distance": 1.5, "target": "white_cap"}
+DEFAULTS = {"speed": 0.15, "detection_fps": 3, "search_angle": 180, "stop_distance": 1.5, "target": "white_cap"}
 
 
 class FollowSettingsTest(unittest.TestCase):
@@ -29,8 +29,8 @@ class FollowSettingsTest(unittest.TestCase):
         snapshot = brain.follow_settings
         snapshot["speed"] = 99
         self.assertEqual(brain.follow_settings, DEFAULTS)
-        for values in ({"speed": .05, "search_angle": 0, "stop_distance": .6, "target": "person"},
-                       {"speed": .30, "search_angle": 180, "stop_distance": 3.0, "target": "red_hair"}):
+        for values in ({"speed": .05, "detection_fps": 2, "search_angle": 0, "stop_distance": .6, "target": "person"},
+                       {"speed": .30, "detection_fps": 8, "search_angle": 180, "stop_distance": 3.0, "target": "red_hair"}):
             saved = brain.set_follow_settings(**values)
             self.assertEqual(saved, values)
             saved["stop_distance"] = -1
@@ -40,17 +40,40 @@ class FollowSettingsTest(unittest.TestCase):
     def test_invalid_update_rejects_all_fields(self):
         brain = Brain(FakeRobot())
         for field, invalid_values in (("speed", (.049, .301, math.nan, "schnell")),
+                                      ("detection_fps", (1, 9, 3.5, True, None, "4", math.inf, math.nan)),
                                       ("search_angle", (-1, 181, math.inf, False)),
                                       ("stop_distance", (.59, 3.01, None)),
                                       ("target", ("green_cap", None, True)),
                                       ("unknown", (1,))):
             for value in invalid_values:
                 with self.subTest(field=field, value=value):
-                    updates = dict(speed=.25, stop_distance=2)
+                    updates = dict(detection_fps=7, speed=.25, stop_distance=2)
                     updates[field] = value
                     with self.assertRaises(ValueError):
                         brain.set_follow_settings(**updates)
                     self.assertEqual(brain.follow_settings, DEFAULTS)
+                    self.assertEqual(brain.robot.detection_fps, 3)
+
+    def test_detection_rate_updates_idle_and_running_orders(self):
+        for order in ("come", "follow", "bring"):
+            with self.subTest(order=order):
+                robot = FakeRobot()
+                brain = Brain(robot)
+                self.assertEqual(robot.detection_fps, 3)
+                brain.set_follow_settings(detection_fps=8)
+                self.assertEqual(robot.detection_fps, 8)
+                if order == "bring":
+                    brain.bring("pliers")
+                else:
+                    getattr(brain, order)()
+                brain.tick(.05)
+                brain.set_follow_settings(detection_fps=2.0)
+                self.assertEqual(brain.goal, order)
+                self.assertEqual(robot.detection_fps, 2)
+                self.assertIsInstance(robot.detection_fps, int)
+                brain.stop()
+                brain.tick(.05)
+                self.assertEqual(robot.detection_fps, 2)
 
     def test_live_speed_applies_to_forward_tracking_and_search(self):
         for mode in MODES:

@@ -39,35 +39,57 @@ KPT_CONF = 0.5  # Kalibrierknopf: Körperpunkt gilt als gesehen
 SHOULDERS, ELBOWS, WRISTS, HIPS = (5, 6), (7, 8), (9, 10), (11, 12)
 
 
+def _pose_distances(logits):
+    """DFL: erwarteter Abstand je Boxseite aus den 16 Rasterstufen."""
+    p = np.exp(logits - logits.max(-1, keepdims=True))
+    return (p / p.sum(-1, keepdims=True) * np.arange(16)).sum(-1)
+
+
 def decode_pose(outs, in_w, in_h, conf):
     """Rohausgaben YOLOv8-Pose (je Raster: Box-Verteilung 64, Score 1 (schon 0..1), Körperpunkte 51)
     -> [(score, [x1, y1, x2, y2], kpts 17x3 (x, y, sichtbar 0..1))] in Eingabe-Pixeln, nach NMS."""
     grids = {}
     for v in outs.values():
         grids.setdefault(v.shape[0], {})[v.shape[2]] = v
-    found = []
+    anchors, logits, pose_heads = [], [], {}
     for g, d in grids.items():
         stride = in_w / g
         score = d[1].reshape(-1)
-        keep = np.nonzero(score >= conf)[0]
+        keep = (score >= conf).nonzero()[0]
         if not len(keep):
             continue
-        gy, gx = np.divmod(keep, g)
-        dfl = d[64].reshape(-1, 4, 16)[keep]  # Abstand je Seite als Verteilung über 16 Stufen (DFL)
-        p = np.exp(dfl - dfl.max(-1, keepdims=True))
-        dist = (p / p.sum(-1, keepdims=True) * np.arange(16)).sum(-1) * stride
-        cx, cy = (gx + 0.5) * stride, (gy + 0.5) * stride
-        boxes = np.stack([cx - dist[:, 0], cy - dist[:, 1], cx + dist[:, 2], cy + dist[:, 3]], 1)
-        k = d[51].reshape(-1, 17, 3)[keep].astype(np.float32)
-        k[..., 0] = (k[..., 0] * 2 + gx[:, None]) * stride
-        k[..., 1] = (k[..., 1] * 2 + gy[:, None]) * stride
-        k[..., 2] = 1 / (1 + np.exp(-k[..., 2]))
-        found += [(float(score[i]), boxes[j], k[j]) for j, i in enumerate(keep)]
-    if not found:
+        anchor = np.empty((len(keep), 5))  # x, y, Schrittweite, Konfidenz, Zeile im Modellkopf
+        anchor[:, 1], anchor[:, 0] = np.divmod(keep, g)
+        anchor[:, 2], anchor[:, 3], anchor[:, 4] = stride, score[keep], keep
+        anchors.append(anchor)
+        logits.append(d[64].reshape(-1, 4, 16)[keep])
+        pose_heads[stride] = d[51].reshape(-1, 17, 3)
+    if not anchors:
         return []
-    xywh = [[float(b[0]), float(b[1]), float(b[2] - b[0]), float(b[3] - b[1])] for _, b, _ in found]
-    idx = cv2.dnn.NMSBoxes(xywh, [f[0] for f in found], conf, 0.5)
-    return [found[i] for i in np.array(idx).reshape(-1)]
+    # Alle zulässigen Rasterzellen gemeinsam auswerten. Bei unterschiedlichen Ausgabetypen
+    # den Softmax pro Kopf in dessen ursprünglicher Genauigkeit berechnen.
+    anchors = np.concatenate(anchors)
+    grid_xy, stride, score = anchors[:, :2], anchors[:, 2:3], anchors[:, 3]
+    if len({head.dtype for head in logits}) == 1:
+        dist = _pose_distances(np.concatenate(logits))
+    else:
+        dist = np.concatenate([_pose_distances(head) for head in logits])
+    dist *= stride
+    centers = (grid_xy + 0.5) * stride
+    boxes = np.empty_like(dist)
+    boxes[:, :2] = centers - dist[:, :2]
+    boxes[:, 2:] = centers + dist[:, 2:]
+    xywh = boxes.copy()
+    xywh[:, 2:] -= boxes[:, :2]
+    idx = np.asarray(cv2.dnn.NMSBoxes(xywh.tolist(), score.tolist(), conf, 0.5), dtype=np.intp).ravel()
+    if not len(idx):
+        return []
+    # Die 17 Körperpunkte erst für die nach NMS verbliebenen Personen decodieren.
+    points = [pose_heads[step][int(row)] for _, _, step, _, row in anchors[idx]]
+    k = np.asarray(points, dtype=np.float32)
+    k[..., :2] = (k[..., :2] * 2 + grid_xy[idx, None]) * stride[idx, None]
+    k[..., 2] = 1 / (1 + np.exp(-k[..., 2]))
+    return [(float(score[i]), boxes[i], points) for i, points in zip(idx, k)]
 
 
 def hand(kpts, conf=KPT_CONF):
@@ -528,14 +550,13 @@ def load_calib():
 
 
 # --- Kommandozeile ---
-def open_source(args, *, timestamped=False):
-    """Liefert grab(); mit timestamped erhält der Aufrufer (Bild, Empfangszeit) für die Fahrsteuerung."""
-    def received(frame):
-        return (frame, time.monotonic()) if timestamped else frame
-
+def open_source(args, *, timestamped=False, frame_rate=None, max_age=None):
+    """grab() liefert ein Bild, mit timestamped ein Paar (Bild, Aufnahmezeit).
+    frame_rate() steuert die exklusive Frontquelle. Tischkamera und CLI lesen wie bisher."""
     if "--image" in args:
         img = cv2.imread(args[args.index("--image") + 1])
-        return lambda: received(img.copy())
+        stamp = time.monotonic()
+        return lambda: (img.copy(), stamp) if timestamped else img.copy()
     src = args[args.index("--cam") + 1] if "--cam" in args else "0"
     if src.startswith("pi"):  # Pi-Kameramodul am Flachbandkabel: pi0 / pi1
         from picamera2 import Picamera2
@@ -545,10 +566,40 @@ def open_source(args, *, timestamped=False):
         full = [m for m in cam.sensor_modes if m["crop_limits"][2:] == cam.sensor_resolution]
         mode = min(full, key=lambda m: m["size"][0] * m["size"][1] if m["size"][0] >= 1280 else 1e12, default=None)
         size = (1280, round(1280 * mode["size"][1] / mode["size"][0] / 2) * 2) if mode else (1280, 720)
-        cam.configure(cam.create_video_configuration(main={"size": size, "format": "RGB888"}, queue=not timestamped,
+        period = round(1_000_000 / frame_rate()) if frame_rate else None
+        controls = {"FrameDurationLimits": (period, period)} if period else {}
+        cam.configure(cam.create_video_configuration(main={"size": size, "format": "RGB888"}, controls=controls,
+                                                     queue=not timestamped or frame_rate is not None,
                                                      sensor={"output_size": mode["size"]} if mode else {}))
         cam.start()
-        return lambda: received(cam.capture_array())  # "RGB888" liegt als BGR im Speicher, passt direkt für OpenCV
+        if not timestamped:
+            return cam.capture_array
+
+        last_sensor_ns = 0
+
+        def pi_grab():
+            nonlocal period, last_sensor_ns
+            if frame_rate:
+                new_period = round(1_000_000 / frame_rate())
+                if new_period != period:
+                    cam.set_controls({"FrameDurationLimits": (new_period, new_period)})
+                    period = new_period
+            request = cam.capture_request()
+            try:
+                sensor_ns = request.get_metadata().get("SensorTimestamp", 0)  # libcamera: CLOCK_BOOTTIME
+                now = time.monotonic()
+                boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+                if not sensor_ns or sensor_ns <= last_sensor_ns or sensor_ns > boot_ns:
+                    return None, now
+                last_sensor_ns = sensor_ns
+                age = (boot_ns - sensor_ns) / 1e9
+                stamp = now - age
+                if max_age is not None and age > max_age:
+                    return None, stamp
+                return request.make_array("main"), stamp  # RGB888 im Speicher: BGR für OpenCV
+            finally:
+                request.release()
+        return pi_grab
     if src.isdigit():
         cap = cv2.VideoCapture(int(src))
     elif src.startswith("/dev/"):  # fester Name (/dev/v4l/by-id/…): Nummern verschieben sich mit Flachbandkameras
@@ -562,17 +613,35 @@ def open_source(args, *, timestamped=False):
     # Eigener Lese-Thread hält nur das neueste Bild: ist die Erkennung langsamer als die Kamera,
     # werden alte Bilder verworfen statt sich zu stauen (sonst wächst die Verzögerung immer weiter).
     latest, fresh = [None], threading.Event()
+    demand = threading.Event() if frame_rate and timestamped else None
 
     def reader():
         while True:
-            ok, frame = cap.read()
+            if demand is not None:
+                # Treiberpuffer leeren, aber nur angeforderte Bilder in ein Python-Array holen.
+                if not cap.grab():
+                    time.sleep(0.05)
+                    continue
+                stamp = time.monotonic()
+                if not demand.is_set():
+                    continue
+                ok, frame = cap.retrieve()
+            else:
+                ok, frame = cap.read()
+                stamp = time.monotonic() if timestamped else None
             if ok:
-                latest[0] = received(frame)  # Alter ab Empfang messen, auch wenn der Verbraucher gerade hängt
+                latest[0] = (frame, stamp) if timestamped else frame
+                if demand is not None:
+                    demand.clear()
                 fresh.set()
+            else:
+                time.sleep(0.05)
 
     threading.Thread(target=reader, daemon=True).start()
 
     def grab():
+        if demand is not None:
+            demand.set()
         fresh.wait()
         fresh.clear()
         return latest[0]

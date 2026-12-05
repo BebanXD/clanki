@@ -13,7 +13,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, NamedTuple
 
-from robot import TABLE_LEVELS, TOOLS, valid_scan
+from robot import DETECTION_FPS_DEFAULT, TABLE_LEVELS, TOOLS, valid_scan
 
 if TYPE_CHECKING:
     from vision import PersonTrack, WhiteCapTracker
@@ -25,7 +25,7 @@ TABLE_CAM = os.environ.get("CLANKI_TABLE_CAM", "pi1")
 FRONT_HFOV = float(os.environ.get("CLANKI_FRONT_HFOV", 110 if FRONT_CAM.startswith("pi") else 70))
 CALIB_FRONT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calib_front.json")  # aus `calibrate`
 FRONT_OFFSET = 0.0  # Grad; Verdrehung Kamera gegen LiDAR (links positiv), kommt aus calib_front.json
-PERSON_STALE = 0.8   # s; ältere Personenerkennung zählt nicht (bei 5 Bildern/s kommt alle 0,2 s eine)
+PERSON_STALE = 0.8   # s seit der Aufnahme, unabhängig vom eingestellten Erkennungstakt
 # Ganz nah sieht die Kamera nur noch Bauch/Beine und erkennt keine Person mehr: dann mit dem LiDAR weiterverfolgen
 TRACK_FROM = 1.5     # m: nur so nah übernimmt der LiDAR
 TRACK_STEP = 0.4     # m: so weit darf die Person zwischen zwei Abfragen springen
@@ -97,7 +97,6 @@ LIDAR_Z = CAM_IN_ARM[2] + 0.10  # m: Höhe der LiDAR-Ebene über der Arm-Basis (
 # ponytail: LiDAR waagerecht an der Stelle der Vorderkamera angenommen; sonst eigene Position eintragen
 GRIP_CHECK = 0.5    # s: so oft prüfen, ob der Greifer das Werkzeug noch hält
 SLAM_HZ = 4.0       # Karten-Updates je Sekunde (jeder Scan = ~10/s fraß ein Viertel der CPU)
-FRONT_FPS = 5.0     # Personen-/Handerkennung je Sekunde (die Kamera liefert bis zu 30; 5 reicht fürs Folgen)
 DRIVE_V_MAX = 0.3   # m/s: Höchsttempo der echten Fahrbasis (Ablaufsteuerung plant mit bis zu 0,8)
 DRIVE_W_MAX = 1.0   # rad/s
 TABLE_SECONDS = 0.0  # so lange "fährt" der Tisch; 0, solange es keinen Hubtisch gibt (dann echte Rückmeldung)
@@ -197,6 +196,7 @@ class RealRobot:
         self.front_view = None
         self.table_dets = []
         self._tools_cache = None  # (zeitpunkt, ergebnis) der letzten Erkennung
+        self.detection_fps = DETECTION_FPS_DEFAULT
         threading.Thread(target=self._watch_front, daemon=True).start()
         from slam import Slam
         self.slam = Slam()
@@ -345,14 +345,33 @@ class RealRobot:
         try:
             import vision
             vision.CAM_HFOV = math.radians(FRONT_HFOV)
-            v, grab = vision.Vision(("front",)), vision.open_source(["--cam", FRONT_CAM], timestamped=True)
+            v = vision.Vision(("front",))
+            grab = vision.open_source(["--cam", FRONT_CAM], timestamped=True,
+                                      frame_rate=lambda: self.detection_fps, max_age=PERSON_STALE)
         except Exception as e:
             log(f"Vorderkamera nicht verfügbar, sehe keine Personen: {e}")
             return
+        last_start = last_stamp = -math.inf
         while True:
-            time.sleep(max(0.0, 1 / FRONT_FPS - (time.monotonic() - getattr(self, "_front_t", 0.0))))
-            self._front_t = time.monotonic()
-            frame, stamp = grab()
+            # Start-zu-Start, auch wenn Inferenz oder Aufnahme länger als eine Periode dauert.
+            remaining = 1 / self.detection_fps - (time.monotonic() - last_start)
+            if remaining > 1e-6:
+                time.sleep(remaining)
+                continue  # bei live geändertem Regler die Frist neu berechnen
+            try:
+                frame, stamp = grab()
+            except Exception as e:
+                self._follow_frame = None
+                log(f"Aufnahme der Vorderkamera fehlgeschlagen: {e}")
+                time.sleep(1)
+                continue
+            now = time.monotonic()
+            if 1 / self.detection_fps - (now - last_start) > 1e-6:
+                continue  # Rate während einer blockierenden Aufnahme gesenkt: nächste Frist abwarten
+            last_start = now
+            if frame is None or not 0 <= last_start - stamp <= PERSON_STALE or stamp <= last_stamp:
+                continue
+            last_stamp = stamp
             try:
                 confidence = vision.CAP_PERSON_CONF if self._follow_mode.appearance == "white_cap" else vision.PERSON_CONF
                 dets = v.detect(frame, person_conf=confidence)
@@ -365,7 +384,8 @@ class RealRobot:
                 except Exception as e:
                     log(f"Neuverbindung gescheitert: {e}")
                 continue
-            self._update_front(frame, dets, v, stamp)
+            if time.monotonic() - stamp <= PERSON_STALE:
+                self._update_front(frame, dets, v, stamp)
 
     def _update_front(self, frame, dets, v, stamp):
         import vision
@@ -383,7 +403,7 @@ class RealRobot:
             chosen = vision.choose_person(dets, frame.shape, lambda q: fuse(
                 q[0] + math.radians(FRONT_OFFSET), q[1], scan, cut=q[2]))
             if chosen:
-                self._person, self._person_stamp = chosen[1], time.monotonic()
+                self._person, self._person_stamp = chosen[1], stamp
         else:
             if mode.cap is not None:
                 detection, ambiguous = mode.cap.choose(frame, dets, stamp)
@@ -745,6 +765,30 @@ def compose(robot):
 TABLE_REFRESH = 6.0  # s; so oft läuft die (teure) Werkzeugerkennung für die Live-Anzeige
 STREAM_WIDTH = 800   # px; Stream-Bilder verkleinert (JPEG-Kodieren in voller Größe kostete viel CPU)
 STREAM_FPS = 7
+
+
+class JpegStream:
+    """Ein JPEG pro Ansicht und Anzeigeintervall, auch wenn mehrere Browser gleichzeitig zuschauen."""
+
+    def __init__(self, view, robot):
+        self.view, self.robot = view, robot
+        self.lock = threading.Lock()
+        self.updated = -math.inf
+        self.part = b""
+
+    def frame(self):
+        import cv2
+        with self.lock:
+            now = time.monotonic()
+            if now - self.updated >= 1 / STREAM_FPS:
+                img = self.view(self.robot)
+                if img.shape[1] > STREAM_WIDTH:
+                    img = cv2.resize(img, (STREAM_WIDTH, img.shape[0] * STREAM_WIDTH // img.shape[1]),
+                                     interpolation=cv2.INTER_AREA)
+                jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
+                self.part = b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg) + jpg + b"\r\n"
+                self.updated = now
+            return self.part
 
 
 def compose_map(robot):
@@ -1151,6 +1195,7 @@ def drive_page(settings=None):
     sliders = []
     for key, label, unit, step in (
         ("speed", "Tempo", "m/s", 0.05),
+        ("detection_fps", "Erkennungsrate", "Bilder/s", 1),
         ("search_angle", "Maximaler Suchwinkel", "°", 1),
         ("stop_distance", "Stoppabstand beim Folgen", "m", 0.1),
     ):
@@ -1255,13 +1300,15 @@ document.querySelectorAll("[data-cmd]").forEach(b => b.addEventListener("click",
 
 def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=None):
     """MJPEG-Stream von compose() unter http://<pi>:port/ (im Browser öffnen)."""
-    import cv2
     import json
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     if brain is None:  # standalone real_robot.py --http: dieselben Reglereinstellungen für die Handsteuerung
         from brain import Brain
         brain = Brain(robot)
+
+    streams = {path: JpegStream(view, robot) for path, view in
+               (("/front", compose), ("/table", compose_table), ("/map", compose_map))}
 
     class Stream(BaseHTTPRequestHandler):
         def _json(self, data, status=200):
@@ -1384,8 +1431,8 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
                 self.send_header("Location", "/")
                 self.end_headers()
                 return
-            view = {"/front": compose, "/table": compose_table, "/map": compose_map}.get(self.path)
-            if view is None:  # Übersichtsseite mit beiden Bildern
+            stream = streams.get(self.path)
+            if stream is None:  # Übersichtsseite mit beiden Bildern
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.end_headers()
@@ -1394,21 +1441,15 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
             self.end_headers()
-            robot.table_watchers += view is compose_table
+            robot.table_watchers += self.path == "/table"
             try:
                 while True:
-                    img = view(robot)
-                    if img.shape[1] > STREAM_WIDTH:
-                        img = cv2.resize(img, (STREAM_WIDTH, img.shape[0] * STREAM_WIDTH // img.shape[1]),
-                                         interpolation=cv2.INTER_AREA)
-                    jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
-                    self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg)
-                                     + jpg + b"\r\n")
+                    self.wfile.write(stream.frame())
                     time.sleep(1 / STREAM_FPS)  # reicht zum Zuschauen und schont WLAN und CPU
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 pass  # Browser zu
             finally:
-                robot.table_watchers -= view is compose_table
+                robot.table_watchers -= self.path == "/table"
 
         def _stop(self):
             """Stopp aus dem Browser: wie das gesprochene "stopp" - Räder aus, Auftrag abbrechen."""

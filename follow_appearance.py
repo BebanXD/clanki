@@ -1,4 +1,6 @@
 """Experimentelle Kopfmerkmale für die Vorderkamera (BGR, ohne zusätzliches Modell)."""
+import math
+
 import cv2
 import numpy as np
 
@@ -20,7 +22,7 @@ def _crown_bounds(frame, detection, *, clipped_pose=False):
     x1, y1, x2, y2 = detection["box"]
     width, height = x2 - x1, y2 - y1
     h, w = frame.shape[:2]
-    if not np.isfinite(detection["box"]).all() or width < 12 or height < 20:
+    if not all(map(math.isfinite, detection["box"])) or width < 12 or height < 20:
         return None
     top_clipped = y1 < 1
     side_clipped = x1 <= 1 or x2 >= w - 1
@@ -33,15 +35,16 @@ def _crown_bounds(frame, detection, *, clipped_pose=False):
     rise = min(0.22 * height, 0.42 * width)  # Abstand Boxoberkante -> Augenhöhe
     if detection.get("kpts") is not None:
         face = np.asarray(detection["kpts"])[:5]  # COCO: Nase, Augen, Ohren
-        valid = ((face[:, 2] >= 0.5) & (face[:, 0] >= x1) & (face[:, 0] <= x2)
-                 & (face[:, 1] > max(0, y1)) & (face[:, 1] < y2))
-        if needs_face:
-            valid &= (face[:, 0] >= 0) & (face[:, 0] < w) & (face[:, 1] < h)
-        visible = face[valid]
+        # Nur fünf Punkte: die Indexliste vermeidet mehrere temporäre NumPy-Masken pro Person.
+        upper_edge = max(0, y1)
+        valid = [i for i, (x, y, confidence) in enumerate(face.tolist())
+                 if confidence >= 0.5 and x1 <= x <= x2 and upper_edge < y < y2
+                 and (not needs_face or (0 <= x < w and y < h))]
         # Bei abgeschnittener Box braucht es zwei Gesichtspunkte (davon Auge oder Nase).
-        if needs_face and (len(visible) < 2 or not valid[:3].any()):
+        if needs_face and (len(valid) < 2 or valid[0] > 2):
             return None
-        if len(visible):
+        if valid:
+            visible = face[valid]
             cx, face_y = visible[:, :2].mean(axis=0)
             # Bei erhobenen Armen liegt die Boxoberkante ggf. weit über dem Kopf.
             rise = min(face_y - y1, 0.32 * height, 0.5 * width)
@@ -88,16 +91,18 @@ def white_cap_evidence(frame, detection):
     crown = mask[6:]
     center = crown[:, head]
     coverage = cv2.countNonZero(center) / center.size
+    if coverage < WEAK_COVERAGE:
+        return 0
     left, right = crown[:, first:8], crown[:, 40:last]
     if left.size == 0 and right.size == 0:
         return 0
     contrast = coverage - (cv2.countNonZero(left) + cv2.countNonZero(right)) / (left.size + right.size)
-    above = mask[:4, head]
-    above_coverage = cv2.countNonZero(above) / above.size
-    if coverage < WEAK_COVERAGE or contrast < WEAK_CONTRAST:
+    if contrast < WEAK_CONTRAST:
         return 0
-    if top >= 6 * dy and above_coverage >= coverage:
-        return 0
+    if top >= 6 * dy:
+        above = mask[:4, head]
+        if cv2.countNonZero(above) / above.size >= coverage:
+            return 0
     _, _, stats, _ = cv2.connectedComponentsWithStats(center)
     solid = stats[1:, cv2.CC_STAT_AREA].max(initial=0) / center.size
     if solid >= MIN_PATCH and coverage >= MIN_COVERAGE and contrast >= MIN_CONTRAST:
@@ -126,12 +131,18 @@ def matches_appearance(frame, detection, appearance):
     xs = np.linspace(cx - 2 * radius, cx + 2 * radius, 48).round().astype(int).clip(0, frame.shape[1] - 1)
     ys = np.linspace(top, bottom - 1, 12).round().astype(int)
     hsv = cv2.cvtColor(frame[ys[:, None], xs], cv2.COLOR_BGR2HSV)
-    hue, sat, value = cv2.split(hsv)
-    mask = ((hue <= RED_H_MAX) | (hue >= RED_H_MIN_WRAP)) & (sat >= RED_S_MIN) & (value >= RED_V_MIN)
+    low_red = cv2.inRange(hsv, (0, RED_S_MIN, RED_V_MIN), (RED_H_MAX, 255, 255))
+    high_red = cv2.inRange(hsv, (RED_H_MIN_WRAP, RED_S_MIN, RED_V_MIN), (179, 255, 255))
+    mask = cv2.bitwise_or(low_red, high_red)
+    center = mask[:, 12:36]
+    crown = cv2.countNonZero(center) / center.size
+    if crown < MIN_COVERAGE:
+        return False
+    left, right = mask[:, :8], mask[:, -8:]
+    background = (cv2.countNonZero(left) + cv2.countNonZero(right)) / (left.size + right.size)
+    if crown - background < MIN_CONTRAST:
+        return False
     # Lamellen/Reflexe hinter einem zur Seite geneigten Kopf sind oft viele getrennte Flecken.
-    center = mask[:, 12:36].astype(np.uint8)
     _, _, stats, _ = cv2.connectedComponentsWithStats(center)
     patch = stats[1:, cv2.CC_STAT_AREA].max(initial=0) / center.size
-    crown = center.mean()
-    background = (mask[:, :8].mean() + mask[:, -8:].mean()) / 2
-    return bool(patch >= MIN_PATCH and crown >= MIN_COVERAGE and crown - background >= MIN_CONTRAST)
+    return bool(patch >= MIN_PATCH)

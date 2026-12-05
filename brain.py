@@ -11,14 +11,15 @@ import queue
 import random
 import threading
 
-from robot import TABLE_LEVELS, valid_scan
+from robot import DETECTION_FPS_DEFAULT, TABLE_LEVELS, valid_scan
 
 V_MAX = 0.8        # m/s im Freien
 SLOW_FROM = 1.5    # ab hier bremsen (m, LiDAR vorn)
 STOP_AT = 0.4      # harte Stoppzone (m)
 ARRIVE_AT = 0.75   # Abstand zur Person bei Ankunft (m)
 FOLLOW_SPEED = 0.15  # m/s, Startwert des Temporeglers
-FOLLOW_LIMITS = {"speed": (0.05, 0.30), "search_angle": (0.0, 180.0), "stop_distance": (0.6, 3.0)}
+FOLLOW_LIMITS = {"speed": (0.05, 0.30), "detection_fps": (2, 8), "search_angle": (0.0, 180.0),
+                 "stop_distance": (0.6, 3.0)}
 FOLLOW_BRAKE_RANGE = 0.6  # Kalibrierknopf: ab diesem Abstand vor dem Haltepunkt linear verlangsamen (m)
 FOLLOW_STOP_MARGIN = 0.02  # Kalibrierknopf: innerhalb von 2 cm vor dem Haltepunkt stehen bleiben
 FOLLOW_W_MAX = 1.0  # rad/s, Drehgrenze der Fahrbasis
@@ -84,7 +85,8 @@ class Brain:
         self.timer = 0.0
         self.cmd = (0.0, 0.0)
         self._control_lock = threading.RLock()
-        self._follow_settings = dict(speed=FOLLOW_SPEED, search_angle=180.0, stop_distance=1.5, target=DEFAULT_FOLLOW)
+        self._follow_settings = dict(speed=FOLLOW_SPEED, detection_fps=DETECTION_FPS_DEFAULT,
+                                     search_angle=180.0, stop_distance=1.5, target=DEFAULT_FOLLOW)
         self._target_revision = self._active_revision = 0
         self._stop_pending = False
 
@@ -138,12 +140,19 @@ class Brain:
             lo, hi = FOLLOW_LIMITS[key]
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not lo <= value <= hi:
                 raise ValueError(f"{key} muss eine Zahl von {lo} bis {hi} sein.")
-            updates[key] = float(value)
+            if key == "detection_fps":
+                if int(value) != value:
+                    raise ValueError(f"Die Erkennungsrate muss ganzzahlig zwischen {lo} und {hi} sein.")
+                updates[key] = int(value)
+            else:
+                updates[key] = float(value)
         with self._control_lock:
             if "target" in updates and updates["target"] != self._follow_settings["target"]:
                 self._target_revision += 1
                 if self.goal is not None:
                     self._brake_now()
+            if "detection_fps" in updates:
+                self.robot.detection_fps = updates["detection_fps"]
             self._follow_settings.update(updates)
             return self._follow_settings.copy()
 
@@ -418,16 +427,28 @@ class Brain:
         # Lokal reaktiv (freier Korridor Richtung bearing); den groben Weg plant robot.route() auf der Karte
         need = min(dist - 0.3, SLOW_FROM)
 
-        def clearance(tgt):  # wie weit ist ein roboterbreiter Korridor in Richtung tgt frei?
-            hits = [d * math.cos(a - tgt) for a, d in scan
-                    if math.cos(a - tgt) > 0 and abs(d * math.sin(a - tgt)) < HALF_WIDTH]
-            return min(hits, default=99.0)
+        # Jenseits dieser konservativen Grenze kann ein Echo nicht im Bremskorridor liegen.
+        nearby = [(a, d) for a, d in scan if d <= SLOW_FROM + HALF_WIDTH]
 
-        free = [a for a, _ in scan if clearance(a) >= need]
-        if not free:
+        def clearance(angle, stop_below):
+            nearest = SLOW_FROM
+            for a, d in nearby:
+                delta = a - angle
+                cosine = math.cos(delta)
+                forward = d * cosine
+                if cosine > 0 and forward < nearest and abs(d * math.sin(delta)) < HALF_WIDTH:
+                    nearest = forward
+                    if nearest < stop_below:  # Für diese Entscheidung genügt schon das erste Hindernis.
+                        break
+            return nearest
+
+        # Stabile Sortierung: bei gleichem Winkelfehler gilt wie bisher die Scanreihenfolge.
+        for target, echo_dist in sorted(scan, key=lambda ray: abs(ray[0] - bearing)):
+            if echo_dist >= need and clearance(target, need) >= need:
+                break
+        else:
             return 0.0, SEARCH_W
-        target = min(free, key=lambda a: abs(a - bearing))
-        ahead = clearance(0.0)
+        ahead = clearance(0.0, STOP_AT)
         v = V_MAX * max(0.0, min(1.0, (ahead - STOP_AT) / (SLOW_FROM - STOP_AT)))
         v *= max(0.0, math.cos(target))  # erst drehen, dann fahren
         return v, max(-1.5, min(1.5, 1.5 * target))

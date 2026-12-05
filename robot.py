@@ -9,6 +9,7 @@ from typing import Protocol
 
 TOOLS = ["screwdriver", "wrench", "t_wrench", "ratchet", "pump_pliers", "pliers"]
 TABLE_LEVELS = ["low", "grab", "handover"]
+DETECTION_FPS_DEFAULT = 3  # Kalibrierknopf: Auswertungen der Vorderkamera pro Sekunde
 
 
 def valid_scan(scan):
@@ -17,6 +18,8 @@ def valid_scan(scan):
 
 
 class Robot(Protocol):
+    detection_fps: int
+
     def drive(self, v: float, w: float) -> None: ...  # m/s vorwärts, rad/s links
     def scan(self) -> list[tuple[float, float]]: ...  # LiDAR: [(winkel, distanz)], 0 = vorn
     def person(self) -> tuple[float, float] | None: ...  # Vorderkamera: (winkel, distanz) oder None
@@ -52,6 +55,7 @@ class FakeRobot:
 
     def __init__(self, clock=time.monotonic):
         self.clock = clock
+        self.detection_fps = DETECTION_FPS_DEFAULT
         self.x, self.y, self.th = 1.0, 1.0, 0.0
         self.v = self.w = 0.0
         self.person_pos = [6.0, 4.0]

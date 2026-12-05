@@ -29,7 +29,7 @@ def set_table_height(z_table_mm):
     global Z_GRAB, Z_ABOVE
     Z_GRAB, Z_ABOVE = z_table_mm + GRAB_TABLE, z_table_mm + ABOVE_TABLE
 GRIP_OPEN, GRIP_CLOSED = 1.57, 3.14   # rad, aus json_cmd.h ("release"/"grab")
-HANDOVER = (300.0, -200.0, 200.0)     # mm: Übergabepose ohne gesehene Hand: zur Person hin (Kamera schaut quer nach rechts)
+HANDOVER = (300.0, 0.0, 200.0)        # mm: Übergabepose ohne gesehene Hand: geradeaus nach vorn zur Person
 # mm: Parkpose nah über dem Sockel, aus dem Blick der Tischkamera. Statt der Grundstellung (T:100 liegt weit vorn
 # über dem Tisch bei x≈320 und wird langsam angefahren) - spart bei jedem Loslassen/Fehlgriff Sekunden. Kalibrierknopf
 PARK = (150.0, 0.0, 150.0)

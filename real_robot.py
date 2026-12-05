@@ -720,7 +720,7 @@ def armcal_action(robot, action, query):
     return ""
 
 
-AUTOCAL_Z = 15.0    # mm über der Tischfläche fährt der Greifer beim automatischen Einmessen
+AUTOCAL_Z = 25.0    # mm über der Tischfläche fährt der Greifer beim automatischen Einmessen
 AUTOCAL_REACH = (130.0, 420.0)  # mm: nur Punkte in dieser Entfernung von der Arm-Basis anfahren
 AUTOCAL_SETTLE = 1.0  # s nach dem Öffnen warten (Arm wackelt nach), bevor das zweite Bild kommt
 AUTOCAL_MAX_MM = 8.0  # schlechter im Mittel: nicht speichern, alte Einmessung bleibt
@@ -735,6 +735,7 @@ def autocal(robot):
     import cv2
     import numpy as np
     import vision
+    import roarm
     a = robot.arm_dev
     ARMCAL["auto"] = True
     try:
@@ -757,7 +758,9 @@ def autocal(robot):
             for k, (x, y) in enumerate(targets):
                 ARMCAL["msg"] = f"Automatisch einmessen: Punkt {k + 1} von {len(targets)} …"
                 a.grip(True)
-                a.move(x, y, z_table + AUTOCAL_Z)
+                # zügig auf sichere Höhe, dann langsam runter (mit Höchsttempo schoss er bis in den Tisch)
+                a.move(x, y, z_table + roarm.ABOVE_TABLE)
+                a.move(x, y, z_table + AUTOCAL_Z, spd=roarm.SPEED_DOWN)
                 # erst knipsen, wenn der Arm wirklich steht (Antwort der Firmware kam teils vor dem Stillstand)
                 p, dt = a.settle((x, y, z_table + AUTOCAL_Z))
                 log(f"Einmessen Punkt {k + 1}: Ziel ({x:.0f}, {y:.0f}), steht bei "

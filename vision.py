@@ -83,12 +83,34 @@ def hand(kpts, conf=KPT_CONF):
     return best[1] if best else None
 
 
-def main_hand(dets):
-    """Ausgestreckte Hand der größten (nächsten) Person, (x, y) in Pixeln, oder None."""
-    people = [d for d in dets if d["name"] == "person" and d.get("kpts") is not None]
+def person_of(d, shape):
+    """Personen-Erkennung -> (winkel, distanz geschätzt, abgeschnitten). Abgeschnitten (Box stößt oben/unten an den
+    Bildrand, also nah dran): die Distanz aus der Boxhöhe ist nur eine Obergrenze."""
+    h, w = shape[:2]
+    x1, y1, x2, y2 = d["box"]
+    cut = y1 <= 0.02 * h or y2 >= 0.98 * h
+    return float(bearing((x1 + x2) / 2, w)), float(PERSON_K / max((y2 - y1) / h, 1e-3)), cut
+
+
+def choose_person(dets, shape, dist=None):
+    """Hauptperson unter mehreren: mit dist (Funktion (winkel, distanz, abgeschnitten) -> Abstand in m, z. B. per
+    LiDAR) die nächste, sonst die mit der höchsten Box. -> (erkennung, (winkel, distanz, abgeschnitten)) oder None."""
+    people = [(d, person_of(d, shape)) for d in dets if d["name"] == "person"]
     if not people:
         return None
-    return hand(max(people, key=lambda d: d["box"][3] - d["box"][1])["kpts"])
+    if dist:
+        return min(people, key=lambda q: dist(q[1]))
+    return max(people, key=lambda q: q[0]["box"][3] - q[0]["box"][1])
+
+
+def main_hand(dets, person=None):
+    """Hingehaltene Hand der Hauptperson (person = ihre Erkennung, sonst die mit der höchsten Box), oder None."""
+    if person is None:
+        chosen = choose_person([d for d in dets if d.get("kpts") is not None], (1, 1))
+        person = chosen[0] if chosen else None
+    if person is None or person.get("kpts") is None:
+        return None
+    return hand(person["kpts"])
 
 
 def person_detector():
@@ -174,16 +196,10 @@ class Vision:
         return {n: to_table(self.H, c) for n, c in best.items()}
 
     @staticmethod
-    def person(dets, shape):
-        """Vorderkamera: (winkel, distanz, abgeschnitten) der größten Person oder None.
-        Abgeschnitten (Box stößt oben/unten an den Bildrand, also nah dran): Distanz ist nur eine Obergrenze."""
-        people = [d for d in dets if d["name"] == "person"]
-        if not people:
-            return None
-        h, w = shape[:2]
-        x1, y1, x2, y2 = max(people, key=lambda d: d["box"][3] - d["box"][1])["box"]
-        cut = y1 <= 0.02 * h or y2 >= 0.98 * h
-        return float(bearing((x1 + x2) / 2, w)), float(PERSON_K / max((y2 - y1) / h, 1e-3)), cut
+    def person(dets, shape, dist=None):
+        """Vorderkamera: (winkel, distanz, abgeschnitten) der Hauptperson oder None (siehe choose_person)."""
+        chosen = choose_person(dets, shape, dist)
+        return chosen[1] if chosen else None
 
 
 # --- Geometrie (ohne Modell testbar) ---
@@ -342,8 +358,12 @@ def open_source(args):
     return grab
 
 
-def draw(frame, dets, vision):
+def draw(frame, dets, vision, main=None):
+    """main = Erkennung der Hauptperson (dick umrahmt, ihre Hand wird markiert)."""
     for d in dets:
+        if d is main:
+            b = [int(v) for v in d["box"]]
+            cv2.rectangle(frame, (b[0], b[1]), (b[2], b[3]), (0, 255, 255), 3)
         color = (60, 200, 255) if d["name"] == "person" else (80, 220, 80)
         if d["poly"] is not None and len(d["poly"]):
             cv2.polylines(frame, [np.int32(d["poly"])], True, color, 2)
@@ -364,7 +384,7 @@ def draw(frame, dets, vision):
     if p:
         cv2.putText(frame, f"Person: {math.degrees(p[0]):+.0f} Grad, {'<' if p[2] else '~'}{p[1]:.1f} m", (10, 25),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (60, 200, 255), 2)
-    hd = main_hand(dets)
+    hd = main_hand(dets, main)
     if hd:
         cv2.circle(frame, (int(hd[0]), int(hd[1])), 18, (0, 255, 255), 3)
         cv2.putText(frame, "Hand", (int(hd[0]) + 22, int(hd[1])), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
@@ -478,6 +498,12 @@ def selftest():
     want = tip - TIP_AHEAD * tip / np.linalg.norm(tip)
     assert math.dist((gx, gy), want) < 0.01, ((gx, gy), want)
     assert gripper_center(before, before, Hg, (0.29, 0.05)) is None  # kein Arm im Bild
+    # Hauptperson: ohne Abstandsmessung die größte Box, mit LiDAR-Abstand die nächste
+    far_big = {"name": "person", "box": [100, 50, 200, 450], "kpts": None}   # groß im Bild (nah an der Kamera?)
+    near_small = {"name": "person", "box": [400, 200, 450, 400], "kpts": None}
+    assert choose_person([far_big, near_small], (480, 640))[0] is far_big
+    lidar_m = lambda p: 0.8 if p[0] < 0 else 2.5  # LiDAR: rechts im Bild (Winkel < 0) steht jemand bei 0,8 m
+    assert choose_person([far_big, near_small], (480, 640), lidar_m)[0] is near_small
     # Personenrichtung: links im Bild = positiver Winkel
     assert bearing(0, 640) > 0 > bearing(640, 640) and bearing(320, 640) == 0
     print("ok")

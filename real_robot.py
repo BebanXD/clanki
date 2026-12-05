@@ -150,6 +150,7 @@ class RealRobot:
         self._person, self._person_stamp = None, 0.0
         self._track = None  # (winkel, distanz) zuletzt, für die LiDAR-Verfolgung aus der Nähe
         self._hand = None  # ((x, y) Pixel, (h, w) Bild, zeitpunkt) der ausgestreckten Hand (Vorderkamera)
+        self.front_person = None  # Erkennung der Hauptperson (nächste per LiDAR), für die Anzeige
         self._arm_lock = threading.Lock()
         self._front = self._table = None
         self._table_lock = threading.Lock()
@@ -290,10 +291,14 @@ class RealRobot:
                     log(f"Neuverbindung gescheitert: {e}")
                 continue
             self.front_view = (frame, dets, v)  # nur für die Live-Anzeige
-            p = v.person(dets, frame.shape)
-            if p:
-                self._person, self._person_stamp = p, time.monotonic()
-            hd = vision.main_hand(dets)
+            # Hauptperson = die nächste: Abstand je erkannter Person per LiDAR in ihrer Richtung
+            scan = self.scan()
+            chosen = vision.choose_person(dets, frame.shape, lambda q: fuse(
+                q[0] + math.radians(FRONT_OFFSET), q[1], scan, cut=q[2]))
+            if chosen:
+                self._person, self._person_stamp = chosen[1], time.monotonic()
+                self.front_person = chosen[0]  # für die Anzeige
+            hd = vision.main_hand(dets, chosen[0] if chosen else None)
             if hd:
                 self._hand = (hd, frame.shape[:2], time.monotonic())
 
@@ -563,7 +568,8 @@ def compose(robot):
     if robot.front_view:
         frame, dets, v = robot.front_view
         img = frame.copy()
-        vision.draw(img, dets, v)
+        main = robot.front_person if any(d is robot.front_person for d in dets) else None
+        vision.draw(img, dets, v, main)
     else:
         img = np.zeros((480, 640, 3), np.uint8)
     who = f"Person {math.degrees(p[0]):+4.0f} Grad in {p[1]:.2f} m" if p else "keine Person"

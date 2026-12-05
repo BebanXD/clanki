@@ -14,7 +14,7 @@ from brain import Brain
 from robot import TOOLS, FakeRobot
 
 S = 100  # Pixel pro Meter
-KEYS = "1-6 Werkzeug holen  C komm her  H hab's  S stopp  R Tisch neu  T Tischhöhe  Leertaste reden"
+KEYS = "F Kappe folgen  G roten Haaren folgen  M Merkmal wechseln  S Stopp  1-6 Werkzeug  C komm her  H hab's  R neu  T Höhe  Leertaste reden"
 
 
 def main():
@@ -66,6 +66,12 @@ def main():
                     say(brain.bring(TOOLS[int(k) - 1]))
                 elif k == "c":
                     say(brain.come())
+                elif k == "f":
+                    say(brain.follow())
+                elif k == "g":
+                    say(brain.follow("red_hair"))
+                elif k == "m":
+                    robot.person_appearance = "red_hair" if robot.person_appearance == "white_cap" else "white_cap"
                 elif k == "h":
                     brain.release()
                 elif k == "s":
@@ -94,7 +100,8 @@ def main():
             a = robot.th + side * robot.CAM_FOV / 2
             pygame.draw.line(screen, (60, 90, 60), to_px(robot.x, robot.y),
                              to_px(robot.x + 6 * math.cos(a), robot.y + 6 * math.sin(a)))
-        pygame.draw.circle(screen, (230, 180, 60), to_px(*robot.person_pos), 25)
+        head_color = (225, 225, 225) if robot.person_appearance == "white_cap" else (196, 74, 40)
+        pygame.draw.circle(screen, head_color, to_px(*robot.person_pos), 25)
         seen = robot.person() is not None
         pygame.draw.circle(screen, (80, 160, 230), to_px(robot.x, robot.y), int(robot.RADIUS * S))
         pygame.draw.line(screen, (255, 255, 255), to_px(robot.x, robot.y),

@@ -1,6 +1,6 @@
 """Clanki auf dem echten Roboter: Ablaufsteuerung + RealRobot (+ Sprache).
 
-  uv run run.py            Befehle tippen: bring <werkzeug> | come | follow red_hair | follow white_cap
+  uv run run.py            Befehle tippen: bring <werkzeug> | come | follow [white_cap|red_hair] | folge mir
                            table <höhe> | release | stop | see | quit
   uv run run.py --voice    Sprache (Wake-Word bzw. Enter = reden)
   --http [PORT]            Stream + Knöpfe im Browser (Standard 8080), --full Vollbild am Pi-Monitor
@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 
-from brain import Brain
+from brain import DEFAULT_FOLLOW, Brain
 from real_robot import CHAT, RealRobot, compose, serve
 from robot import TOOLS
 
@@ -20,10 +20,12 @@ TICK = 0.05  # s; 20 Hz Regeltakt
 def command(brain, line):
     """Eine getippte Zeile an die Ablaufsteuerung; -> Antworttext."""
     cmd, _, arg = line.strip().partition(" ")
+    if cmd.casefold() == "folge" and arg.strip().casefold() == "mir":
+        return brain.follow()
     actions = {
         "bring": lambda: brain.bring(arg),
         "come": brain.come,
-        "follow": lambda: brain.follow(arg.strip()),
+        "follow": lambda: brain.follow(arg.strip() or DEFAULT_FOLLOW),
         "table": lambda: brain.set_table(arg),
         "release": brain.release,
         "stop": brain.stop,
@@ -87,14 +89,16 @@ def main():
             print(f"Kein Bildschirm, ohne Vollbild weiter: {e}", flush=True)
             full = False
     n = 0
+    last_tick = time.monotonic()
     while True:
-        brain.tick(TICK)
+        started = time.monotonic()
+        brain.tick(started - last_tick)
+        last_tick = started
         n += 1
         if full and n % 4 == 0:  # Bildschirm mit 5 Hz reicht
             cv2.imshow("Clanki", compose(robot))
             cv2.waitKey(1)
-        else:
-            time.sleep(TICK)
+        time.sleep(max(0.0, TICK - (time.monotonic() - started)))
 
 
 if __name__ == "__main__":

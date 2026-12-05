@@ -11,6 +11,7 @@ import socket
 import sys
 import threading
 import time
+from typing import NamedTuple
 
 from robot import TABLE_LEVELS, TOOLS
 
@@ -135,6 +136,13 @@ def log(text):
     print(f"[robot] {text}", file=sys.stderr, flush=True)
 
 
+class FollowFrame(NamedTuple):
+    stamp: float
+    target: tuple[float, float] | None
+    ambiguous: bool
+    image_offset: float | None
+
+
 class RealRobot:
     def __init__(self, lidar=None):
         from lidar import Lidar
@@ -161,8 +169,8 @@ class RealRobot:
         self.v = self.w = 0.0
         self._busy_until = 0.0
         self._person, self._person_stamp = None, 0.0
-        self._follow_mode = (None, 0.0)  # Merkmal und Beginn des aktuellen Auftrags
-        self._follow_sighting = None    # (Aufnahmezeit, Richtung, fusionierter Abstand)
+        self._follow_mode = (None, 0.0, None)  # Merkmal, Auftragsbeginn, Kappenverfolgung
+        self._follow_frame = None
         self._track = None  # (winkel, distanz) zuletzt, für die LiDAR-Verfolgung aus der Nähe
         self._hand = None  # ((x, y) Pixel, (h, w) Bild, zeitpunkt) der ausgestreckten Hand (Vorderkamera)
         self.front_person = None  # Erkennung der Hauptperson (nächste per LiDAR), für die Anzeige
@@ -191,19 +199,30 @@ class RealRobot:
         return self.lidar.scan()
 
     def set_follow_appearance(self, appearance):
-        self._follow_mode = (appearance, time.monotonic())
-        self._follow_sighting = self._person = self._track = self._hand = None
+        from vision import WhiteCapTracker
+        self._follow_mode = (appearance, time.monotonic(), WhiteCapTracker() if appearance == "white_cap" else None)
+        self._follow_frame = self._person = self._track = self._hand = None
+
+    def _current_follow_frame(self):
+        appearance, since, _ = self._follow_mode
+        frame = self._follow_frame
+        if appearance and frame and since <= frame.stamp and time.monotonic() - frame.stamp <= PERSON_STALE:
+            return frame
+        return None
 
     def follow_person(self):
         """Nur die aktuelle, eindeutige Sichtung seit Beginn dieses Folgeauftrags."""
-        appearance, since = self._follow_mode
-        sighting = self._follow_sighting
-        if appearance is None or sighting is None:
-            return None
-        stamp, bearing, dist = sighting
-        if stamp < since or time.monotonic() - stamp > PERSON_STALE:
-            return None
-        return bearing, dist
+        frame = self._current_follow_frame()
+        return frame.target if frame else None
+
+    def follow_search_ready(self):
+        """Nur ein frisches Bild ohne Treffer gibt die Suche frei; bei mehreren Treffern warten."""
+        frame = self._current_follow_frame()
+        return frame is not None and frame.target is None and not frame.ambiguous
+
+    def follow_image_offset(self):
+        frame = self._current_follow_frame()
+        return frame.image_offset if frame else None
 
     def person(self):
         if self._follow_mode[0] is not None:
@@ -318,9 +337,10 @@ class RealRobot:
             self._front_t = time.monotonic()
             frame, stamp = grab()
             try:
-                dets = v.detect(frame)
+                confidence = vision.CAP_PERSON_CONF if self._follow_mode[0] == "white_cap" else vision.PERSON_CONF
+                dets = v.detect(frame, person_conf=confidence)
             except Exception as e:  # Hailo kann bei PCIe-Aussetzern hängen: neu verbinden statt still sterben
-                self._follow_sighting = None
+                self._follow_frame = None
                 log(f"Personenerkennung ausgefallen, verbinde neu: {e}")
                 time.sleep(1)
                 try:
@@ -332,7 +352,7 @@ class RealRobot:
 
     def _update_front(self, frame, dets, v, stamp):
         import vision
-        appearance, since = self._follow_mode
+        appearance, since, cap_tracker = self._follow_mode
         if stamp < since:  # Auftrag gewechselt, während die Kamera noch am alten Bild gearbeitet hat
             return
         scan = self.scan()
@@ -342,17 +362,21 @@ class RealRobot:
             if chosen:
                 self._person, self._person_stamp = chosen[1], time.monotonic()
         else:
-            from follow_appearance import matches_appearance
-            matches = [d for d in dets if d["name"] == "person" and matches_appearance(frame, d, appearance)]
-            chosen = None
-            sighting = None
-            if len(matches) == 1:
-                detection = matches[0]
-                chosen = detection, vision.person_of(detection, frame.shape)
+            if cap_tracker is not None:
+                detection, ambiguous = cap_tracker.choose(frame, dets, stamp)
+            else:
+                from follow_appearance import matches_appearance
+                matches = [d for d in dets if d["name"] == "person" and matches_appearance(frame, d, appearance)]
+                detection = matches[0] if len(matches) == 1 else None
+                ambiguous = len(matches) > 1
+            chosen = (detection, vision.person_of(detection, frame.shape)) if detection is not None else None
+            target = None
+            if chosen:
                 bearing, cam_dist, cut = chosen[1]
                 bearing += math.radians(FRONT_OFFSET)
-                sighting = stamp, bearing, fuse(bearing, cam_dist, scan, cut=cut)
-            self._follow_sighting = sighting
+                target = bearing, fuse(bearing, cam_dist, scan, cut=cut)
+            offset = vision.cap_image_offset(detection, frame.shape[1]) if chosen and cap_tracker is not None else None
+            self._follow_frame = FollowFrame(stamp, target, ambiguous, offset)
         self.front_person = chosen[0] if chosen else None
         dets = [d for d in dets if d["name"] != "person" or d is self.front_person]
         self.front_view = (frame, dets, v)
@@ -1068,8 +1092,8 @@ oninput="sv.value=this.value"></label>
 <button class=secondary data-cmd="table handover">Tisch hoch</button>
 <button class=secondary data-cmd="table low">Tisch runter</button></div>
 <h4>Folgen (Test)</h4><div class=actions>
-<button data-cmd="follow red_hair">Person mit roten Haaren folgen</button>
-<button data-cmd="follow white_cap">Person mit weißer Kappe folgen</button></div>
+<button data-cmd="follow">Folge mir (weiße Kappe)</button>
+<button class=secondary data-cmd="follow red_hair">Person mit roten Haaren folgen</button></div>
 <p id=msg class=msg></p></article></div>
 <style>.pad3{{display:grid;grid-template-columns:repeat(3,4.5rem);gap:.5rem;justify-content:center;margin-bottom:1rem}}
 .pad3 button{{height:4.5rem;font-size:1.6rem;margin:0;touch-action:none}}</style>

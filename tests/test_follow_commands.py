@@ -15,12 +15,12 @@ class FollowCommands(unittest.TestCase):
     def test_drive_buttons_and_console(self):
         page = drive_page()
         brain = Brain(FakeRobot())
-        for appearance in ("red_hair", "white_cap"):
-            line = f"follow {appearance}"
-            self.assertIn(f'data-cmd="{line}"', page)
+        self.assertIn('data-cmd="follow"', page)
+        self.assertIn('data-cmd="follow red_hair"', page)
+        for line, appearance in (("follow", "white_cap"), ("Folge mir", "white_cap"),
+                                 ("follow red_hair", "red_hair"), ("follow white_cap", "white_cap")):
             command(brain, line)
             self.assertEqual(brain.q.get_nowait(), ("follow", appearance))
-        command(brain, "follow")
         command(brain, "follow pink_hat")
         self.assertTrue(brain.q.empty())
 

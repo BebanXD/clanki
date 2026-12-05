@@ -17,6 +17,8 @@ class Robot(Protocol):
     def person(self) -> tuple[float, float] | None: ...  # Vorderkamera: (winkel, distanz) oder None
     def set_follow_appearance(self, appearance: str | None) -> None: ...  # Auswahl ändern, alte Sichtung verwerfen
     def follow_person(self) -> tuple[float, float] | None: ...  # frische Sichtung mit gewähltem Kopfmerkmal
+    def follow_image_offset(self) -> float | None: ...  # Kappe im aktuellen Bild: +1 links, 0 Mitte, -1 rechts
+    def follow_search_ready(self) -> bool: ...  # frisches Kamerabild, Ziel fehlt eindeutig
     def tools(self, max_age: float = 0) -> dict[str, tuple[float, float]]: ...  # Tischkamera: name -> (x, y) in Arm-Koordinaten; max_age: so alt (s) darf ein gemerktes Ergebnis sein
     def table(self, level: str) -> None: ...  # einer von TABLE_LEVELS
     def arm_pick(self, name: str, x: float, y: float) -> None: ...
@@ -89,6 +91,13 @@ class FakeRobot:
         if self._follow_appearance and self.person_appearance == self._follow_appearance:
             return self.person()
         return None
+
+    def follow_search_ready(self):
+        return self._follow_appearance is not None and self.follow_person() is None
+
+    def follow_image_offset(self):
+        target = self.follow_person()
+        return 2 * target[0] / self.CAM_FOV if self._follow_appearance == "white_cap" and target else None
 
     def tools(self, max_age=0):
         return dict(self.on_table)

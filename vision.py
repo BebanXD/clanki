@@ -12,6 +12,7 @@ import os
 import sys
 import threading
 import time
+from itertools import combinations
 
 import cv2
 import numpy as np
@@ -21,6 +22,7 @@ from robot import TOOLS
 HERE = os.path.dirname(os.path.abspath(__file__))
 CALIB = os.path.join(HERE, "calib.json")
 PERSON_CONF = 0.4  # Kalibrierknopf: Mindestkonfidenz Person
+CAP_PERSON_CONF = 0.25  # Kalibrierknopf: beim Kappenfolgen prüft das Kopfmerkmal auch schwächere Personenboxen
 PERSON_PROMPT = "person"  # YOLOE-Rückfall ohne Hailo (Laptop/PC)
 HAILO_HEF = "/usr/share/hailo-models/yolov8s_h8.hef"  # Pi 5 + AI HAT+ (Hailo-8), aus Paket hailo-models
 CAM_HFOV = math.radians(70)  # Kalibrierknopf: horizontales Sichtfeld der Vorderkamera
@@ -92,6 +94,19 @@ def person_of(d, shape):
     return float(bearing((x1 + x2) / 2, w)), float(PERSON_K / max((y2 - y1) / h, 1e-3)), cut
 
 
+def cap_image_offset(d, width):
+    """Horizontale Kopfposition relativ zur Bildmitte, links positiv. Die Personenbox kann schräg im Bild liegen."""
+    x1, y1, x2, y2 = d["box"]
+    x = (x1 + x2) / 2
+    if d.get("kpts") is not None:
+        face = np.asarray(d["kpts"])[:3]  # Nase und Augen
+        seen = face[(face[:, 2] >= KPT_CONF) & (face[:, 0] >= x1) & (face[:, 0] <= x2)
+                    & (face[:, 1] >= y1) & (face[:, 1] <= y2)]
+        if len(seen):
+            x = float(seen[:, 0].mean())
+    return max(-1.0, min(1.0, 1 - 2 * x / width))
+
+
 def choose_person(dets, shape, dist=None):
     """Hauptperson unter mehreren: mit dist (Funktion (winkel, distanz, abgeschnitten) -> Abstand in m, z. B. per
     LiDAR) die nächste, sonst die mit der höchsten Box. -> (erkennung, (winkel, distanz, abgeschnitten)) oder None."""
@@ -101,6 +116,80 @@ def choose_person(dets, shape, dist=None):
     if dist:
         return min(people, key=lambda q: dist(q[1]))
     return max(people, key=lambda q: q[0]["box"][3] - q[0]["box"][1])
+
+
+CAP_CONFIRM_AGE = 3.0  # s: schwächere Kappensichtungen nur kurz seit einem eindeutigen Farbtreffer zulassen
+CAP_BOX_GAP = 0.8      # s: nach einer längeren Lücke muss die Kamera das Ziel neu erkennen
+CAP_BOX_IOU = 0.4      # Mindestüberlappung zur Box im vorigen Bild (Schnittfläche / Vereinigungsfläche)
+CAP_FACE_DRIFT = 0.25  # Kalibrierknopf: maximale Abweichung gleicher Gesichtspunkte als Anteil des Augenabstands
+
+
+def _overlap(a, b):
+    width = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+    height = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    common = width * height
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - common
+    return common / union if union > 0 else 0
+
+
+def _same_cap_face(a, b):
+    """Zwei Boxen im selben Bild: dieselbe Nase und dieselben Augen trotz unterschiedlich großer Körperboxen."""
+    if _overlap(a["box"], b["box"]) < CAP_BOX_IOU or a.get("kpts") is None or b.get("kpts") is None:
+        return False
+    left, right = np.asarray(a["kpts"])[:5], np.asarray(b["kpts"])[:5]
+    if left.shape != (5, 3) or right.shape != (5, 3):
+        return False
+    visible = (left[:, 2] >= KPT_CONF) & (right[:, 2] >= KPT_CONF)
+    if not visible[:3].all():  # COCO: Nase, linkes Auge, rechtes Auge
+        return False
+    for face, box in ((left, a["box"]), (right, b["box"])):
+        core = face[:3, :2]
+        if not ((core >= box[:2]) & (core <= box[2:])).all():
+            return False
+    eye_span = min(np.linalg.norm(face[1, :2] - face[2, :2]) for face in (left, right))
+    if eye_span < 4:  # so nah beieinander liefern die Augen keinen zuverlässigen Maßstab
+        return False
+    offsets = left[visible, :2] - right[visible, :2]  # auch beide Ohren prüfen, soweit auf beiden Posen sichtbar
+    return bool((np.linalg.norm(offsets, axis=1) <= CAP_FACE_DRIFT * eye_span).all())
+
+
+class WhiteCapTracker:
+    """Ein starker Treffer erfasst das Ziel. Ein schwacher braucht zusätzlich dieselbe aktuelle Personenbox."""
+
+    def __init__(self):
+        self.box = None
+        self.seen = self.confirmed = -math.inf
+
+    def choose(self, frame, dets, stamp):
+        from follow_appearance import white_cap_evidence
+        continuing = (self.box is not None and stamp - self.seen <= CAP_BOX_GAP
+                      and stamp - self.confirmed <= CAP_CONFIRM_AGE)
+        strong, nearby = [], []
+        for det in dets:
+            if det["name"] != "person":
+                continue
+            level = white_cap_evidence(frame, det)
+            if level == 2:
+                strong.append(det)
+            if continuing and _overlap(self.box, det["box"]) >= CAP_BOX_IOU:
+                nearby.append((det, level))
+        if strong:
+            candidates = strong + [det for det, level in nearby if level == 1]
+            eligible = strong
+        else:
+            candidates = [det for det, _ in nearby]
+            eligible = [det for det, level in nearby if level]
+        if not eligible:
+            return None, False
+        # Paarweise prüfen, damit eine dritte Box zwei verschiedene Köpfe nicht verbinden kann.
+        if any(not _same_cap_face(a, b) for a, b in combinations(candidates, 2)):
+            self.box = None
+            return None, True
+        chosen = max(eligible, key=lambda d: (_overlap(self.box, d["box"]) if continuing else 0, d.get("conf", 0)))
+        if strong:
+            self.confirmed = stamp
+        self.box, self.seen = chosen["box"], stamp
+        return chosen, False
 
 
 def main_hand(dets, person=None):
@@ -121,23 +210,23 @@ def person_detector():
         hailo = Hailo(POSE_HEF)
         in_h, in_w = hailo.get_input_shape()[:2]
 
-        def detect(frame):
+        def detect(frame, conf=PERSON_CONF):
             h, w = frame.shape[:2]
             outs = hailo.run(cv2.cvtColor(cv2.resize(frame, (in_w, in_h)), cv2.COLOR_BGR2RGB))
             sx, sy = w / in_w, h / in_h
             return [(c, [b[0] * sx, b[1] * sy, b[2] * sx, b[3] * sy], k * (sx, sy, 1))
-                    for c, b, k in decode_pose(outs, in_w, in_h, PERSON_CONF)]
+                    for c, b, k in decode_pose(outs, in_w, in_h, conf)]
         return detect
     if os.path.exists(HAILO_HEF):
         from picamera2.devices import Hailo
         hailo = Hailo(HAILO_HEF)
         in_h, in_w = hailo.get_input_shape()[:2]
 
-        def detect(frame):
+        def detect(frame, conf=PERSON_CONF):
             h, w = frame.shape[:2]
             rgb = cv2.cvtColor(cv2.resize(frame, (in_w, in_h)), cv2.COLOR_BGR2RGB)
             people = hailo.run(rgb)[0]  # Klasse 0 = person (COCO); Zeilen: y0, x0, y1, x1, score (0..1)
-            return [(float(d[4]), [d[1] * w, d[0] * h, d[3] * w, d[2] * h], None) for d in people if d[4] >= PERSON_CONF]
+            return [(float(d[4]), [d[1] * w, d[0] * h, d[3] * w, d[2] * h], None) for d in people if d[4] >= conf]
         return detect
 
     from ultralytics import YOLOE
@@ -151,8 +240,8 @@ def person_detector():
             model.set_classes([PERSON_PROMPT], model.get_text_pe([PERSON_PROMPT]))
             model.save(path)
 
-    def detect(frame):
-        r = model.predict(frame, conf=PERSON_CONF, verbose=False)[0]
+    def detect(frame, conf=PERSON_CONF):
+        r = model.predict(frame, conf=conf, verbose=False)[0]
         return [(float(c), b, None) for c, b in zip(r.boxes.conf, r.boxes.xyxy.tolist())]
     return detect
 
@@ -168,12 +257,12 @@ class Vision:
         else:
             self.tool_finder = None
 
-    def detect(self, frame):
+    def detect(self, frame, person_conf=PERSON_CONF):
         """-> [{name, conf, box, center, angle, poly}] in Pixeln. angle = Längsachse in rad."""
         out = []
         if self.person_detector:
             out += [{"name": "person", "conf": c, "box": b, "center": ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2),
-                     "angle": 0.0, "poly": None, "kpts": k} for c, b, k in self.person_detector(frame)]
+                     "angle": 0.0, "poly": None, "kpts": k} for c, b, k in self.person_detector(frame, person_conf)]
         if self.tool_finder:
             out += [d for d in self.tool_finder.detect(frame, self.roi)
                     if not self.near_arm(d["poly"]) and not self.on_arm(d["poly"])]

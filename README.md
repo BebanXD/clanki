@@ -76,19 +76,26 @@ Die Personenerkennung nutzt dort automatisch den Hailo-8 (`yolov8s_h8.hef`, ~11 
 
 ### Zwei Folgeversuche auf dem Pi
 
-Auf der Seite „Fahren“ (`http://<pi>:8080/drive`) stehen die beiden Knöpfe unter „Folgen (Test)“. In der Konsole von `uv run run.py --http 8080` funktionieren dieselben Aufträge.
+Nach dem Einschalten wartet Clanki auf einen Auftrag. Auf der Seite „Fahren“ (`http://<pi>:8080/drive`) startet „Folge mir (weiße Kappe)“ den Standard-Folgemodus. Daneben lässt sich „Person mit roten Haaren folgen“ wählen. In der Konsole von `uv run run.py --http 8080` funktionieren dieselben Aufträge.
 
 | Tippbefehl | Sprachbefehl |
 |---|---|
-| `follow red_hair` | „Folge der Person mit roten Haaren.“ |
+| `follow` oder `folge mir` | „Folge mir.“ (weiße Kappe) |
 | `follow white_cap` | „Folge der Person mit der weißen Kappe.“ |
+| `follow red_hair` | „Folge der Person mit roten Haaren.“ |
 | `stop` | „Stopp!“ |
 
 Nach Übernahme der Änderungen den laufenden Pi-Dienst mit `systemctl --user restart clanki` neu starten. Wer Sprache nutzt, führt vorher einmal `uv run setup_agent.py` aus, damit der ElevenLabs-Agent den neuen Auftrag kennt.
 
-Für den ersten Fahrtest den Arm in Ruhepose bringen und in einer freien Fläche vor die Vorderkamera treten. Den passenden Auftrag wählen, ein paar Schritte zurückgehen und stehen bleiben. Clanki soll mit höchstens 0,2 m/s nachfahren und bei etwa 1,2 m Abstand anhalten. Das Merkmal dann verdecken oder das Bild verlassen. Clanki soll stehen bleiben, auch wenn eine andere Person im Bild bleibt. Nach 15 Sekunden ohne eindeutigen Treffer endet der Versuch. Mit „Stopp“ lässt er sich jederzeit beenden.
+Für den ersten Fahrtest den Arm in Ruhepose bringen und in einer freien Fläche vor die Vorderkamera treten. Den passenden Auftrag wählen, ein paar Schritte zurückgehen und stehen bleiben. Clanki soll mit höchstens 0,2 m/s nachfahren und bei etwa 1,2 m Abstand anhalten.
 
-Die Erkennung wertet die Farbe am oberen Kopf jeder erkannten Person aus. Genau ein sichtbarer Treffer erlaubt Bewegung. Ähnliche Kopfbedeckungen, Beleuchtung und heller Hintergrund beeinflussen das Ergebnis. Nach einer Unterbrechung kann auch eine andere Person mit demselben Merkmal zum Ziel werden.
+Mit der weißen Kappe seitwärts gehen, bis der Kopf im äußeren Viertel des Bilds liegt. Clanki dreht sich bei freiem Platz auf der Stelle mit, auch wenn die Person schon in Halteabstand steht. Erst wenn die Kappe wieder im mittleren Viertel sichtbar ist, kann er weiter vorwärtsfahren.
+
+Zum Testen der Suche mit der Kappe links oder rechts aus dem Bild gehen. Clanki hält drei Sekunden an und dreht sich dann auf der Stelle zur zuletzt gesehenen Seite. Hat er seit dem Folgebefehl noch keine Kappe gesehen, beginnt die Suche links. Sobald genau eine passende Person sichtbar ist, folgt er ihr. Bei mehreren Treffern, fehlenden aktuellen Kamerabildern oder ungenügendem Platz laut LiDAR bleibt er stehen. Ein veralteter LiDAR-Scan sperrt die Bewegung ebenfalls. „Stopp“ beendet das Folgen auch während der Suche. Beim Versuch mit roten Haaren wartet Clanki im Stand und beendet den Auftrag nach 15 Sekunden ohne eindeutigen Treffer.
+
+Clanki vergleicht die Helligkeit der Kappe mit ihrer Umgebung. Ist die Kappe kurz im Schatten, reicht nach einem klaren Treffer auch ein schwächerer Hinweis am Kopf derselben Person. Dafür muss die Kamera den Körper weiterhin eindeutig im aktuellen Bild erkennen. Ähnlich gefärbte Kopfbedeckungen können ebenfalls passen. Nach einer Unterbrechung kann auch eine andere Person mit demselben Merkmal zum Ziel werden.
+
+In der Simulation (`uv run sim.py`) startet **F** das Folgen der weißen Kappe, **G** das Folgen roter Haare. Mit **M** wechselt die sichtbare Person das Merkmal. Die Person lässt sich mit gedrückter linker Maustaste bewegen, **S** stoppt den Versuch.
 
 Ohne Hardware prüfen `uv run python -m unittest discover -s tests` die Erkennung und die Befehle. `uv run brain.py` simuliert das Anfahren, Abstandhalten und Anhalten.
 

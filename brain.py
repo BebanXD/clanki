@@ -18,7 +18,16 @@ STOP_AT = 0.4      # harte Stoppzone (m)
 ARRIVE_AT = 0.75   # Abstand zur Person bei Ankunft (m)
 FOLLOW_AT = 1.2    # Kalibrierknopf: unter diesem Abstand beim Folgen stehen bleiben (m)
 FOLLOW_V_MAX = 0.2  # Kalibrierknopf: Höchsttempo bei den Folgeversuchen (m/s)
+DEFAULT_FOLLOW = "white_cap"
 FOLLOW_NAMES = {"red_hair": "roten Haaren", "white_cap": "weißer Kappe"}
+CAP_SEARCH_DELAY = 3.0  # s ohne Sichtung vor der Suchdrehung
+CAP_SEARCH_W = 0.30  # Kalibrierknopf: langsame Suche ohne sichtbares Ziel (rad/s)
+CAP_EDGE_W = 0.80    # Kalibrierknopf: maximale Drehgeschwindigkeit zur noch sichtbaren Kappe am Bildrand (rad/s)
+CAP_TURN_CLEARANCE = 0.60  # Kalibrierknopf: Mindestabstand rundum für die Drehung (m)
+CAP_EDGE = 0.50  # Kalibrierknöpfe in halben Bildbreiten: im äußeren Viertel zum Kopf drehen
+CAP_RECENTERED = 0.25  # bis er wieder im mittleren Viertel ist
+CAP_CENTER = 0.12  # nahe der Bildmitte zählt die letzte Bewegung für die Suchrichtung
+CAP_MOTION_MIN = 0.03  # kleinere Änderungen können Kamerazittern sein
 SEARCH_W = 0.6     # Drehgeschwindigkeit beim Suchen (rad/s)
 SEARCH_TIMEOUT = 15.0
 LOST_TIMEOUT = 4.0
@@ -87,7 +96,7 @@ class Brain:
         self.q.put(("come", None))
         return "Ich komme."
 
-    def follow(self, appearance):
+    def follow(self, appearance=DEFAULT_FOLLOW):
         if appearance not in FOLLOW_NAMES:
             return f"Unbekanntes Merkmal. Möglich: {', '.join(FOLLOW_NAMES)}."
         if self.robot.arm != "home" or self.robot.busy():
@@ -120,10 +129,10 @@ class Brain:
 
     # --- Hauptschleife ---
     def tick(self, dt):
+        self.timer += dt  # gehört zum bisherigen Zustand; ein neuer Auftrag beginnt jetzt bei null
         while not self.q.empty():
             self._handle(*self.q.get())
         r = self.robot
-        self.timer += dt
         if getattr(r, "dropped", False):  # Greifer ging leer zu (RealRobot._watch_grip)
             r.dropped = False
             if self.state == "HANDOVER" and self.offered is not None:
@@ -171,26 +180,7 @@ class Brain:
                 self._to("HANDOVER")
 
         elif self.state == "FOLLOW":
-            p = r.follow_person()
-            if r.arm != "home" or r.busy():
-                self._to("IDLE")
-            elif p is None:
-                self._drive(0, 0)
-                if self.timer >= SEARCH_TIMEOUT:
-                    self._to("IDLE")
-                    self._say("lost")
-            else:
-                self.timer = 0.0
-                bearing, dist = p
-                scan = r.scan()
-                # Der LiDAR liefert bei einem veralteten Scan nur Nullen. Auch Drehen aussetzen.
-                if dist <= FOLLOW_AT or not any(d > 0 for _, d in scan):
-                    self._drive(0, 0)
-                else:
-                    if hasattr(r, "route"):
-                        bearing = r.route(bearing, dist)
-                    v, w = self._steer(bearing, dist, scan)
-                    self._drive(min(v, FOLLOW_V_MAX), w)
+            self._follow()
 
         elif self.state == "FIND_PERSON":
             p = r.person()
@@ -264,6 +254,60 @@ class Brain:
             else:
                 self._to("IDLE")
 
+    def _follow(self):
+        r = self.robot
+        if r.arm != "home" or r.busy():
+            self._to("IDLE")
+            return
+        p = r.follow_person()
+        if p is None:
+            if self.follow_appearance == "white_cap":
+                if self.timer >= CAP_SEARCH_DELAY and r.follow_search_ready():
+                    self._cap_turn(self.cap_search_w, r.scan())
+                    return
+            elif self.timer >= SEARCH_TIMEOUT:
+                self._to("IDLE")
+                self._say("lost")
+                return
+            self._drive(0, 0)
+            return
+
+        self.timer = 0.0
+        bearing, dist = p
+        scan = r.scan()
+        if self.follow_appearance == "white_cap":
+            offset = r.follow_image_offset()
+            if offset is None or not -1 <= offset <= 1:
+                self._drive(0, 0)
+                return
+            self._remember_cap_side(offset)
+            threshold = CAP_RECENTERED if self.cap_recentering else CAP_EDGE
+            self.cap_recentering = abs(offset) >= threshold
+            if self.cap_recentering:
+                self._cap_turn(CAP_EDGE_W * offset, scan)
+                return
+        if dist <= FOLLOW_AT or not any(d > 0 for _, d in scan):
+            self._drive(0, 0)
+            return
+        if hasattr(r, "route"):
+            bearing = r.route(bearing, dist)
+        v, w = self._steer(bearing, dist, scan)
+        self._drive(min(v, FOLLOW_V_MAX), w)
+
+    def _cap_turn(self, w, scan):
+        clear = scan and all(math.isfinite(d) and d > CAP_TURN_CLEARANCE for _, d in scan)
+        self._drive(0, w if clear else 0)
+
+    def _remember_cap_side(self, offset):
+        direction = offset  # links im Kamerabild ist positiv, unabhängig von der LiDAR-Kalibrierung
+        if abs(offset) < CAP_CENTER and self.cap_offset is not None:
+            direction = offset - self.cap_offset
+            if abs(direction) < CAP_MOTION_MIN:
+                return
+        self.cap_offset = offset
+        if direction:
+            self.cap_search_w = math.copysign(CAP_SEARCH_W, direction)
+
     def _steer(self, bearing, dist, scan):
         # Lokal reaktiv (freier Korridor Richtung bearing); den groben Weg plant robot.route() auf der Karte
         need = min(dist - 0.3, SLOW_FROM)
@@ -300,6 +344,9 @@ class Brain:
         elif cmd == "follow" and r.arm == "home" and not r.busy():
             self._drive(0, 0)
             r.set_follow_appearance(arg)
+            self.follow_appearance = arg
+            self.cap_recentering = False
+            self.cap_offset, self.cap_search_w = None, CAP_SEARCH_W  # ohne erste Sichtung links suchen
             self.goal = "follow"
             self._to("FOLLOW")
         elif cmd == "table":

@@ -717,16 +717,18 @@ def armcal_action(robot, action, query):
 
 AUTOCAL_Z = 15.0    # mm über der Tischfläche fährt der Greifer beim automatischen Einmessen
 AUTOCAL_REACH = (130.0, 420.0)  # mm: nur Punkte in dieser Entfernung von der Arm-Basis anfahren
+AUTOCAL_SETTLE = 1.0  # s nach dem Öffnen warten (Arm wackelt nach), bevor das zweite Bild kommt
+AUTOCAL_MAX_MM = 8.0  # schlechter im Mittel: nicht speichern, alte Einmessung bleibt
 
 
 def autocal(robot):
-    """Automatisch einmessen: Arm fährt ein 3x3-Raster ab, die Tischkamera findet jeweils die Greiferspitze
-    (Bild gegen Bild ohne Arm), daraus Ausgleichs-Homographie über alle Punkte. Tischhöhe bleibt aus der letzten
-    Einmessung (sieht die Kamera nicht). Läuft im Hintergrund; Fortschritt in ARMCAL["msg"]."""
+    """Automatisch einmessen: Arm fährt ein 3x3-Raster ab; an jedem Punkt Bild mit Greifer zu und auf - dazwischen
+    bewegt sich nur die Backe, so findet die Kamera den Greifer (Arm, Schatten, Ruhepose stören nicht). Daraus
+    Ausgleichs-Homographie samt festem Versatz Backe -> Greifermitte. Tischhöhe bleibt aus der letzten Einmessung
+    (sieht die Kamera nicht). Speichert nur, wenn genau genug. Läuft im Hintergrund; Fortschritt in ARMCAL["msg"]."""
     import json
     import cv2
     import numpy as np
-    import roarm
     import vision
     a = robot.arm_dev
     ARMCAL["auto"] = True
@@ -745,41 +747,29 @@ def autocal(robot):
         targets = [(x, y) for x in np.linspace(lo[0], hi[0], 3) for y in np.linspace(lo[1], hi[1], 3)
                    if AUTOCAL_REACH[0] <= math.hypot(x, y) <= AUTOCAL_REACH[1]]
         v, grab = robot.table_source()
-        frames = []
+        pix, used = [], []
         with robot._arm_lock:
-            a.grip(True)
-            a.rest()
-            time.sleep(1.0)
-            before = grab().copy()
             for k, (x, y) in enumerate(targets):
                 ARMCAL["msg"] = f"Automatisch einmessen: Punkt {k + 1} von {len(targets)} …"
+                a.grip(True)
                 a.move(x, y, z_table + AUTOCAL_Z)
                 time.sleep(0.8)
-                frames.append(grab().copy())
+                closed = grab().copy()
+                a.grip(False)
+                time.sleep(AUTOCAL_SETTLE)  # Arm wackelt nach dem Öffnen kurz nach
+                jaw = vision.jaw_pixel(closed, grab().copy())
+                if jaw:
+                    pix.append(jaw)
+                    used.append([x, y, z_table])
             a.rest()
-            a.grip(False, wait=False)
-        # Arm-Sockel im Bild: aus der alten Einmessung, sonst wo der Arm in allen Bildern steht
-        if v.H is not None:
-            base = cv2.perspectiveTransform(np.float32([[[0, 0]]]), np.linalg.inv(v.H))[0, 0]
-        else:
-            masks = [vision.arm_mask(before, f) > 0 for f in frames]
-            ys, xs = np.nonzero(np.mean(masks, 0) > 0.8)
-            base = (xs.mean(), ys.mean()) if len(xs) else (0, 0)
-        pix, arm_xy, used = [], [], []
-        for (x, y), f in zip(targets, frames):
-            tip = vision.arm_tip_pixel(before, f, base)
-            if tip is None:
-                continue
-            r = math.hypot(x, y)  # gefahren wird die Greifermitte, sichtbar ist die Spitze davor
-            pix.append(tip)
-            arm_xy.append(((x + vision.TIP_AHEAD * 1000 * x / r) / 1000, (y + vision.TIP_AHEAD * 1000 * y / r) / 1000))
-            used.append([x, y, z_table])
         if len(pix) < 6:
-            ARMCAL["msg"] = f"Nur {len(pix)} von {len(targets)} Punkten im Bild gefunden. Sieht die Kamera den Tisch?"
+            ARMCAL["msg"] = f"Greifer nur an {len(pix)} von {len(targets)} Punkten im Bild gefunden. Sieht die Kamera den Tisch?"
             return
-        H, err = vision.fit_table(pix, arm_xy)
-        if H is None:
-            ARMCAL["msg"] = "Rechnung ging nicht. Bitte nochmal oder von Hand einmessen."
+        H, err, (off_a, off_b) = vision.fit_table_jaw(pix, [u[:2] for u in used])
+        good = sorted(err)[:max(3, len(err) - 2)]
+        if H is None or np.mean(good) > AUTOCAL_MAX_MM:
+            ARMCAL["msg"] = (f"Nicht genau genug (im Mittel {np.mean(good):.0f} mm), alte Einmessung bleibt. "
+                             "Kamera fest? Nochmal versuchen oder von Hand einmessen.")
             return
         # Ablagezone: das abgefahrene Raster, 15 % größer
         hull = cv2.convexHull(np.float32(pix)).reshape(-1, 2)
@@ -788,9 +778,9 @@ def autocal(robot):
         c.update({"H": H.tolist(), "pixels": zone, "arm_mm": used, "auto": True})
         json.dump(c, open(vision.CALIB, "w"), indent=1)
         v.H, v.roi = vision.load_calib()
-        good = sorted(err)[:max(1, len(err) - 1)]
-        ARMCAL["msg"] = (f"Fertig: {len(pix)} Punkte, Abweichung im Mittel {np.mean(good):.1f} mm, "
-                         f"höchstens {max(err):.1f} mm. Gespeichert in calib.json.")
+        ARMCAL["msg"] = (f"Fertig: {len(pix)} Punkte, Abweichung im Mittel {np.mean(good):.1f} mm "
+                         f"(höchstens {max(err):.0f} mm, Ausreißer zählen nicht). Backe sitzt {off_a} mm vor und "
+                         f"{off_b} mm links der Greifermitte. Gespeichert in calib.json.")
     except Exception as e:
         ARMCAL["msg"] = f"Automatisch einmessen fehlgeschlagen: {e}"
     finally:
@@ -967,7 +957,6 @@ snap.addEventListener("click", e => {{
 
 def teach_save(robot, form):
     """Formular -> neue Vorlagen; die Erkennung nutzt sie sofort. -> Text fürs Ergebnis."""
-    import numpy as np
     import table
     import cv2
     dets = TEACH.get("dets", [])
@@ -1427,7 +1416,6 @@ elif __name__ == "__main__":
     fake.lidar.points = body  # nichts vor dem Körper, keine Hand im Bild -> Standardpose
     assert RealRobot.hand_target(fake) is None
     # Hand folgen: kleine Zitterbewegung (10 mm) ignorieren, echte Bewegung (80 mm) nachfahren, nach Loslassen aufhören
-    import roarm
     moves, targets = [], [(300, 0, 100), (305, 5, 100)] + [(380, 0, 100)] * 8
     follow = SimpleNamespace(arm="handover", _arm_lock=threading.Lock(),
                              arm_dev=SimpleNamespace(move=lambda *t, spd: moves.append(t)))

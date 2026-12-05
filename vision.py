@@ -307,23 +307,38 @@ def gripper_center(before, after, H, target, near=0.10):
     return tuple(float(v) for v in tip - TIP_AHEAD * u)
 
 
-def arm_mask(before, after):
-    """Was sich gegenüber dem Bild ohne Arm geändert hat (= der Arm), als Maske."""
-    g0 = cv2.GaussianBlur(cv2.cvtColor(before, cv2.COLOR_BGR2GRAY), (5, 5), 0)
-    g1 = cv2.GaussianBlur(cv2.cvtColor(after, cv2.COLOR_BGR2GRAY), (5, 5), 0)
-    return cv2.morphologyEx(((cv2.absdiff(g0, g1) > GRIP_DIFF) * 255).astype(np.uint8), cv2.MORPH_OPEN,
-                            np.ones((5, 5), np.uint8))
-
-
-def arm_tip_pixel(before, after, base_px):
-    """Greiferspitze im Bild: der geänderte Bildpunkt, der am weitesten vom Arm-Sockel (base_px) weg ist
-    (Mittel der äußersten 1 %). -> (x, y) Pixel oder None."""
-    ys, xs = np.nonzero(arm_mask(before, after))
-    if len(xs) < 50:
+def jaw_pixel(closed, opened):
+    """Wo ist der Greifer im Bild? Zwischen Bild "Greifer zu" und "Greifer auf" bewegt sich nur die schwenkende Backe:
+    Schwerpunkt der größten geänderten Fläche. -> (x, y) Pixel oder None."""
+    g0 = cv2.GaussianBlur(cv2.cvtColor(closed, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    g1 = cv2.GaussianBlur(cv2.cvtColor(opened, cv2.COLOR_BGR2GRAY), (5, 5), 0)
+    mask = cv2.morphologyEx(((cv2.absdiff(g0, g1) > 30) * 255).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    n, _, stats, cent = cv2.connectedComponentsWithStats(mask)
+    if n < 2:
         return None
-    d = np.hypot(xs - base_px[0], ys - base_px[1])
-    far = d >= np.percentile(d, 99)
-    return float(xs[far].mean()), float(ys[far].mean())
+    i = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    return tuple(float(v) for v in cent[i]) if stats[i, cv2.CC_STAT_AREA] >= 300 else None
+
+
+def fit_table_jaw(pix, targets_mm, search=40, step=2):
+    """Einmessen aus Backen-Pixeln: die Backe sitzt um einen festen Versatz (radial a, seitlich b, im Arm-eigenen
+    System) neben der angefahrenen Greifermitte. a, b werden mitgesucht. -> (H, Abweichung je Punkt mm, (a, b))."""
+    best = None
+    for a in range(-search, search + 1, step):
+        for b in range(-search, search + 1, step):
+            arm = []
+            for x, y in targets_mm:
+                r = math.hypot(x, y)
+                u = (x / r, y / r)
+                arm.append(((x + a * u[0] - b * u[1]) / 1000, (y + a * u[1] + b * u[0]) / 1000))
+            H, err = fit_table(pix, arm)
+            if H is None:
+                continue
+            score = float(np.mean(sorted(err)[:max(3, len(err) - 2)]))  # die zwei schlechtesten zählen nicht
+            if best is None or score < best[0]:
+                best = (score, H, err, (a, b))
+    return (None, [], (0, 0)) if best is None else best[1:]
 
 
 def fit_table(pix, arm_xy):
@@ -552,22 +567,20 @@ def selftest():
     assert choose_person([far_big, near_small], (480, 640))[0] is far_big
     lidar_m = lambda p: 0.8 if p[0] < 0 else 2.5  # LiDAR: rechts im Bild (Winkel < 0) steht jemand bei 0,8 m
     assert choose_person([far_big, near_small], (480, 640), lidar_m)[0] is near_small
-    # Automatisches Einmessen: Spitze = weitester geänderter Punkt vom Sockel; Umrechnung aus 9 Punkten
-    tip = arm_tip_pixel(before, after, (100, 200))
-    assert math.dist(tip, (400, 250)) < 12, tip
+    # Automatisches Einmessen: Backe zwischen "zu" und "auf" finden; Umrechnung + Backen-Versatz aus 8 Punkten
+    closed, opened = before.copy(), before.copy()
+    cv2.rectangle(opened, (300, 100), (330, 140), (20, 20, 20), -1)
+    jx, jy = jaw_pixel(closed, opened)
+    assert abs(jx - 315) < 2 and abs(jy - 120) < 2, (jx, jy)
+    assert jaw_pixel(closed, closed) is None
     Hs = np.array([[1.2e-3, 1e-4, -0.1], [-2e-4, 1.1e-3, -0.25], [1e-6, 2e-6, 1.0]])
-    grid = [(x, y) for x in (100, 300, 500) for y in (80, 240, 400)]
-    arm_pts = [to_table(Hs, p) for p in grid]
-    noisy = [(x + (i % 3 - 1) * 1.5, y) for i, (x, y) in enumerate(grid)]
-    noisy[4] = (noisy[4][0] + 120, noisy[4][1])  # ein falsch erkannter Greifer
-    Hf, err = fit_table(noisy, arm_pts)
-    assert sorted(err)[-2] < 4 and max(err) > 50, err  # Ausreißer fällt auf, der Rest passt auf wenige mm
-    # Arm über dem Tisch (Greifer bei 0,3 | 0): Teil auf der Linie Sockel -> Greifer = Arm, daneben = Werkzeug
-    va = SimpleNamespace(H=H1, arm_xy=(0.3, 0.0))
-    on_line = [(150, -10), (280, -10), (280, 10), (150, 10)]
-    beside = [(150, 120), (280, 120), (280, 140), (150, 140)]
-    assert Vision.on_arm(va, on_line) and not Vision.on_arm(va, beside)
-    assert not Vision.on_arm(SimpleNamespace(H=H1, arm_xy=None), on_line)
+    targets = [(x, y) for x in (150, 250, 350) for y in (-150, 0, 150) if (x, y) != (150, 0)]
+    a0, b0 = 20, -14  # Backe 2 cm vor und 1,4 cm rechts der Greifermitte
+    jaw_arm = [((x + a0 * x / math.hypot(x, y) - b0 * y / math.hypot(x, y)) / 1000,  # b: links positiv
+                (y + a0 * y / math.hypot(x, y) + b0 * x / math.hypot(x, y)) / 1000) for x, y in targets]
+    pix = [tuple(cv2.perspectiveTransform(np.float32([[p]]), np.linalg.inv(Hs))[0, 0]) for p in jaw_arm]
+    Hf, err, (a1, b1) = fit_table_jaw(pix, targets)
+    assert (a1, b1) == (a0, b0) and max(err) < 0.5, (a1, b1, err)
     # Personenrichtung: links im Bild = positiver Winkel
     assert bearing(0, 640) > 0 > bearing(640, 640) and bearing(320, 640) == 0
     print("ok")

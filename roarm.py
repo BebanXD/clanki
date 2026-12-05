@@ -55,8 +55,10 @@ def find_port(exclude=()):
     for port in dict.fromkeys(os.path.realpath(p) for p in ports):
         try:
             arm = RoArm(port)
-            if arm.position():
-                return arm
+            for _ in range(2):  # falls der ESP32 doch neu startet: kurz warten, nochmal fragen
+                if arm.position():
+                    return arm
+                time.sleep(0.8)
             arm.close()
         except Exception:
             pass
@@ -65,13 +67,17 @@ def find_port(exclude=()):
 
 class RoArm:
     def __init__(self, port, serial_cls=None):
+        # RTS/DTR nicht schalten: sonst startet der ESP32 im Arm beim Öffnen neu (so auch die Waveshare-Beispiele).
+        # Echter Port: Leitungen schon VOR dem Öffnen auf aus, sonst gibt es beim Öffnen einen kurzen Reset-Puls
         if serial_cls is None:
             import serial
-            serial_cls = serial.Serial
-        # RTS/DTR nicht schalten: sonst startet der ESP32 im Arm beim Öffnen neu (so auch die Waveshare-Beispiele)
-        self.s = serial_cls(port, baudrate=115200, timeout=0.5, dsrdtr=None)
-        self.s.setRTS(False)
-        self.s.setDTR(False)
+            self.s = serial.Serial(baudrate=115200, timeout=0.5)
+            self.s.port, self.s.dtr, self.s.rts = port, False, False
+            self.s.open()
+        else:
+            self.s = serial_cls(port, baudrate=115200, timeout=0.5, dsrdtr=None)
+            self.s.setRTS(False)
+            self.s.setDTR(False)
         self.t = GRIP_OPEN
         self.pos = None  # (x, y, z) mm, zuletzt gemeldet
 

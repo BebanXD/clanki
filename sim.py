@@ -133,7 +133,7 @@ def watch_table(robot, cam):
     import vision
     v, grab = vision.Vision(("table",)), vision.open_source(sys.argv)
     while True:
-        frame = grab()
+        frame = v.rectify_table(grab())
         dets = [d for d in v.detect(frame) if d["name"] in TOOLS]
         if v.H is not None:
             robot.on_table = v.tools(dets)

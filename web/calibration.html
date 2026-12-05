@@ -1,0 +1,93 @@
+<link rel="stylesheet" href="/calibration.css">
+<section id="calibration">
+  <div class="cal-title">
+    <hgroup><h2>Tisch und Greifer einmessen</h2><p>Armkoordinaten in Millimetern. +X zeigt vom Arm weg, +Y nach links.</p></hgroup>
+  </div>
+  <div class="cal-workspace">
+  <div class="cal-monitor" id="cal-live">
+  <div class="cal-views">
+    <article><header><strong>Tischkamera</strong><small id="cal-camera-state">Verbinden …</small></header>
+      <canvas id="cal-camera" width="640" height="480" aria-label="Livebild der Tischkamera mit Modellgitter und vier Tischmarken"></canvas>
+      <footer class="cal-modes" aria-label="Aktion im Kamerabild">
+        <label><input type="radio" name="cal-click" value="corner" checked> Eckpunkt setzen</label>
+        <label><input type="radio" name="cal-click" value="probe"> Prüfpunkt setzen</label>
+      </footer>
+    </article>
+    <article><header><strong>Armkoordinaten</strong><small>Draufsicht · mm</small></header>
+      <canvas id="cal-map" width="640" height="480" aria-label="Kartesischer Grundriss mit Arm, Tischmarken, Kamera und Greifziel"></canvas>
+      <footer class="cal-legend"><span class="cal-corner-color">Tischmarken</span><span class="cal-probe-color">Prüfpunkt</span>
+        <span class="cal-grip-color">Greifziel</span><span class="cal-mount-color">Kamera</span></footer>
+    </article>
+  </div>
+  <p id="cal-preview-state" class="cal-state" role="status"></p>
+  <div class="cal-buttons"><button type="button" class="secondary outline" id="cal-reload">Neu laden</button>
+    <button type="button" id="cal-save" disabled>Einmessung speichern</button></div>
+  <p class="cal-state" id="cal-state" role="status">Einmessung wird geladen …</p>
+  </div>
+  <div class="cal-settings">
+    <article>
+      <h3>Vier Eckpunkte</h3>
+      <p class="cal-hint">Vom Arm auf den Tisch schauen. Für jede Marke die Greiferspitze aufsetzen, die Armposition übernehmen und dieselbe Marke im Bild anklicken.</p>
+      <p class="cal-hint" id="cal-corner-source" hidden></p>
+      <div id="cal-marks" class="cal-marks" role="group" aria-label="Eckpunkt auswählen">
+        <button type="button" data-mark="0" aria-pressed="true">1 · Rechts oben</button>
+        <button type="button" data-mark="1" aria-pressed="false">2 · Links oben</button>
+        <button type="button" data-mark="2" aria-pressed="false">3 · Links unten</button>
+        <button type="button" data-mark="3" aria-pressed="false">4 · Rechts unten</button>
+      </div>
+      <fieldset id="cal-corner-fields">
+        <legend id="cal-corner-title">1 · Rechts oben</legend>
+        <div class="cal-fields cal-triplet">
+          <label>Arm X (mm)<input type="number" step="any" id="cal-cx"></label>
+          <label>Arm Y (mm)<input type="number" step="any" id="cal-cy"></label>
+          <label>Arm Z (mm)<input type="number" step="any" id="cal-cz" placeholder="optional"></label>
+        </div>
+        <div class="cal-fields">
+          <label>Bild u (Pixel)<input type="number" step="any" min="0" id="cal-u"></label>
+          <label>Bild v (Pixel)<input type="number" step="any" min="0" id="cal-v"></label>
+        </div>
+        <div class="cal-buttons"><button type="button" id="cal-read" class="secondary">Armposition übernehmen</button>
+          <button type="button" id="cal-clear" class="secondary outline">Bildpunkte neu setzen</button></div>
+      </fieldset>
+      {{MANUAL}}
+    </article>
+    <article>
+      <h3>Kameramodell</h3>
+      <label for="cal-curvature">Radiale Bildkrümmung</label>
+      <div class="cal-slider"><input id="cal-k-slider" type="range" min="-0.3" max="0.3" step="0.001" value="0" aria-label="Radiale Bildkrümmung">
+        <input id="cal-curvature" type="number" min="-0.3" max="0.3" step="any" value="0"></div>
+      <p class="cal-hint">Gitterlinien an den geraden Tischkanten ausrichten. Bei 0 bleibt die radiale Korrektur aus.</p>
+      <fieldset class="cal-modes"><legend>Kameraansicht spiegeln</legend>
+        <label><input id="cal-mirror-x" type="checkbox"> Links / rechts</label>
+        <label><input id="cal-mirror-y" type="checkbox"> Oben / unten</label>
+      </fieldset>
+      <h4>Position der Tischkamera</h4>
+      <div class="cal-fields">
+        <label>Kamera X ab Arm (mm)<input id="cal-camera-x" type="number" step="any" placeholder="unbekannt"></label>
+        <label>Kamera Y ab Arm (mm)<input id="cal-camera-y" type="number" step="any" placeholder="unbekannt"></label>
+        <label>Kamera über Boden (mm)<input id="cal-camera-height" type="number" min="0" step="any" placeholder="unbekannt"></label>
+        <label>Tisch über Boden (mm)<input id="cal-table-height" type="number" min="0" step="any" placeholder="unbekannt"></label>
+      </div>
+      <p class="cal-hint">Höhen über demselben Boden messen. Unbekannte X- oder Y-Koordinaten setzt das Modell vorläufig auf die Tischmitte.</p>
+    </article>
+    <article>
+      <h3>Greifer feinjustieren</h3>
+      <div class="cal-fields">
+        <label>Vom Arm weg (mm)<input id="cal-dx" type="number" step="any"></label>
+        <label>Nach links (mm)<input id="cal-dy" type="number" step="any"></label>
+        <label>Seitlich zur Armrichtung (mm)<input id="cal-side" type="number" step="any"></label>
+        <label>Greifhöhe über Tisch (mm)<input id="cal-grab" type="number" step="any"></label>
+      </div>
+      <p class="cal-hint">Der seitliche Versatz folgt der Armrichtung. Die Vorschau zeigt das korrigierte Greifziel für den Prüfpunkt.</p>
+      <label>Prüfpunkt über Tisch (mm)<input id="cal-probe-height" type="number" step="any" min="0" value="0"></label>
+      <output id="cal-probe-readout">Prüfpunkt und Greifziel erscheinen nach dem Einmessen.</output>
+    </article>
+    <article id="greiftest">
+      <h3>Greiftest</h3>
+      {{GREIFTEST}}
+    </article>
+  </div>
+  </div>
+  <a href="#cal-live" class="cal-return">Zur Liveansicht</a>
+</section>
+<script src="/calibration.js" defer></script>

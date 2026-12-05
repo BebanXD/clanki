@@ -1,0 +1,114 @@
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import build_opener, ProxyHandler, Request
+
+import cv2
+import numpy as np
+
+import calibration_web as cal
+import real_robot
+import roarm
+import vision
+
+
+class TableCameraFixture:
+    """Lokaler Webtest mit synthetischem Kamerabild und ohne Gerätetreiber."""
+
+    def __init__(self):
+        self.frame = np.zeros((480, 640, 3), np.uint8)
+        self.corners = [[510, 85], [145, 75], [65, 390], [565, 395]]
+        cv2.fillConvexPoly(self.frame, np.int32(self.corners), (149, 156, 162))
+        for corner in self.corners:
+            cv2.drawMarker(self.frame, corner, (30, 30, 30))
+        self.robot = real_robot.RealRobot.__new__(real_robot.RealRobot)
+        r = self.robot
+        v = vision.Vision.__new__(vision.Vision)
+        v.reload_calib()
+        r._table_lock, r._detect_lock, r._arm_lock = (threading.Lock() for _ in range(3))
+        r._table_raw = lambda: self.frame.copy()
+        r._table = (v, lambda: v.rectify_table(r._table_raw()))
+        r._busy_until, r.arm, r.holding, r.arm_dev = 0, "home", None, None
+        r.table_watchers, r.table_dets, r.table_frame, r._tools_cache = 0, [], None, None
+
+
+class CalibrationWebTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "calib.json"
+        self.enterContext(patch.object(vision, "CALIB", str(self.path)))
+        self.enterContext(patch.object(real_robot, "PICK_OFFSET", [0., 0.]))
+        self.enterContext(patch.object(real_robot, "GRIP_SIDE", [10.]))
+        for key in ("GRAB_TABLE", "Z_GRAB", "Z_ABOVE", "Z_FLOOR"):
+            self.enterContext(patch.object(roarm, key, getattr(roarm, key)))
+        self.fixture = TableCameraFixture()
+        self.robot = self.fixture.robot
+        server = real_robot.serve(self.robot, 0, host="::1")
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.base = f"http://[::1]:{server.server_port}"
+        self.opener = build_opener(ProxyHandler({}))
+
+    def request(self, path, body=None):
+        data = None if body is None else json.dumps(body).encode()
+        request = Request(self.base + path, data=data, headers={"Content-Type": "application/json"})
+        return self.opener.open(request, timeout=5)
+
+    def api(self, path, body=None):
+        with self.request(path, body) as response:
+            return json.load(response)
+
+    def test_preview_save_reload_in_live_pipeline(self):
+        with self.request("/armtest") as page:
+            self.assertIn(b"cal-camera", page.read())
+        with self.request("/armcal/raw.jpg") as response:
+            raw = cv2.imdecode(np.frombuffer(response.read(), np.uint8), cv2.IMREAD_COLOR)
+            self.assertEqual(raw.shape, self.fixture.frame.shape)
+        before = self.api("/armcal/state")
+        draft = before["draft"]
+        draft.update(raw_pixels=self.fixture.corners, curvature=0.16, mirror_x=True,
+                     camera_height_m=1., table_height_m=.45, pick_offset_mm=[5., -4.])
+        body = {"draft": draft, "revision": before["revision"], "probe_pixel": [300, 240], "probe_height_mm": 35}
+        preview = self.api("/armcal/preview", body)
+        self.assertEqual(len(preview["outline"]), 4)
+        np.testing.assert_allclose(preview["outline"][0][0], self.fixture.corners[0], atol=.01)
+        self.assertGreater(len(preview["grid"]), 4)
+        self.assertEqual(preview["probe"]["grip_projected_height_mm"], draft["grab_table_mm"])
+        self.assertFalse(self.path.exists())
+        self.robot._tools_cache = (123, {"wrench": (.22, .1)})
+        after = self.api("/armcal/save", body)
+        self.assertEqual(after, self.api("/armcal/state"))
+        self.assertIsNone(self.robot._tools_cache)
+        self.assertEqual(real_robot.PICK_OFFSET, [5, -4])
+        v, grab = self.robot.table_source()
+        self.assertFalse(np.array_equal(grab(), self.fixture.frame))
+        xy = v.table_calibration.raw_to_arm(body["probe_pixel"], .035) * 1000
+        np.testing.assert_allclose(xy, preview["probe"]["xy_mm"])
+        with self.assertRaises(HTTPError) as err:
+            self.api("/armcal/save", body)
+        self.assertEqual(err.exception.code, 409)
+
+    def test_invalid_optics_or_partial_legacy_offset_does_not_change_live_calibration(self):
+        before = self.api("/armcal/state")
+        before["draft"].update(raw_pixels=self.fixture.corners, curvature=3.)
+        with self.assertRaises(HTTPError) as err:
+            self.api("/armcal/save", before)
+        self.assertEqual(err.exception.code, 400)
+        self.assertFalse(self.path.exists())
+        with self.request("/armtest/offset?dx=7&dy=8&dz=omitted") as response:
+            self.assertEqual(response.status, 200)
+        self.assertFalse(self.path.exists())
+        self.assertEqual(real_robot.PICK_OFFSET, [0., 0.])
+        self.robot.holding = "ratchet"
+        with self.assertRaises(HTTPError) as err:
+            self.api("/armcal/control", {"action": "loose"})
+        self.assertEqual(err.exception.code, 409)
+
+
+if __name__ == "__main__":
+    unittest.main()

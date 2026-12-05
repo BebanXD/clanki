@@ -1,0 +1,131 @@
+"""Daten für das Einmessmenü. Längen im Arm-System, Bedienwerte am Greifer in mm."""
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import tempfile
+import threading
+
+import numpy as np
+
+from table_calibration import TableCalibration, draft_from_record, record_from_draft
+
+
+LOCK = threading.RLock()
+
+
+class CalibrationConflict(ValueError):
+    """Der Entwurf passt nicht mehr zur gespeicherten Einmessung."""
+
+
+def read_record(path):
+    try:
+        content = Path(path).read_bytes()
+    except FileNotFoundError:
+        content = b""
+    return json.loads(content) if content else {}, hashlib.sha256(content).hexdigest()
+
+
+def write_record(path, record):
+    # Die laufende Erkennung und andere Browser sollen nur vollständige Profile sehen.
+    path = Path(path)
+    temp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    try:
+        with temp as f:
+            json.dump(record, f, ensure_ascii=False, indent=2, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+
+
+def state(record, revision, size, mechanics):
+    draft = draft_from_record(record, size)
+    draft.update({key: record.get(key, default) for key, default in mechanics.items()})
+    return {"draft": draft, "revision": revision, "calibrated": record.get("H") is not None}
+
+
+def finite(value):
+    if isinstance(value, bool):
+        raise ValueError("Bitte einen endlichen Zahlenwert eingeben.")
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError) as err:
+        raise ValueError("Bitte einen endlichen Zahlenwert eingeben.") from err
+    if not math.isfinite(number):
+        raise ValueError("Bitte einen endlichen Zahlenwert eingeben.")
+    return number
+
+
+def build_record(old, draft, size):
+    if not isinstance(draft, dict):
+        raise ValueError("Kalibrierentwurf fehlt.")
+    offset = draft.get("pick_offset_mm")
+    if not isinstance(offset, list) or len(offset) != 2:
+        raise ValueError("Greifversatz X und Y in mm eingeben.")
+    new = record_from_draft(old, draft, size)
+    new.update(pick_offset_mm=[finite(v) for v in offset], grip_side_mm=finite(draft.get("grip_side_mm")),
+               grab_table_mm=finite(draft.get("grab_table_mm")))
+    return new
+
+
+def grip_target(xy, offset, side):
+    theta = math.atan2(xy[1], xy[0])
+    return [xy[0] + offset[0] - side * math.sin(theta), xy[1] + offset[1] + side * math.cos(theta)]
+
+
+def preview(record, draft, size, payload, arm_pos=None):
+    """Gitter und Greifziel aus demselben Kameramodell wie die Werkzeugerkennung."""
+    model = TableCalibration.from_record(record)
+    references = draft_from_record(record, size) if draft.get("reference_source") == "auto" else draft
+    corners = np.asarray([p[:2] for p in references["arm_mm"]], dtype=float)
+    lo, hi = corners.min(axis=0), corners.max(axis=0)
+    grid = []
+    for dim, axis in enumerate("xy"):
+        # Etwa sechs Linien je Richtung; an glatten metrischen Koordinaten verankern.
+        span = max(hi[dim] - lo[dim], 1)
+        unit = 10 ** math.floor(math.log10(span / 5))
+        step = next(s * unit for s in (1, 2, 5, 10) if s * unit >= span / 5)
+        for value in np.arange(math.ceil(lo[dim] / step) * step, hi[dim] + 1e-8, step):
+            line = np.linspace(lo, hi, 33)
+            line[:, dim] = value
+            pixels = model.arm_to_raw(line / 1000)
+            grid.append({"axis": axis, "value_mm": float(value), "xy_mm": line[[0, -1]].tolist(),
+                         "pixels": pixels.tolist()})
+
+    height = finite(payload.get("probe_height_mm", 0))
+    pixel = payload.get("probe_pixel")
+    if pixel is None:
+        xy = corners.mean(axis=0)
+        pixel = model.arm_to_raw(xy / 1000, height / 1000).tolist()
+    else:
+        if not isinstance(pixel, list) or len(pixel) != 2:
+            raise ValueError("Prüfpunkt im Kamerabild anklicken.")
+        pixel = [finite(p) for p in pixel]
+        if any(p < 0 or p >= limit for p, limit in zip(pixel, size)):
+            raise ValueError("Prüfpunkt liegt außerhalb des Kamerabildes.")
+        xy = model.raw_to_arm(pixel, height / 1000) * 1000
+    grip = grip_target(xy, record["pick_offset_mm"], record["grip_side_mm"])
+    outline = [model.arm_to_raw(np.linspace(a, b, 33) / 1000).tolist()
+               for a, b in zip(corners, np.roll(corners, -1, axis=0))]
+    from roarm import TABLE_CLEAR
+    grip_height = max(TABLE_CLEAR, record["grab_table_mm"])
+    project_at = grip_height if model.camera_height is not None and model.table_height is not None else 0
+    result = {"grid": grid, "outline": outline, "raw_corners": references["raw_pixels"],
+              "arm_corners_mm": references["arm_mm"],
+              "camera_xy_mm": (np.asarray(model.camera_xy_m) * 1000).tolist(),
+              "probe": {"pixel": pixel, "xy_mm": xy.tolist(), "height_mm": height, "grip_mm": grip,
+                        "grip_height_mm": grip_height, "grip_projected_height_mm": project_at,
+                        "grip_pixel": model.arm_to_raw(np.asarray(grip) / 1000, project_at / 1000).tolist()},
+              "arm": None}
+    if arm_pos is not None and record.get("z_table_mm") is not None:
+        height_arm = arm_pos[2] - record["z_table_mm"]
+        try:
+            pix = model.arm_to_raw(np.asarray(arm_pos[:2]) / 1000, height_arm / 1000)
+        except ValueError:
+            pass  # Ohne beide Höhen bleibt der Kameravergleich auf die Tischfläche beschränkt.
+        else:
+            result["arm"] = {"xy_mm": list(arm_pos[:2]), "height_mm": height_arm, "pixel": pix.tolist()}
+    return result

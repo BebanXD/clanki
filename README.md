@@ -82,14 +82,25 @@ uv run vision.py --cam 2             # andere Kamera
 uv run vision.py --cam pi0           # Pi-Kameramodul (pi0/pi1)
 uv run vision.py --cam 'udp://0.0.0.0:5000?overrun_nonfatal=1&fifo_size=500000'   # Stream von woanders
 uv run vision.py --image foto.jpg
-uv run vision.py calib               # 4 Marken auf dem Tisch anklicken -> calib.json
+uv run vision.py calib               # 4 Marken aus Armsicht anklicken -> calib.json
 ```
 
 Werkzeuge anlernen: Fotos mit `s` im Live-Fenster machen (Werkzeuge jedes Mal anders hinlegen), dann
 `uv run vision.py teach snaps/*.jpg` und je Werkzeug hineinklicken (`c` = nicht im Bild). Vorlagen landen in
 `models/tool-refs.npz` und werden ergänzt. Voraussetzung: heller, ruhiger Tisch, Werkzeuge berühren sich nicht
 und liegen nicht am Bildrand. Knöpfe oben in `table.py` (`DARK_DIFF`, `SAT_MIN`, `MIN_SIM` …).
-Kalibrierknöpfe Person: `PERSON_CONF`, `CAM_HFOV`, `PERSON_K`; Tisch: `TABLE_MARKS` (Lage der 4 Marken in Arm-Koordinaten, nachmessen!).
+Kalibrierknöpfe Person: `PERSON_CONF`, `CAM_HFOV`, `PERSON_K`.
+
+### Tischkamera und Greifer einmessen
+
+Im Clanki-Webmenü **Einmessen & Feinjustierung** (`/armcal`) liegen Livebild und kartesische Draufsicht nebeneinander. Der Ursprung liegt an der Arm-Basis. **+X** zeigt nach vorn, **+Y** nach links. Alle Maße im Menü sind Millimeter.
+
+1. Vom Arm aus in dieser Reihenfolge messen und im Bild anklicken: **rechts oben → links oben → links unten → rechts unten**. „Oben“ bezeichnet die vom Arm entfernte Tischkante. Die Armkoordinaten pro Ecke lassen sich eintippen oder direkt am geführten Arm übernehmen. Bei umgekehrtem Kamerablick die Ansicht horizontal oder vertikal spiegeln.
+2. Die radiale Krümmung so justieren, dass die Gitterlinien an bekannten geraden Kanten auch *zwischen* den vier Marken stimmen. Mit einem zusätzlichen Prüfpunkt an einer bekannten Stelle die angezeigten X/Y-Werte vergleichen. Vier Eckpunkte allein bestimmen die Linsenkrümmung nicht.
+3. Kamera-X/Y sowie Kamera- und Tischhöhe über demselben Boden eintragen, sobald sie gemessen sind. Leere X/Y-Felder verwenden zunächst die Mitte der eingemessenen Fläche. Die vier Marken reichen für Punkte auf dem Tisch. Für die Projektion oberhalb des Tisches braucht das Modell beide Höhen.
+4. Versatz, Backenseite und Greifhöhe am Prüfpunkt einstellen. **Einmessung speichern** übernimmt das Kameramodell und die Mechanik gemeinsam. Der Greiftest im selben Menü verwendet die gespeicherten Werte und bewegt den Arm erst beim ausdrücklich ausgelösten Test.
+
+Die Kameraansicht zeigt das Rohbild mit dem projizierten Modell. Die Werkzeugerkennung arbeitet mit dem entsprechend entzerrten Bild. Frühere `calib.json`-Dateien bleiben lesbar. In der automatischen Einmessung zeigt der Editor aus der Abbildung errechnete Referenzpunkte, bis vier echte Tischmarken gesetzt werden.
 
 Webcam eines anderen Rechners übers Netz schicken (Empfänger: `--cam 'udp://[::]:5000?overrun_nonfatal=1&fifo_size=500000'`):
 

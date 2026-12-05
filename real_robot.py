@@ -290,11 +290,13 @@ class RealRobot:
                 except Exception as e:
                     log(f"Neuverbindung gescheitert: {e}")
                 continue
-            self.front_view = (frame, dets, v)  # nur für die Live-Anzeige
-            # Hauptperson = die nächste: Abstand je erkannter Person per LiDAR in ihrer Richtung
+            # Hauptperson = die nächste: Abstand je erkannter Person per LiDAR in ihrer Richtung. Danach zählt nur
+            # noch sie - alle anderen fliegen raus (keine Hand-, Karten- oder Anzeige-Arbeit für sie)
             scan = self.scan()
             chosen = vision.choose_person(dets, frame.shape, lambda q: fuse(
                 q[0] + math.radians(FRONT_OFFSET), q[1], scan, cut=q[2]))
+            dets = [d for d in dets if d["name"] != "person" or (chosen and d is chosen[0])]
+            self.front_view = (frame, dets, v)  # nur für die Live-Anzeige
             if chosen:
                 self._person, self._person_stamp = chosen[1], time.monotonic()
                 self.front_person = chosen[0]  # für die Anzeige

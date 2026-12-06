@@ -14,8 +14,9 @@ import time
 from typing import TYPE_CHECKING, NamedTuple
 
 from alignment import ToolPose
+from audio_volume import OutputVolume
 from process_monitor import ProcessMonitor
-from web_controls import SYSTEM_BODY, VISION_CONTROLS
+from web_controls import SYSTEM_BODY, VISION_CONTROLS, VOLUME_CONTROL, VOLUME_CSS, VOLUME_SCRIPT
 from robot import DETECTION_FPS_DEFAULT, FIST_OFFER_RANGE_MM, TOOLS, valid_scan
 
 if TYPE_CHECKING:
@@ -1484,7 +1485,7 @@ def html(title, body, here=""):
     nav = "".join(f'<li><a href="{u}"{" aria-current=page" if u == here else ""}>{t}</a></li>' for u, t in links)
     return f"""<!doctype html><html lang=de data-theme=dark><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>{title} · Clanki</title>
-<link rel=stylesheet href="/pico.css?v=2"><style>{CSS}</style>
+<link rel=stylesheet href="/pico.css?v=2"><style>{CSS}{VOLUME_CSS}</style>
 <nav class=container-fluid aria-label="Clanki-Navigation">
 <ul><li class=clanki-brand><strong>Clanki</strong>
 <span id=clanki-status class=clanki-status role=status aria-atomic=true data-connection=pending>Verbinde …</span>
@@ -1494,10 +1495,10 @@ def html(title, body, here=""):
 <strong>Raspberry Pi · CPU-Temperatur</strong><br>
 <span id=pi-temperature-detail>Keine aktuelle Messung</span><br>
 Drosselung ab 80 °C · Standardlimit 85 °C
-</span></span></li></ul><ul>{nav}
+</span></span></li><li>{VOLUME_CONTROL}</li></ul><ul>{nav}
 <li><button class=stop onclick="fetch('/stop',{{method:'POST'}}).then(r=>r.text()).then(t=>this.textContent=t)"
 >Stopp</button></li></ul></nav>
-<main class=container-fluid>{body}</main>{STATUS_SCRIPT}"""
+<main class=container-fluid>{body}</main>{STATUS_SCRIPT}{VOLUME_SCRIPT}"""
 
 
 def note(text, warn=False):
@@ -2061,6 +2062,7 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
     if hasattr(robot, "vision_brain"):
         robot.vision_brain = brain
     monitor = ProcessMonitor()
+    output_volume = OutputVolume()
     streams = {path: JpegStream(view, robot) for path, view in
                (("/front", compose), ("/table", compose_table), ("/map", compose_map))}
 
@@ -2090,6 +2092,26 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
             if not isinstance(payload, dict):
                 raise ValueError("Ein JSON-Objekt wird erwartet.")
             return payload
+
+        def _volume(self, post=False):
+            if post and self.headers.get_content_type() != "application/json":
+                self._json({"error": "Die Lautstärke als JSON senden."}, 415)
+                return
+            try:
+                if post:
+                    payload = self._json_object(64)
+                    percent = payload.get("percent")
+                    if set(payload) != {"percent"} or type(percent) is not int or not 0 <= percent <= 100:
+                        raise ValueError("Die Lautstärke muss eine ganze Zahl zwischen 0 und 100 sein.")
+                    result = output_volume.set_percent(percent)
+                else:
+                    result = output_volume.snapshot()
+            except ValueError as exc:
+                self._json({"error": str(exc)}, 400)
+            except RuntimeError as exc:
+                self._json({"error": str(exc)}, 503)
+            else:
+                self._json(result)
 
         def _arm_light(self, post=False):
             try:
@@ -2132,6 +2154,9 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
         def do_GET(self):
             from urllib.parse import parse_qs, urlparse
             url = urlparse(self.path)
+            if url.path == "/volume":
+                self._volume()
+                return
             if url.path == "/status":
                 self._json({"text": status_text(robot, brain), "cpu_celsius": pi_temperature()})
                 return
@@ -2297,6 +2322,9 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
         def do_POST(self):
             from urllib.parse import parse_qs, urlparse
             url = urlparse(self.path)
+            if url.path == "/volume":
+                self._volume(post=True)
+                return
             if url.path == "/arm/light":
                 self._arm_light(post=True)
                 return

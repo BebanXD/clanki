@@ -76,7 +76,7 @@ class DrivePageControls(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if tag == "input" and attrs.get("type") == "range":
+        if tag == "input" and attrs.get("type") == "range" and "data-setting" in attrs:
             self.sliders[attrs["id"]] = tuple(float(attrs[a]) for a in ("min", "max", "value"))
             self.steps[attrs["id"]] = float(attrs["step"])
         if tag == "select":

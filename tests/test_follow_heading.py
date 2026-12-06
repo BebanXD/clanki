@@ -47,16 +47,21 @@ class FollowHeadingTest(unittest.TestCase):
         self.assertGreater(self.robot.w * heading, 0)
 
     def test_adjacent_hardware_echo_blocks_the_straight_corridor(self):
-        # Das Echo liegt rechts neben der Mittellinie, aber noch innerhalb der Roboterbreite.
-        self.returns.append((15, 12.5, 1000))
         self.slam.plan(self.robot.person_pos)
-        self.brain.tick(.05)
-        self.assertGreater(self.robot.w, 0)
+        # Jedes Echo liegt neben der Mittellinie, aber noch innerhalb der Roboterbreite.
+        for angle, away in ((12.5, 1), (347.5, -1)):
+            with self.subTest(angle=angle):
+                self.returns.append((15, angle, 1000))
+                self.brain.tick(.05)
+                self.assertGreater(self.robot.w * away, 0)
+                self.returns.pop()
 
     def test_head_outside_center_keeps_steering(self):
-        # Körperbox gerade voraus, während der Kopf klar links der Bildmitte steht.
-        self.robot.follow_image_offset = lambda: .30
-        self.slam.plan(self.robot.person_pos)
-        self.brain.tick(.05)
-        self.assertGreater(self.robot.v, 0)
-        self.assertGreater(self.robot.w, 0)
+        for side in (-1, 1):
+            with self.subTest(side=side):
+                # Kopf außerhalb der Bildmitte und nur ein kleiner Kurswechsel geplant.
+                self.robot.follow_image_offset = lambda: .30 * side
+                self.slam.route = [(self.robot.x + .75, self.robot.y + .05 * side)]
+                self.brain.tick(.05)
+                self.assertGreater(self.robot.v, 0)
+                self.assertGreater(self.robot.w * side, 0)

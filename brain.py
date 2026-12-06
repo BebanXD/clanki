@@ -161,12 +161,12 @@ class Brain(DirectCommands):
             return self._mechanism_face
         if self.state == "FIND_PERSON" or (self.state in ("DRIVE", "FOLLOW") and self.search_rate):
             return "searching"
-        if self.state == "FOLLOW":
-            return self._drive_face(*self.cmd) or "idle"
-        if self.state == "DRIVE":
-            if self.stuck > STUCK_AFTER or self.timer > FACE_LOST_AFTER:
+        if self.state in ("DRIVE", "FOLLOW"):
+            if self.state == "DRIVE" and (self.stuck > STUCK_AFTER or self.timer > FACE_LOST_AFTER):
                 return "worried"
-            return self._drive_face(*self.cmd) or "stopped"
+            if reaction == "happy":
+                return reaction
+            return self._drive_face(*self.cmd) or ("idle" if self.state == "FOLLOW" else "stopped")
         if reaction:
             return reaction
         if speaking:
@@ -194,7 +194,7 @@ class Brain(DirectCommands):
         return self._drive_face(getattr(self.robot, "v", 0), getattr(self.robot, "w", 0))
 
     def _say(self, key, **kw):
-        if face := FACE_STATUS.get(key):
+        if (face := FACE_STATUS.get(key)) and (key != "here" or self.face != "happy"):
             self._react(face)
         self.say(random.choice(LINES[key]).format(**kw))
 
@@ -316,9 +316,7 @@ class Brain(DirectCommands):
         if enabled:
             self._react("light_on")
         else:
-            with self._face_lock:
-                if self._reaction == "light_on":
-                    self._reaction_until = 0.0
+            self._clear_reaction("light_on")
         return "Einschaltbefehl für die Armlampe gesendet." if enabled else "Ausschaltbefehl für die Armlampe gesendet."
 
     set_arm_light = set_light
@@ -489,6 +487,11 @@ class Brain(DirectCommands):
             self._awake_at = self._clock()
             self._reaction_until = self._awake_at + FACE_REACTION_TIMES[face]
 
+    def _clear_reaction(self, face):
+        with self._face_lock:
+            if self._reaction == face:
+                self._reaction_until = 0.0
+
     def _keep_awake(self):
         with self._face_lock:
             self._awake_at = self._clock()
@@ -654,6 +657,7 @@ class Brain(DirectCommands):
         return recipient is not None and 0 < recipient[1] <= ARRIVE_AT and valid_scan(self.robot.scan())
 
     def _start_navigation(self, goal):
+        self._clear_reaction("happy")
         with self._control_lock:
             self._drive(0, 0)
             target = self._follow_settings["target"]
@@ -661,6 +665,7 @@ class Brain(DirectCommands):
             self._active_revision = self._target_revision
             self.goal = goal
         self.recentering = self.search_complete = False
+        self._searched_for_person = False
         self.last_offset, self.search_direction = None, 1.0  # ohne erste Sichtung links suchen
         self.search_rate = self.search_swept = 0.0
         self.release_to_recipient = False
@@ -669,13 +674,18 @@ class Brain(DirectCommands):
 
     def _search(self, settings):
         r = self.robot
+        if self.timer > FACE_LOST_AFTER:
+            self._clear_reaction("happy")
+        search_ready = self.timer >= CAP_SEARCH_DELAY and r.follow_search_ready()
+        if search_ready:
+            self._searched_for_person = True
         remaining = math.radians(settings["search_angle"]) - self.search_swept
         if self.timer >= CAP_SEARCH_DELAY and remaining <= SEARCH_ANGLE_TOL:
             self.search_complete = True
         if self.goal != "follow" and (r.follow_ambiguous() or self.search_complete or self.timer >= SEARCH_TIMEOUT):
             self._to("IDLE")
             self._say("lost")
-        elif self.search_complete or self.timer < CAP_SEARCH_DELAY or not r.follow_search_ready():
+        elif self.search_complete or not search_ready:
             self._drive(0, 0)
         else:
             rate = min(CAP_SEARCH_W * settings["speed"] / FOLLOW_SPEED, remaining / SEARCH_COMMAND_HORIZON)
@@ -706,6 +716,9 @@ class Brain(DirectCommands):
             return
         if self.state == "FIND_PERSON":
             self._to("DRIVE")
+        if self._searched_for_person:
+            self._searched_for_person = False
+            self._react("happy")
         self.timer = self.search_swept = 0.0
         self.search_complete = False
         self._remember_follow_side(offset)

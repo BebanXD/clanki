@@ -143,13 +143,13 @@ class BrainFaceTests(unittest.TestCase):
         self.assertEqual(self.brain.face, "idle")
 
         self.robot.person_pos = [30.0, 30.0]
-        self.brain.come()
+        self.brain.bring("pliers")  # ohne Empfänger endet die strikte Übergabesuche
         self.assertIn("disappointed", self.advance(20, until="disappointed"))
         self.advance(5)
         self.assertEqual(self.brain.face, "idle")
 
         self.robot.th = 0.0
-        self.robot.person_pos = [self.robot.x + 0.65, self.robot.y]
+        self.robot.person_pos = [self.robot.x + 1.5, self.robot.y]
         self.brain.come()
         self.assertIn("excited", self.advance(1, until="excited"))
         self.advance(5)

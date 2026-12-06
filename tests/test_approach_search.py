@@ -1,8 +1,8 @@
 import math
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from brain import Brain
+from brain import Brain, LINES
 from robot import FakeRobot
 
 
@@ -87,6 +87,142 @@ class ApproachSearchTest(unittest.TestCase):
         self.assertEqual(self.brain.cmd, (0, 0))
         self.tick(8)
         self.assertEqual(self.brain.state, "IDLE")
+
+    def test_slow_come_reaches_a_narrow_stop_zone(self):
+        self.brain.set_follow_settings(speed=.05, stop_distance=1.5, distance_tolerance=.05)
+        self.person_at(0, 2.7)
+        said = []
+        self.brain.say = said.append
+        self.start("come")
+        for _ in range(1200):
+            self.tick()
+            if self.brain.state == "IDLE":
+                break
+        self.assertEqual(self.brain.state, "IDLE")
+        self.assertTrue(any(line in LINES["here"] for line in said))
+        self.assertTrue(1.45 <= self.robot.person()[1] <= 1.55)
+
+    def test_initial_come_waits_after_one_sweep_and_can_acquire_much_later(self):
+        self.robot.person_pos = [20, 20]
+        self.start("come")
+        for _ in range(400):
+            self.tick(.1)
+            self.assertEqual(self.robot.v, 0)
+        self.assertEqual(self.brain.state, "FIND_PERSON")
+        self.assertEqual(self.brain.cmd, (0, 0))
+        x, y, yaw = self.robot.pose()
+        self.assertEqual((x, y), (3.0, 3.0))
+        self.assertAlmostEqual(math.degrees(yaw), 20.0, delta=.25)
+        self.tick(10)
+        self.assertEqual(self.robot.pose(), (x, y, yaw))
+        self.person_at(0, 2.8)
+        self.tick()
+        self.assertEqual(self.brain.state, "DRIVE")
+        self.assertGreater(self.robot.v, 0)
+        self.assertAlmostEqual(math.dist(self.brain.come_point, self.robot.person_pos), 0)
+
+    def test_initial_come_waits_for_a_fresh_unambiguous_camera_frame(self):
+        self.robot.person_pos = [20, 20]
+        self.start("come")
+        with patch.object(self.robot, "follow_search_ready", return_value=False):
+            self.tick(20)  # Kamera veraltet oder nicht verfügbar: kein Suchlauf
+            self.assertEqual(self.brain.cmd, (0, 0))
+            self.assertEqual(self.brain.state, "FIND_PERSON")
+        with patch.object(self.robot, "follow_ambiguous", return_value=True), \
+                patch.object(self.robot, "set_follow_appearance", wraps=self.robot.set_follow_appearance) as selector:
+            self.tick()
+            self.assertEqual(self.brain.cmd, (0, 0))
+            self.assertEqual(self.brain.state, "FIND_PERSON")
+            selector.assert_called_once_with("person", lock_target=True)
+        self.tick()
+        self.assertEqual(self.robot.v, 0)
+        self.assertGreater(self.robot.w, 0)  # erste bestätigte Leersichtung erst nach 20 s
+        self.person_at(0, 2.6)
+        self.tick()
+        self.assertGreater(self.robot.v, 0)
+        # Ab Zielbindung wird derselbe mehrdeutige Befund zum Abbruch.
+        self.robot.person_pos = [20, 20]
+        with patch.object(self.robot, "follow_ambiguous", return_value=True):
+            self.tick()
+        self.assertEqual(self.brain.state, "IDLE")
+        self.assertEqual(self.brain.cmd, (0, 0))
+
+    def test_come_after_first_lock_aborts_when_the_search_expires(self):
+        said = []
+        self.brain.say = said.append
+        self.check_exit("come", -12)
+        for _ in range(160):
+            self.tick(.1)
+        self.assertEqual(self.brain.state, "IDLE")
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.assertTrue(any(line in LINES["lost"] for line in said))
+        self.assertFalse(any(line in LINES["here"] for line in said))
+
+    def test_initial_bring_search_still_aborts_without_a_recipient(self):
+        self.robot.person_pos = [20, 20]
+        self.start("bring")
+        for _ in range(200):
+            self.tick(.1)
+        self.assertEqual(self.brain.state, "IDLE")
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.assertIn("pliers", self.robot.on_table)
+
+    def test_intermediate_stops_and_reaching_the_waypoint_do_not_announce_arrival(self):
+        said = []
+        self.brain.say = said.append
+        self.person_at(0, 2.8)
+        destination = tuple(self.robot.person_pos)
+        self.start("come")
+        self.assertGreater(self.robot.v, 0)
+        # Die Person ist noch weit weg, der Weg aber bereits versperrt.
+        self.person_at(0, 2.4)
+        normal_scan = self.robot.scan()
+        with patch.object(self.robot, "scan", return_value=[(a, .30) for a, _ in normal_scan]):
+            self.tick()
+            self.assertEqual(self.brain.cmd, (0, 0))
+            self.assertEqual(self.brain.state, "DRIVE")
+        self.robot.person_pos = [20, 20]
+        self.tick()
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.assertEqual(self.brain.state, "DRIVE")
+        self.assertEqual(self.brain.come_point, destination)
+        self.assertFalse(any(line in LINES["here"] for line in said))
+        # Am gespeicherten Punkt steht die Zielperson inzwischen weiter weg.
+        self.robot.x, self.robot.y = destination
+        self.person_at(0, 2.4)
+        self.tick()
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.assertEqual(self.brain.state, "DRIVE")
+        self.assertFalse(any(line in LINES["here"] for line in said))
+        # Erst den Kopf zentrieren, wenn die Person seitlich ins Abstandsband tritt.
+        self.person_at(25, 1.5)
+        self.tick()
+        self.assertEqual(self.brain.state, "DRIVE")
+        self.assertEqual(self.robot.v, 0)
+        self.assertGreater(self.robot.w, 0)
+        self.person_at(0, 1.5)
+        self.brain.tick(.05)
+        self.assertEqual(self.brain.state, "IDLE")
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.person_at(0, 3.0)
+        self.tick(1)
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.assertEqual(sum(line in LINES["here"] for line in said), 1)
+        self.start("come")
+        self.assertGreater(self.robot.v, 0)  # neuer Auftrag erfasst einen neuen Punkt
+
+    def test_come_finishes_early_when_the_person_steps_into_the_centered_band(self):
+        said = []
+        self.brain.say = said.append
+        self.person_at(0, 3.0)
+        self.start("come")
+        self.assertGreater(self.robot.v, 0)
+        self.assertAlmostEqual(math.dist(self.brain.come_point, self.robot.pose()[:2]), 3)
+        self.person_at(0, 1.5)
+        self.brain.tick(.05)  # die Basis selbst ist noch nicht gefahren
+        self.assertEqual(self.brain.state, "IDLE")
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.assertEqual(sum(line in LINES["here"] for line in said), 1)
 
     def test_substitute_near_gripper_cannot_take_tool(self):
         self.check_exit("bring", 12)

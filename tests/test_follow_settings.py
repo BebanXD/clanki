@@ -6,7 +6,8 @@ from robot import FakeRobot
 
 
 MODES = ("white_cap", "person", "red_hair")
-DEFAULTS = {"speed": 0.15, "detection_fps": 3, "search_angle": 180, "stop_distance": 1.5, "target": "white_cap"}
+DEFAULTS = {"speed": 0.15, "detection_fps": 3, "search_angle": 180, "stop_distance": 1.5,
+            "distance_tolerance": .20, "center_tolerance": 20, "target": "white_cap"}
 
 
 class FollowSettingsTest(unittest.TestCase):
@@ -29,8 +30,10 @@ class FollowSettingsTest(unittest.TestCase):
         snapshot = brain.follow_settings
         snapshot["speed"] = 99
         self.assertEqual(brain.follow_settings, DEFAULTS)
-        for values in ({"speed": .05, "detection_fps": 2, "search_angle": 0, "stop_distance": .6, "target": "person"},
-                       {"speed": .30, "detection_fps": 8, "search_angle": 180, "stop_distance": 3.0, "target": "red_hair"}):
+        for values in ({"speed": .05, "detection_fps": 2, "search_angle": 0, "stop_distance": .6,
+                        "distance_tolerance": .05, "center_tolerance": 5, "target": "person"},
+                       {"speed": .30, "detection_fps": 8, "search_angle": 180, "stop_distance": 3.0,
+                        "distance_tolerance": .50, "center_tolerance": 60, "target": "red_hair"}):
             saved = brain.set_follow_settings(**values)
             self.assertEqual(saved, values)
             saved["stop_distance"] = -1
@@ -43,6 +46,8 @@ class FollowSettingsTest(unittest.TestCase):
                                       ("detection_fps", (1, 9, 3.5, True, None, "4", math.inf, math.nan)),
                                       ("search_angle", (-1, 181, math.inf, False)),
                                       ("stop_distance", (.59, 3.01, None)),
+                                      ("distance_tolerance", (.049, .501, False, None, "0.2", math.nan)),
+                                      ("center_tolerance", (0, 65, 20.5, True, None, "20", math.nan)),
                                       ("target", ("green_cap", None, True)),
                                       ("unknown", (1,))):
             for value in invalid_values:
@@ -121,14 +126,15 @@ class FollowSettingsTest(unittest.TestCase):
                 for stop in (.6, 1.5, 3.0):
                     brain.set_follow_settings(stop_distance=stop)
                     speeds = []
-                    for gap in (1.0, .35, .15, .05, 0, -.10):
+                    for gap in (1.0, .45, .25, .20, 0, -.20, -.25, -.45):
                         robot.follow_person = lambda distance=stop + gap: (0, distance)
                         brain.tick(.05)
                         speeds.append(robot.v)
                     self.assertAlmostEqual(speeds[0], .30)
                     self.assertEqual(speeds, sorted(speeds, reverse=True))
-                    self.assertTrue(any(0 < v < .30 for v in speeds[1:4]), speeds)
-                    self.assertEqual(speeds[-2:], [0, 0])
+                    self.assertTrue(0 < speeds[2] <= speeds[1] < .30, speeds)
+                    self.assertEqual(speeds[3:6], [0, 0, 0])
+                    self.assertLess(speeds[-2], 0)
 
     def test_explicit_target_change_rebinds_continuous_follow(self):
         brain, robot = self.start_follow("white_cap")

@@ -56,12 +56,42 @@ class FollowHeadingTest(unittest.TestCase):
                 self.assertGreater(self.robot.w * away, 0)
                 self.returns.pop()
 
-    def test_head_outside_center_keeps_steering(self):
+    def test_head_outside_center_realigns_before_following_the_planned_route(self):
+        self.brain.set_follow_settings(center_tolerance=20)
         for side in (-1, 1):
             with self.subTest(side=side):
-                # Kopf außerhalb der Bildmitte und nur ein kleiner Kurswechsel geplant.
+                # Vor dem Anfahren zählt der Kopf, obwohl die Karte in die Gegenrichtung weist.
                 self.robot.follow_image_offset = lambda: .30 * side
-                self.slam.route = [(self.robot.x + .75, self.robot.y + .05 * side)]
+                self.slam.route = [(self.robot.x + .75, self.robot.y - .05 * side)]
+                self.brain.tick(.05)
+                self.assertEqual(self.robot.v, 0)
+                self.assertGreater(self.robot.w * side, 0)
+                self.robot.follow_image_offset = lambda: .20 * side
                 self.brain.tick(.05)
                 self.assertGreater(self.robot.v, 0)
-                self.assertGreater(self.robot.w * side, 0)
+                self.assertEqual(self.robot.w, 0)
+
+    def test_delayed_camera_settles_inside_narrow_zone_at_high_speed(self):
+        # 3 Bilder/s mit 0,45 s Verarbeitung: die Steuerung erhält mehrere Takte lang dasselbe Bild.
+        angle = math.radians(27)
+        self.robot.person_pos = [self.robot.x + 1.5 * math.cos(angle), self.robot.y + 1.5 * math.sin(angle)]
+        self.brain.set_follow_settings(center_tolerance=5, speed=.30, detection_fps=3)
+        camera_offset = self.robot.follow_image_offset
+        self.brain.tick(0)
+        received = camera_offset()
+        self.robot.follow_image_offset = lambda: received
+        queue = []
+        next_capture = 0
+        for tick in range(400):
+            now = tick * .05
+            if now + 1e-8 >= next_capture:
+                queue.append((tick + 9, camera_offset()))
+                next_capture += 1 / 3
+            if queue and queue[0][0] <= tick:
+                _, received = queue.pop(0)
+            self.brain.tick(.05)
+            self.robot.step(.05)
+            self.assertEqual(self.robot.v, 0)
+            if tick >= 300:
+                self.assertLessEqual(abs(camera_offset()), .05)
+                self.assertEqual(self.robot.w, 0)

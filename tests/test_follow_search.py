@@ -1,7 +1,8 @@
 import math
 import unittest
+from unittest.mock import patch
 
-from brain import Brain, CAP_RECENTERED, CAP_SEARCH_DELAY, CAP_TURN_CLEARANCE
+from brain import Brain, CAP_SEARCH_DELAY, CAP_TURN_CLEARANCE
 from robot import FakeRobot
 
 
@@ -46,23 +47,24 @@ class CapSearchTest(unittest.TestCase):
             if self.robot.v > 0:
                 break
         self.assertEqual((self.robot.x, self.robot.y), (3.0, 3.0))
-        self.assertLessEqual(abs(self.robot.follow_image_offset()), CAP_RECENTERED)
+        self.assertLessEqual(abs(self.robot.follow_image_offset()), self.brain.follow_settings["center_tolerance"] / 100)
         self.assertGreater(self.robot.v, 0)
         self.person_at(-80)
         self.brain.tick(0.1)
         self.assertEqual(self.brain.cmd, (0, 0))  # nach der neuen Sichtung beginnt die Wartezeit erneut
 
-    def test_edge_turn_uses_image_side_and_hysteresis(self):
-        self.person_at(-7)  # Körper im Roboterkoordinatensystem leicht rechts, Kappe am linken Bildrand
+    def test_head_crosses_both_edges_of_the_center_band_without_a_latch(self):
+        self.person_at(-2)  # Körper leicht rechts, für die Drehung zählt die Bildposition des Kopfes.
+        self.brain.set_follow_settings(center_tolerance=20)
         self.brain.follow()
-        for offset, should_turn in ((0.51, True), (0.49, True), (0.26, True), (0.24, False), (0.49, False)):
-            self.robot.follow_image_offset = lambda: offset
-            self.brain.tick(0.05)
-            if should_turn:
-                self.assertEqual(self.robot.v, 0)
-                self.assertGreater(self.robot.w, 0)
-            else:
-                self.assertGreater(self.robot.v, 0)
+        for offset in (-.201, -.20, -.199, 0, .199, .20, .201, .20, .201):
+            with self.subTest(offset=offset), patch.object(self.robot, "follow_image_offset", return_value=offset):
+                self.brain.tick(.05)
+                if abs(offset) > .20:
+                    self.assertEqual(self.robot.v, 0)
+                    self.assertGreater(self.robot.w * offset, 0)
+                else:
+                    self.assertGreater(self.robot.v, 0)
         self.person_at(80)
         self.brain.tick(CAP_SEARCH_DELAY)
         self.assertEqual(self.robot.v, 0)
@@ -89,35 +91,89 @@ class CapSearchTest(unittest.TestCase):
         self.brain.tick(0.05)
         self.assertEqual(self.brain.cmd, (0, 0))  # mittig am Sollabstand
 
-    def test_entering_the_distance_band_ends_an_edge_turn(self):
-        self.brain.follow()
-        self.person_at(25, distance=2.0)
-        self.brain.tick(.05)
-        self.assertEqual(self.robot.v, 0)
-        self.assertGreater(self.robot.w, 0)
-        self.person_at(25, distance=1.5)
-        self.brain.tick(.05)
-        self.assertEqual(self.brain.cmd, (0, 0))
-        self.person_at(12, distance=2.0)  # außerhalb des Bands und wieder im mittleren Bildbereich
-        self.brain.tick(.05)
-        self.assertGreater(self.robot.v, 0)
+    def test_head_turn_in_the_distance_band_scales_with_offset_for_all_filters(self):
+        self.person_at(0, distance=1.5)
+        self.brain.set_follow_settings(center_tolerance=20)
+        for target in ("white_cap", "person", "red_hair"):
+            self.robot.person_appearance = target
+            self.brain.follow(target)
+            for side in (-1, 1):
+                with self.subTest(target=target, side=side):
+                    rates = []
+                    for magnitude in (.20, .22, .45, .80, .20):
+                        with patch.object(self.robot, "follow_image_offset", return_value=side * magnitude):
+                            self.brain.tick(.05)
+                        self.assertEqual(self.robot.v, 0)
+                        rates.append(side * self.robot.w)
+                    self.assertEqual((rates[0], rates[-1]), (0, 0))
+                    self.assertTrue(0 < rates[1] < rates[2] < rates[3], rates)
 
-    def test_a_person_walking_across_the_band_does_not_move_the_base(self):
-        self.brain.set_follow_settings(speed=0.20, stop_distance=1.1)
+    def test_adjusting_center_tolerance_takes_effect_on_the_next_tick(self):
+        self.person_at(0, distance=1.5)
         self.brain.follow()
-        for degrees in range(-30, 31):
-            self.person_at(degrees, distance=1.1)
-            self.brain.tick(0.05)
-            self.assertIsNotNone(self.robot.follow_person())
-            self.assertEqual(self.brain.cmd, (0, 0))
-            self.robot.step(0.05)
-        self.assertEqual(self.robot.pose(), (3.0, 3.0, 0.0))
-        self.person_at(40, distance=1.1)  # aus dem Bild links, zuletzt im Ruhebereich
+        with patch.object(self.robot, "follow_image_offset", return_value=.25):
+            for tolerance in (20, 25, 30, 20):
+                with self.subTest(tolerance=tolerance):
+                    self.brain.set_follow_settings(center_tolerance=tolerance)
+                    self.brain.tick(.05)
+                    self.assertEqual(self.robot.v, 0)
+                    if tolerance < 25:
+                        self.assertGreater(self.robot.w, 0)
+                    else:
+                        self.assertEqual(self.robot.w, 0)
+
+    def test_follow_turns_to_a_person_at_the_right_distance_then_holds(self):
+        self.brain.set_follow_settings(stop_distance=1.1, center_tolerance=20)
+        self.person_at(25, distance=1.1)
+        self.brain.follow()
+        self.brain.tick(.05)
+        self.assertGreater(self.robot.w, 0)
+        for _ in range(120):
+            self.assertEqual(self.robot.v, 0)
+            self.robot.step(.05)
+            self.brain.tick(.05)
+            if self.robot.w == 0:
+                break
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.assertLessEqual(abs(self.robot.follow_image_offset()), .20)
+        self.assertEqual((self.robot.x, self.robot.y), (3.0, 3.0))
+        self.assertGreater(self.robot.th, 0)
+        self.person_at(24, distance=1.1)
+        self.brain.tick(.05)
+        self.person_at(40, distance=1.1)  # zuletzt am linken Bildrand gesehen
         self.brain.tick(CAP_SEARCH_DELAY - .01)
         self.assertEqual(self.brain.cmd, (0, 0))
         self.brain.tick(.01)
         self.assertEqual(self.robot.v, 0)
         self.assertGreater(self.robot.w, 0)
+
+    def test_in_place_turn_stops_with_unsafe_clearance_stale_or_ambiguous_frames(self):
+        self.person_at(25, distance=1.5)
+        self.brain.follow()
+        self.brain.tick(.05)
+        self.assertGreater(self.robot.w, 0)
+        clear = self.robot.scan()
+        blocked = [(a, CAP_TURN_CLEARANCE if a == clear[0][0] else d) for a, d in clear]
+        with patch.object(self.robot, "scan", return_value=blocked):
+            self.brain.tick(.05)
+            self.assertEqual(self.brain.cmd, (0, 0))
+        for ambiguous in (False, True):
+            with self.subTest(ambiguous=ambiguous):
+                self.brain.tick(.05)
+                self.assertGreater(self.robot.w, 0)
+                # Der Kameraadapter gibt nur bei einer frischen eindeutigen Sichtung ein Ziel aus.
+                with patch.object(self.robot, "follow_person", return_value=None), \
+                        patch.object(self.robot, "follow_image_offset", return_value=None), \
+                        patch.object(self.robot, "follow_ambiguous", return_value=ambiguous), \
+                        patch.object(self.robot, "follow_search_ready", return_value=False):
+                    self.brain.tick(.05)
+                    self.assertEqual(self.brain.cmd, (0, 0))
+                    self.brain.tick(CAP_SEARCH_DELAY)
+                    self.assertEqual(self.brain.cmd, (0, 0))
+        self.brain.tick(.05)
+        self.assertGreater(self.robot.w, 0)
+        self.brain.stop()
+        self.assertEqual(self.brain.cmd, (0, 0))
 
     def test_last_motion_near_center(self):
         self.person_at(3.2)

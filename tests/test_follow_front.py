@@ -64,6 +64,14 @@ class FrontCameraFollowTest(unittest.TestCase):
 
         self.frame[33:55, 236:284] = 220
         self.observe(11)
+        self.assertEqual(self.brain.cmd[0], 0)
+        self.assertLess(self.brain.cmd[1], 0)
+        # Nach der Drehung ist dieselbe Kappe mittig im Bild; jetzt fährt die Basis wieder vor.
+        self.frame[:] = 38
+        self.frame[33:55, 166:214] = 220
+        centered = dict(self.right, box=[130, 30, 250, 190])
+        self.robot._update_front(self.frame, [centered], None, 11)
+        self.brain.tick(.05)
         self.assertGreater(self.brain.cmd[0], 0)
         clock.return_value += PERSON_STALE + 0.1  # Kamera liefert kein neues Bild
         self.brain.tick(0.05)

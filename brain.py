@@ -24,7 +24,7 @@ STOP_AT = 0.4      # harte Stoppzone (m)
 ARRIVE_AT = 0.75   # Abstand zur Person bei Ankunft (m)
 FOLLOW_SPEED = 0.15  # m/s, Startwert des Temporeglers
 FOLLOW_LIMITS = {"speed": (0.05, 0.30), "detection_fps": (2, 8), "search_angle": (0.0, 180.0),
-                 "stop_distance": (0.6, 3.0), "distance_tolerance": (0.05, 0.50)}
+                 "stop_distance": (0.6, 3.0), "distance_tolerance": (0.05, 0.50), "center_tolerance": (5, 60)}
 FOLLOW_BRAKE_RANGE = 0.6  # Kalibrierknopf: ab diesem Abstand vor dem Haltepunkt linear verlangsamen (m)
 REAR_STOP = 0.60  # m vom LiDAR bis zum Mindestabstand hinter der Basis
 REAR_STOP_MARGIN = 0.02  # m vor der hinteren Stoppzone die Räder ganz anhalten
@@ -40,10 +40,8 @@ FOLLOW_NAMES = {"person": "der Person", "red_hair": "der Person mit roten Haaren
                 "white_cap": "der Person mit weißer Kappe"}
 CAP_SEARCH_DELAY = 3.0  # s ohne Sichtung vor der Suchdrehung
 CAP_SEARCH_W = 0.30  # Kalibrierknopf: langsame Suche ohne sichtbares Ziel (rad/s)
-CAP_EDGE_W = 0.80    # Kalibrierknopf: maximale Drehgeschwindigkeit zur noch sichtbaren Kappe am Bildrand (rad/s)
+CENTER_W = 0.50    # rad/s bei vollem Bildversatz und Standardtempo; auch bei verzögerten Bildern ruhig einregeln
 CAP_TURN_CLEARANCE = 0.60  # Kalibrierknopf: Mindestabstand rundum für die Drehung (m)
-CAP_EDGE = 0.50  # Kalibrierknöpfe in halben Bildbreiten: im äußeren Viertel zum Kopf drehen
-CAP_RECENTERED = 0.25  # bis er wieder im mittleren Viertel ist
 CAP_CENTER = 0.12  # nahe der Bildmitte zählt die letzte Bewegung für die Suchrichtung
 CAP_MOTION_MIN = 0.03  # kleinere Änderungen können Kamerazittern sein
 SEARCH_W = 0.6     # Drehgeschwindigkeit beim Suchen (rad/s)
@@ -122,7 +120,7 @@ class Brain(DirectCommands):
         self._control_lock = threading.RLock()
         self._follow_settings = dict(speed=FOLLOW_SPEED, detection_fps=DETECTION_FPS_DEFAULT,
                                      search_angle=180.0, stop_distance=1.5, distance_tolerance=0.20,
-                                     target=DEFAULT_FOLLOW)
+                                     center_tolerance=20, target=DEFAULT_FOLLOW)
         self._target_revision = self._active_revision = 0
         self._stop_pending = None
         self.operator_status = ""
@@ -289,9 +287,10 @@ class Brain(DirectCommands):
             lo, hi = FOLLOW_LIMITS[key]
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not lo <= value <= hi:
                 raise ValueError(f"{key} muss eine Zahl von {lo} bis {hi} sein.")
-            if key == "detection_fps":
+            if key in ("detection_fps", "center_tolerance"):
                 if int(value) != value:
-                    raise ValueError(f"Die Erkennungsrate muss ganzzahlig zwischen {lo} und {hi} sein.")
+                    label = "Die Erkennungsrate" if key == "detection_fps" else "Die Toleranz um die Bildmitte"
+                    raise ValueError(f"{label} muss ganzzahlig zwischen {lo} und {hi} sein.")
                 updates[key] = int(value)
             else:
                 updates[key] = float(value)
@@ -660,7 +659,7 @@ class Brain(DirectCommands):
             self.robot.set_follow_appearance(target, lock_target=goal != "follow")
             self._active_revision = self._target_revision
             self.goal = goal
-        self.recentering = self.search_complete = False
+        self.search_complete = False
         self.last_offset, self.search_direction = None, 1.0  # ohne erste Sichtung links suchen
         self.search_rate = self.search_swept = 0.0
         self.release_to_recipient = False
@@ -672,7 +671,15 @@ class Brain(DirectCommands):
         remaining = math.radians(settings["search_angle"]) - self.search_swept
         if self.timer >= CAP_SEARCH_DELAY and remaining <= SEARCH_ANGLE_TOL:
             self.search_complete = True
-        if self.goal != "follow" and (r.follow_ambiguous() or self.search_complete or self.timer >= SEARCH_TIMEOUT):
+        acquiring = self.goal == "come" and self.come_point is None
+        if acquiring and r.follow_ambiguous():
+            # Vor der ersten eindeutigen Sichtung gibt es noch keine zu schützende Zuordnung.
+            with self._control_lock:
+                self._drive(0, 0)
+                if not self._stop_pending and self._active_revision == self._target_revision:
+                    r.set_follow_appearance(settings["target"], lock_target=True)
+        elif self.goal != "follow" and not acquiring and (
+                r.follow_ambiguous() or self.search_complete or self.timer >= SEARCH_TIMEOUT):
             self._to("IDLE")
             self._say("lost")
         elif self.search_complete or self.timer < CAP_SEARCH_DELAY or not r.follow_search_ready():
@@ -709,43 +716,50 @@ class Brain(DirectCommands):
         self.timer = self.search_swept = 0.0
         self.search_complete = False
         self._remember_follow_side(offset)
-        if self.goal == "follow":
+        if self.goal == "come":
+            x, y, yaw = r.pose()
+            if self.come_point is None:
+                self.come_point = x + dist * math.cos(yaw + bearing), y + dist * math.sin(yaw + bearing)
+
+        centered = abs(offset) <= settings["center_tolerance"] / 100
+        if self.goal in ("follow", "come"):
+            # Beide Aufträge beurteilen den Haltezustand anhand derselben aktuellen Personensichtung.
             standoff, tolerance = settings["stop_distance"], settings["distance_tolerance"]
-            if dist <= standoff + tolerance:
-                self.recentering = False
-                if dist < standoff - tolerance:
-                    self._back_away(standoff - dist, speed)
-                else:
-                    self._drive(0, 0)
+            if dist < standoff - tolerance:
+                self._back_away(standoff - dist, speed)
                 return
-            threshold = CAP_RECENTERED if self.recentering else CAP_EDGE
-            self.recentering = abs(offset) >= threshold
-            if self.recentering:
-                self._follow_turn(CAP_EDGE_W * turn_scale * offset, scan)
+            in_range = dist <= standoff + tolerance
+            if not centered and (in_range or self.goal == "follow"):
+                self._follow_turn(CENTER_W * turn_scale * offset, scan)
                 return
-            approach_speed = speed * min(1.0, (dist - standoff) / FOLLOW_BRAKE_RANGE)
-        else:
-            if self.goal == "come":
-                x, y, yaw = r.pose()
-                if self.come_point is None:
-                    self.come_point = x + dist * math.cos(yaw + bearing), y + dist * math.sin(yaw + bearing)
-                dx, dy = self.come_point[0] - x, self.come_point[1] - y
-                bearing, dist = math.remainder(math.atan2(dy, dx) - yaw, 2 * math.pi), math.hypot(dx, dy)
-            if dist <= ARRIVE_AT:
+            if in_range:
                 self._drive(0, 0)
                 if self.goal == "come":
                     self._to("IDLE")
                     self._say("here")
-                else:
-                    self._to("PICK")
+                return
+            approach_speed = speed * min(1.0, (dist - standoff) / FOLLOW_BRAKE_RANGE)
+            if self.goal == "come":
+                dx, dy = self.come_point[0] - x, self.come_point[1] - y
+                bearing, dist = math.remainder(math.atan2(dy, dx) - yaw, 2 * math.pi), math.hypot(dx, dy)
+                # Auch langsames Bremsen vor einem schmalen Abstandsbereich zählt als Fortschritt.
+                progress = min(PROGRESS, approach_speed * STUCK_AFTER / 2)
+                if self._stuck(dist, dt, progress):
+                    return
+                if dist <= tolerance:  # Am gespeicherten Punkt warten, wenn die Person inzwischen weiter weg steht.
+                    self._drive(0, 0)
+                    return
+        else:
+            if dist <= ARRIVE_AT:
+                self._drive(0, 0)
+                self._to("PICK")
                 return
             if self._stuck(dist, dt):
                 return
             approach_speed = speed
         if hasattr(r, "route"):
             bearing = r.route(bearing, dist)
-        centered = self.goal == "follow" and abs(offset) <= CAP_CENTER
-        v, w = self._steer(bearing, dist, scan, prefer_straight=centered)
+        v, w = self._steer(bearing, dist, scan, prefer_straight=centered and self.goal in ("come", "follow"))
         v = min(v, approach_speed)
         w = max(-FOLLOW_W_MAX, min(FOLLOW_W_MAX, w * turn_scale))
         if v == 0:
@@ -775,8 +789,8 @@ class Brain(DirectCommands):
                     break
         self._drive(-0.5 * speed * max(0.0, min(1.0, room / FOLLOW_BRAKE_RANGE)), 0)
 
-    def _stuck(self, dist, dt):
-        if dist < self.best - PROGRESS:
+    def _stuck(self, dist, dt, progress=PROGRESS):
+        if dist < self.best - progress:
             self.best, self.stuck = dist, 0.0
         else:
             self.stuck += dt

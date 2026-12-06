@@ -1888,24 +1888,28 @@ def drive_page(settings=None):
         ("speed", "Tempo", "m/s", 0.05),
         ("detection_fps", "Erkennungsrate", "Bilder/s", 1),
         ("search_angle", "Maximaler Suchwinkel", "°", 1),
-        ("stop_distance", "Stoppabstand beim Folgen", "m", 0.1),
+        ("stop_distance", "Stoppabstand", "m", 0.1),
         ("distance_tolerance", "Abstandstoleranz ±", "m", 0.05),
+        ("center_tolerance", "Toleranz um die Bildmitte", "% der Bildbreite", 5),
     ):
         low, high = FOLLOW_LIMITS[key]
         value = f"{settings[key]:g}" if settings is not None else ""
         sliders.append(f'<label>{label} <output for="{key}">{value}</output> {unit}'
                        f'<input id="{key}" data-setting type="range" min="{low:g}" max="{high:g}" '
                        f'step="{step}" value="{value}"></label>')
+        if key == "distance_tolerance":
+            sliders.append('<small class=hint><output id="still-range" for="stop_distance distance_tolerance"></output></small>')
     return html("Fahren", f"""<hgroup><h2>Fahren</h2><p>Pfeil gedrückt halten (Maus, Finger oder Pfeiltasten),
 loslassen hält an. Ein Fahrbefehl bricht einen laufenden Auftrag ab.</p></hgroup>
-<div class=cams><article><img src="/front" alt="Vorderkamera"></article>
+<div class=cams><article><div class=drive-front><img src="/front" alt="Vorderkamera">
+<span id="center-guides" aria-hidden="true"></span></div></article>
 <article class=pad><div class=pad3>
 <span></span><button data-v=1 data-w=0 aria-label="vorwärts">▲</button><span></span>
 <button data-v=0 data-w=1 aria-label="links drehen">◀</button><button class=stop data-v=0 data-w=0 aria-label="Stopp">■</button>
 <button data-v=0 data-w=-1 aria-label="rechts drehen">▶</button>
 <span></span><button data-v=-1 data-w=0 aria-label="rückwärts">▼</button><span></span></div>
 {"".join(sliders)}
-<small class=hint><output id="still-range" for="stop_distance distance_tolerance"></output></small>
+<small class=hint>Bei 20 % markieren die Linien im Kamerabild 40 und 60 % der Bildbreite.</small>
 <label>Zielperson <select id=target data-setting>{target_options}</select></label>
 <div class=actions><button data-cmd="come">Komm her</button><button data-cmd="follow">Folgen</button></div>
 <fieldset id="arm-light"><legend>Armbeleuchtung</legend>
@@ -1924,25 +1928,32 @@ loslassen hält an. Ein Fahrbefehl bricht einen laufenden Auftrag ab.</p></hgrou
 Nach „Fistbump bereit“ kannst du den stillstehenden Greifer antippen.</p>
 <p id=msg class=msg></p><p id=arm-status role=status></p></article></div>
 <style>.pad3{{display:grid;grid-template-columns:repeat(3,4.5rem);gap:.5rem;justify-content:center;margin-bottom:1rem}}
-.pad3 button{{height:4.5rem;font-size:1.6rem;margin:0;touch-action:none}}</style>
+.pad3 button{{height:4.5rem;font-size:1.6rem;margin:0;touch-action:none}}
+.drive-front{{position:relative}}
+#center-guides{{position:absolute;inset-block:0;left:50%;transform:translateX(-50%);border-inline:1px dashed #fffc;
+    filter:drop-shadow(0 0 1px #000);pointer-events:none}}</style>
 <script>
 const controls = document.querySelectorAll("[data-setting]");
 const msg = document.getElementById("msg");
 const standoff = document.getElementById("stop_distance");
 const tolerance = document.getElementById("distance_tolerance");
 const stillRange = document.getElementById("still-range");
+const horizontalCenter = document.getElementById("center_tolerance");
+const guides = document.getElementById("center-guides");
 const metres = new Intl.NumberFormat("de-DE", {{minimumFractionDigits: 2, maximumFractionDigits: 2}});
 let pending = {{}}, request = null;
 function showStillRange() {{
   const center = standoff.valueAsNumber, radius = tolerance.valueAsNumber;
-  const text = `Stillstand von ${{metres.format(center - radius)}} bis ${{metres.format(center + radius)}} m`;
+  const text = `Abstandsbereich von ${{metres.format(center - radius)}} bis ${{metres.format(center + radius)}} m`;
   if (stillRange.value !== text) stillRange.value = text;
 }}
 showStillRange();
 function showValue(control, value = control.value) {{
   const output = control.parentElement.querySelector("output");
   if (output) output.value = value;
+  if (control === horizontalCenter) guides.style.width = value + "%";
 }}
+showValue(horizontalCenter);
 async function exchangeSettings() {{
   let changes;
   try {{

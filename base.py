@@ -20,6 +20,9 @@ STEPS_REV = 4096      # Servo-Schritte je Umdrehung
 MAX_STEPS = 2400      # Schritte/s, höchste Raddrehzahl
 ACC = 50              # Servo-Beschleunigung (0 = sofort)
 WATCHDOG = 0.5        # s ohne Fahrbefehl -> anhalten (Prozess hängt, Absturz)
+TEMPERATURE_REGISTER = 63  # Feetech SMS/STS: aktuelle Temperatur, ein Byte in °C
+TEMPERATURE_TIMEOUT = 0.012  # s; Telemetrie soll den Fahrbus nur kurz belegen
+TEMPERATURE_MAX_AGE = 12.0    # s; nach fehlender Rückmeldung keinen alten Wert anzeigen
 # Überlastschutz der Servos: ab Werk >80 % Last für 2 s -> nur noch 20 % Drehmoment. Der schwere Wagen braucht schon
 # geradeaus 50-77 % (gemessen 05.12.), in Kurven mehr -> blieb nach ein paar Metern liegen. Erst bei Blockieren (100 %).
 # Temperaturschutz bleibt an. Kalibrierknopf
@@ -61,6 +64,8 @@ class Base:
         self.port = port or find_port()
         self.s = serial_cls(self.port, 1000000, timeout=0.05)
         self.lock = threading.Lock()
+        self._closed = threading.Event()
+        self._temperatures = {LEFT: None, RIGHT: None}
         for sid in (LEFT, RIGHT):
             self.write(sid, 55, [0])    # EEPROM entsperren
             self.write(sid, 33, [1])    # Modus 1 = Rad (Drehzahl)
@@ -71,7 +76,8 @@ class Base:
         self.last = time.monotonic()
         self.moving = False
         self.set(0, 0)
-        threading.Thread(target=self._watchdog, daemon=True).start()
+        self._watchdog_thread = threading.Thread(target=self._watchdog, daemon=True)
+        self._watchdog_thread.start()
 
     def write(self, sid, addr, data):
         with self.lock:
@@ -93,18 +99,49 @@ class Base:
     def stop(self):
         self.set(0, 0)
 
-    def read(self, sid, addr, n):
-        with self.lock:
-            self.s.reset_input_buffer()
-            self.s.write(packet(sid, 2, [addr, n]))
-            time.sleep(0.003)
-            r = self.s.read(6 + n)
-        return r[5:5 + n] if len(r) >= 6 + n and r[:2] == b"\xff\xff" else None
+    def read(self, sid, addr, n, *, timeout=None):
+        if not self.lock.acquire(blocking=timeout is None):
+            return None
+        try:
+            previous_timeout = self.s.timeout
+            if timeout is not None:
+                self.s.timeout = timeout
+            try:
+                self.s.reset_input_buffer()
+                self.s.write(packet(sid, 2, [addr, n]))
+                time.sleep(0.003)
+                reply = self.s.read(6 + n)
+            finally:
+                if timeout is not None:
+                    self.s.timeout = previous_timeout
+        finally:
+            self.lock.release()
+        if (len(reply) == 6 + n and reply[:4] == bytes((0xFF, 0xFF, sid, n + 2))
+                and (sum(reply[2:]) & 0xFF) == 0xFF):
+            return reply[5:-1]
+        return None
+
+    def _sample_temperature(self, sid):
+        try:
+            result = self.read(sid, TEMPERATURE_REGISTER, 1, timeout=TEMPERATURE_TIMEOUT)
+        except OSError:
+            return  # Die letzte gültige Rückmeldung läuft unabhängig für jedes Rad ab.
+        if result is not None:
+            self._temperatures[sid] = (time.monotonic(), result[0])
+
+    def servo_temperatures(self):
+        now = time.monotonic()
+        celsius = [
+            reading[1] if reading is not None and now - reading[0] <= TEMPERATURE_MAX_AGE else None
+            for reading in (self._temperatures[LEFT], self._temperatures[RIGHT])
+        ]
+        return {"state": "ok" if any(value is not None for value in celsius) else "unavailable",
+                "celsius": celsius}
 
     def _watchdog(self):
         n = 0
-        while True:
-            time.sleep(0.1)
+        next_wheel = LEFT
+        while not self._closed.wait(0.1):
             if self.moving and time.monotonic() - self.last > WATCHDOG:
                 self.stop()
             n += 1
@@ -116,21 +153,32 @@ class Base:
                               flush=True)
                         self.write(sid, 40, [0])
                         self.write(sid, 40, [1])
+            elif n % 20 == 1:  # alle zwei Sekunden ein Rad, getrennt von der Schutzabfrage
+                self._sample_temperature(next_wheel)
+                next_wheel = RIGHT if next_wheel == LEFT else LEFT
 
     def close(self):
-        self.stop()
-        self.s.close()
+        self._closed.set()
+        try:
+            self.stop()
+        finally:
+            self._watchdog_thread.join()
+            self.s.close()
 
 
 class FakeSerial:
     def __init__(self, *a, **k):
         self.sent = []
+        self.timeout = k.get("timeout")
 
     def write(self, data):
         self.sent.append(bytes(data))
 
     def read(self, n):
         return b""
+
+    def reset_input_buffer(self):
+        pass
 
     def close(self):
         pass

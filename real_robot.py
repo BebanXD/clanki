@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from alignment import ToolPose
 from audio_volume import OutputVolume
+from base import LEFT, RIGHT
 from process_monitor import ProcessMonitor
 from web_controls import LIVE_FRAME_SCRIPT, SYSTEM_BODY, VISION_CONTROLS, VOLUME_CONTROL, VOLUME_CSS, VOLUME_SCRIPT
 from robot import DETECTION_FPS_DEFAULT, FIST_OFFER_RANGE_MM, TOOLS, valid_scan
@@ -1556,22 +1557,11 @@ def pi_temperature():
         return None
 
 
-def arm_temperatures(robot):
-    import calibration_web as cal
-    arm = getattr(robot, "arm_dev", None)
-    if arm is None:
-        return {"state": "disconnected", "celsius": [None] * 5}
-    if not cal.LOCK.acquire(blocking=False):
-        return arm.servo_temperatures(idle=False)
-    try:
-        if not robot._arm_lock.acquire(blocking=False):
-            return arm.servo_temperatures(idle=False)
-        try:
-            return arm.servo_temperatures(idle=True)
-        finally:
-            robot._arm_lock.release()
-    finally:
-        cal.LOCK.release()
+def drive_temperatures(robot):
+    drive_base = getattr(robot, "base", None)
+    if drive_base is None:
+        return {"state": "disconnected", "celsius": [None, None]}
+    return drive_base.servo_temperatures()
 
 
 WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
@@ -1593,15 +1583,15 @@ nav{position:sticky;top:0;z-index:5;background-color:var(--pico-background-color
     border-radius:.35rem;background:var(--pico-background-color);color:var(--pico-color);
     font-size:.8rem;line-height:1.45;box-shadow:0 .25rem .75rem #0005}
 .pi-temperature:is(:hover,:focus) > .pi-temperature-info{display:block;white-space:normal}
-.arm-temperature-item{max-inline-size:100%}
-.arm-temperatures{display:flex;align-items:baseline;flex-wrap:wrap;gap:.12rem .45rem;border:1px solid
+.drive-temperature-item{max-inline-size:100%}
+.drive-temperatures{display:flex;align-items:baseline;flex-wrap:wrap;gap:.12rem .45rem;border:1px solid
     var(--pico-muted-border-color);border-radius:.35rem;padding:.15rem .4rem;font-size:.77rem;line-height:1.35}
-.arm-temperatures dl{display:flex;flex-wrap:wrap;gap:.1rem .55rem;margin:0}
-.arm-temperatures dl>div{display:inline-flex;align-items:baseline;gap:.18rem;white-space:nowrap}
-.arm-temperatures dt,.arm-temperatures dd{margin:0}
-.arm-temperatures dt{color:var(--pico-muted-color)}
-.arm-temperatures dd{font-variant-numeric:tabular-nums}
-.arm-temperatures [hidden]{display:none}
+.drive-temperatures dl{display:flex;flex-wrap:wrap;gap:.1rem .55rem;margin:0}
+.drive-temperatures dl>div{display:inline-flex;align-items:baseline;gap:.18rem;white-space:nowrap}
+.drive-temperatures dt,.drive-temperatures dd{margin:0}
+.drive-temperatures dt{color:var(--pico-muted-color)}
+.drive-temperatures dd{font-variant-numeric:tabular-nums}
+.drive-temperatures [hidden]{display:none}
 nav ul{flex-wrap:wrap}
 nav a{white-space:nowrap}
 .grasp-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.35rem}
@@ -1629,9 +1619,8 @@ STATUS_SCRIPT = """<script>
     const status = document.getElementById("clanki-status");
     const temperature = document.getElementById("pi-temperature");
     const temperatureDetail = document.getElementById("pi-temperature-detail");
-    const armList = document.getElementById("arm-temperature-list");
-    const armDetails = document.querySelectorAll("[data-arm-temperature]");
-    const armMessage = document.getElementById("arm-temperature-message");
+    const driveReadings = document.querySelectorAll("[data-drive-temperature]");
+    const driveMessage = document.getElementById("drive-temperature-message");
     const decimal = new Intl.NumberFormat("de-DE", {maximumFractionDigits: 1});
 
     function show(connection, text) {
@@ -1645,17 +1634,14 @@ STATUS_SCRIPT = """<script>
         temperatureDetail.textContent = available ? `Aktuell ${decimal.format(celsius)} °C` : "Keine aktuelle Messung";
     }
 
-    function showArmTemperatures(sample) {
+    function showDriveTemperatures(sample) {
         const values = Array.isArray(sample?.celsius) ? sample.celsius : [];
-        const available = values.some(Number.isFinite);
-        armList.hidden = !available;
-        armMessage.hidden = available;
-        armDetails.forEach((element, index) => {
+        driveReadings.forEach((element, index) => {
             const value = values[index];
             element.textContent = Number.isFinite(value) ? `${decimal.format(value)} °C` : "— °C";
         });
-        armMessage.textContent = sample?.state === "unsupported" ? "— °C · Firmware ohne Temperaturdaten"
-            : sample?.state === "disconnected" ? "— °C · Kein Arm verbunden" : "— °C · Keine aktuelle Messung";
+        driveMessage.hidden = values.some(Number.isFinite);
+        driveMessage.textContent = sample?.state === "disconnected" ? "Fahrbasis nicht verbunden" : "Keine aktuelle Messung";
     }
 
     async function refresh() {
@@ -1665,15 +1651,15 @@ STATUS_SCRIPT = """<script>
                 signal: AbortSignal.timeout(2500),
             });
             if (!response.ok) throw new Error("Status nicht erreichbar");
-            const {text, cpu_celsius, arm_temperatures} = await response.json();
+            const {text, cpu_celsius, drive_temperatures} = await response.json();
             if (typeof text !== "string" || !text) throw new Error("Status fehlt");
             show("live", text);
             showTemperature(cpu_celsius);
-            showArmTemperatures(arm_temperatures);
+            showDriveTemperatures(drive_temperatures);
         } catch {
             show("offline", "Verbindung verloren");
             showTemperature(null);
-            showArmTemperatures(null);
+            showDriveTemperatures(null);
         } finally {
             setTimeout(refresh, 1000);
         }
@@ -1701,15 +1687,11 @@ def html(title, body, here=""):
 <strong>Raspberry Pi · CPU-Temperatur</strong><br>
 <span id=pi-temperature-detail>Keine aktuelle Messung</span><br>
 Drosselung ab 80 °C · Standardlimit 85 °C
-</span></span></li><li class=arm-temperature-item><div class=arm-temperatures role=group aria-label="Temperaturen der Armservos">
-<span>Armservos</span><span id=arm-temperature-message>— °C</span>
-<dl id=arm-temperature-list hidden>
-<div><dt title="Sockel · Servo 11">Sockel</dt><dd data-arm-temperature>— °C</dd></div>
-<div><dt title="Schulterantrieb · Servo 12">S1</dt><dd data-arm-temperature>— °C</dd></div>
-<div><dt title="Zweiter Schulterservo · Servo 13">S2</dt><dd data-arm-temperature>— °C</dd></div>
-<div><dt title="Ellbogen · Servo 14">Ellb.</dt><dd data-arm-temperature>— °C</dd></div>
-<div><dt title="Greifer · Servo 15">Griff</dt><dd data-arm-temperature>— °C</dd></div>
-</dl></div></li>
+</span></span></li><li class=drive-temperature-item><div class=drive-temperatures role=group aria-label="Temperaturen der Fahrservos">
+<span>Fahrservos</span><dl>
+<div><dt title="Servo {LEFT}">Links</dt><dd data-drive-temperature>— °C</dd></div>
+<div><dt title="Servo {RIGHT}">Rechts</dt><dd data-drive-temperature>— °C</dd></div>
+</dl><span id=drive-temperature-message hidden></span></div></li>
 <li>{VOLUME_CONTROL}</li></ul><ul>{nav}
 <li><button class=stop onclick="fetch('/stop',{{method:'POST'}}).then(r=>r.text()).then(t=>this.textContent=t)"
 >Stopp</button></li></ul></nav>
@@ -2534,7 +2516,7 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
                 return
             if url.path == "/status":
                 self._json({"text": status_text(robot, brain), "cpu_celsius": pi_temperature(),
-                            "arm_temperatures": arm_temperatures(robot)})
+                            "drive_temperatures": drive_temperatures(robot)})
                 return
             if url.path == "/vision":
                 self._json(robot.vision_status())

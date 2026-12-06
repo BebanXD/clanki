@@ -179,7 +179,7 @@ Unter **Steuern** schließt **Greifen** die Backen an Ort und Stelle. Danach zei
 
 Für **Fistbump anbieten** den leeren Greifer zunächst mit freien Backen schließen und der Kamera die Hand zeigen. Bei der Meldung **Fistbump bereit** kann die Person den stillstehenden Greifer antippen. Stopp, Handverlust oder Zeitablauf beenden das Angebot. Die Simulation zeigt zusätzlich eine kurze Annäherung mit Abstand.
 
-Die Kopfzeile zeigt neben der Pi-Temperatur auch die fünf Armservos. Ein Strich steht für einen fehlenden oder veralteten Messwert. Die serienmäßige RoArm-M2-S-Firmware benötigt für Temperaturwerte über USB eine Erweiterung. [Firmware und Messwerte](firmware/README.md)
+Die Kopfzeile zeigt neben der Pi-Temperatur die Temperatur der beiden Fahrservos. Links ist Servo 11, rechts Servo 12. Ein Strich steht für einen fehlenden oder veralteten Messwert.
 
 Die **Armlampe** lässt sich unter **Steuern**, in der Konsole mit `light on` und `light off` oder per Sprache schalten. Das Bedienfeld zeigt den zuletzt über USB gesendeten Schaltbefehl.
 

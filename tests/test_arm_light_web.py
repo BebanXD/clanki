@@ -6,6 +6,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
 
+from brain import Brain, FACE_SLEEP_AFTER
 from real_robot import RealRobot, serve
 from roarm import FakeSerial, RoArm
 
@@ -16,8 +17,11 @@ class ArmLightWebTests(unittest.TestCase):
         self.arm = RoArm("sim", serial_cls=FakeSerial, calibration_path=Path(directory) / "calib.json")
         self.robot = RealRobot.__new__(RealRobot)
         self.robot.arm_dev = self.arm
+        self.robot.arm = "home"
         self.robot.table_watchers = 0
-        server = serve(self.robot, 0, host="::1")
+        self.now = 0.0
+        self.brain = Brain(self.robot, clock=lambda: self.now)
+        server = serve(self.robot, 0, host="::1", brain=self.brain)
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         self.url = f"http://[::1]:{server.server_port}/arm/light"
@@ -55,6 +59,19 @@ class ArmLightWebTests(unittest.TestCase):
             with self.subTest(data=data[:30]):
                 self.assertEqual(self.request(data)[0], 400)
         self.assertEqual(self.arm.s.sent, [])
+
+    def test_only_confirmed_light_switch_shows_the_light_face(self):
+        self.now += FACE_SLEEP_AFTER + 1
+        self.assertEqual(self.request()[0], 200)
+        self.assertEqual(self.request(b'{"enabled":1}')[0], 400)
+        with patch.object(self.arm.s, "write", side_effect=OSError("USB getrennt")):
+            self.assertEqual(self.request(b'{"enabled":true}')[0], 503)
+        self.assertEqual(self.brain.face, "sleepy")
+
+        self.assertEqual(self.request(b'{"enabled":true}')[0], 200)
+        self.assertEqual(self.brain.face, "light_on")
+        self.assertEqual(self.request(b'{"enabled":false}')[0], 200)
+        self.assertEqual(self.brain.face, "idle")
 
     def test_missing_arm_and_failed_transmission(self):
         self.robot.arm_dev = None

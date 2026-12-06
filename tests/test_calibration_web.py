@@ -3,7 +3,8 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError
 from urllib.request import build_opener, ProxyHandler, Request
 
@@ -35,6 +36,7 @@ class TableCameraFixture:
         r._table_raw = lambda: self.frame.copy()
         r._table = (v, lambda: v.rectify_table(r._table_raw()))
         r._busy_until, r.arm, r.holding, r.arm_dev = 0, "home", None, None
+        r.vision_brain = None
         r.table_watchers, r.table_dets, r.table_frame, r._tools_cache = 0, [], None, None
 
 
@@ -133,6 +135,26 @@ class CalibrationWebTests(unittest.TestCase):
         self.api("/armcal/save", camera)
         self.assertEqual(self.api("/armcal/workspace"), saved)
         self.assertEqual(cal.read_record(self.path)[0]["arm_workspace"], saved["arm_workspace"])
+
+    def test_motor_controls_emit_only_successful_torque_changes(self):
+        self.enterContext(patch.dict(real_robot.ARMCAL, loose=False))
+        show = self.enterContext(patch.object(self.robot.vision_brain, "show_reaction"))
+        path = "/armcal/control"
+        self.api(path, {"action": "loose"})  # Arm fehlt
+        self.robot.arm_dev = SimpleNamespace(torque=Mock())
+        self.api("/armcal/status")
+        self.api(path, {"action": "reset"})  # Motoren sind bereits fest
+        self.robot.arm_dev.torque.side_effect = OSError("USB getrennt")
+        with self.assertRaises(HTTPError):
+            self.api(path, {"action": "loose"})
+        show.assert_not_called()
+
+        self.robot.arm_dev.torque.side_effect = None
+        self.api(path, {"action": "loose"})
+        self.api(path, {"action": "loose"})
+        self.api("/armcal/status")
+        self.api(path, {"action": "reset"})
+        self.assertEqual(show.call_args_list, [call("releasing"), call("holding")])
 
     def test_invalid_workspace_edits_keep_last_saved_profile(self):
         state = self.api("/armcal/workspace")

@@ -97,6 +97,7 @@ FACE_SLEEP_AFTER = 45.0  # s ohne Bewegung, Befehl oder Gespräch
 FACE_REACTION_TIMES = {  # s
     "happy": 1.8, "excited": 1.6, "curious": 3.0, "surprised": 0.7,
     "confused": 2.0, "disappointed": 2.6, "light_on": 1.8, "worried": 2.0, "fistbump": 1.5,
+    "picking": 1.2, "releasing": 1.2, "holding": 1.2, "stopped": FACE_STOP_TIME,
 }
 FACE_STATUS = {
     "gone": "confused", "lost": "disappointed", "here": "excited",
@@ -189,13 +190,13 @@ class Brain(DirectCommands):
         # Die Browsersteuerung fährt direkt. Der Base-Watchdog kann schon gestoppt haben,
         # bevor robot.v und robot.w wieder auf Null gesetzt werden.
         base = getattr(self.robot, "base", None)
-        if base is not None and not base.moving:
+        if not getattr(self.robot, "drive_available", True) or (base is not None and not base.moving):
             return None
         return self._drive_face(getattr(self.robot, "v", 0), getattr(self.robot, "w", 0))
 
     def _say(self, key, **kw):
         if (face := FACE_STATUS.get(key)) and (key != "here" or self.face != "happy"):
-            self._react(face)
+            self.show_reaction(face)
         self.say(random.choice(LINES[key]).format(**kw))
 
     # --- Befehle (thread-sicher) ---
@@ -305,18 +306,22 @@ class Brain(DirectCommands):
             self._follow_settings.update(updates)
             return self._follow_settings.copy()
 
+    def apply_arm_light(self, enabled):
+        self.robot.set_arm_light(enabled)
+        if enabled:
+            self.show_reaction("light_on")
+        else:
+            self._clear_reaction("light_on")
+            self._keep_awake()
+
     def set_light(self, enabled):
         if type(enabled) is not bool:
             return "Armlampe konnte nicht geschaltet werden. Bitte Licht ein oder aus angeben."
         try:
-            self.robot.set_arm_light(enabled)
+            self.apply_arm_light(enabled)
         except (ValueError, RuntimeError, OSError) as exc:
             self.show_confusion()
             return f"Armlampe konnte nicht geschaltet werden. {exc}"
-        if enabled:
-            self._react("light_on")
-        else:
-            self._clear_reaction("light_on")
         return "Einschaltbefehl für die Armlampe gesendet." if enabled else "Ausschaltbefehl für die Armlampe gesendet."
 
     set_arm_light = set_light
@@ -374,7 +379,7 @@ class Brain(DirectCommands):
         if r.holding is not None or r.busy() or r.v or r.w or r.arm == "blocked":
             self._finish_fistbump("Arm oder Fahrbasis ist belegt. Bedienbefehl verworfen.")
             return
-        self._react("fistbump")
+        self.show_reaction("fistbump")
         try:
             r.offer_fistbump()
         except (ValueError, RuntimeError, OSError) as exc:
@@ -416,7 +421,10 @@ class Brain(DirectCommands):
                 self.q.put(("stop", None))
                 if self.goal == "bring":
                     self.robot.set_follow_appearance(None)
+            releasing_pad = not (v or w) and self._manual_face() is not None
             self.robot.drive(v, w)
+            if releasing_pad:
+                self.show_reaction("stopped")
 
     def _queue_if_current(self, generation, cmd, arg):
         # Eine vor Stopp begonnene Prüfung darf danach keinen Auftrag nachreichen.
@@ -443,7 +451,7 @@ class Brain(DirectCommands):
     def describe(self):
         if self._vision_off():
             return VISION_OFF_MESSAGE
-        self._react("curious")
+        self.show_reaction("curious")
         tools = ", ".join(self.robot.tools(max_age=5)) or "keine Werkzeuge"
         p = self.robot.person()
         if p:
@@ -453,7 +461,7 @@ class Brain(DirectCommands):
         return f"Auf dem Tisch: {tools}. Vorne: {person}. Zustand: {self.state}."
 
     def show_confusion(self):
-        self._react("confused")
+        self.show_reaction("confused")
 
     def set_listening(self, active):
         with self._face_lock:
@@ -481,8 +489,11 @@ class Brain(DirectCommands):
             self._local_speaking = active
             self._awake_at = self._clock()
 
-    def _react(self, face):
+    def show_reaction(self, face):
+        """Zeitlich begrenztes Emote setzen, auch aus einem HTTP- oder Arm-Thread."""
         with self._face_lock:
+            if self._stop_pending == "stop":
+                return
             self._reaction = face
             self._awake_at = self._clock()
             self._reaction_until = self._awake_at + FACE_REACTION_TIMES[face]
@@ -647,7 +658,7 @@ class Brain(DirectCommands):
                         self._mechanism_face = "releasing"
             else:
                 self._to("IDLE")
-                self._react("happy")
+                self.show_reaction("happy")
 
     def _recipient_ready(self):
         if (self.goal != "bring" or self._stop_pending or self._vision_off()
@@ -718,7 +729,7 @@ class Brain(DirectCommands):
             self._to("DRIVE")
         if self._searched_for_person:
             self._searched_for_person = False
-            self._react("happy")
+            self.show_reaction("happy")
         self.timer = self.search_swept = 0.0
         self.search_complete = False
         self._remember_follow_side(offset)
@@ -971,7 +982,8 @@ class Brain(DirectCommands):
         if cmd == "stop":
             with self._control_lock:
                 self._drive(0, 0)
-                self._to("IDLE")
+                if self._stop_pending != "manual" or self.state != "IDLE":
+                    self._to("IDLE")
                 self._stop_pending = None
         elif cmd in ("fistbump", "grip", "open"):
             if arg != self._stop_generation:
@@ -991,9 +1003,13 @@ class Brain(DirectCommands):
                     self._to("FIST_WAIT")
                 return
             try:
-                self._operator_message(r.operator_grip(cmd == "grip"))
+                message = r.operator_grip(cmd == "grip")
             except (ValueError, RuntimeError, OSError) as exc:
                 self._operator_message(str(exc))
+            else:
+                if arg == self._stop_generation:
+                    self.show_reaction("picking" if cmd == "grip" else "releasing")
+                self._operator_message(message)
         elif cmd in VISION_COMMANDS:
             if r.arm != "home" or r.busy():
                 return

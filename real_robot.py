@@ -1199,6 +1199,12 @@ def armcal_image(robot):
     return cv2.imencode(".jpg", img)[1].tobytes()
 
 
+def _show_control_action(robot, face):
+    brain = getattr(robot, "vision_brain", None)
+    if brain is not None:
+        brain.show_reaction(face)
+
+
 def armcal_action(robot, action, query):
     """Ein Schritt der Einmessung; -> Meldung. Reihenfolge je Kreuz: Arm drauf, übernehmen, im Bild klicken."""
     import calibration_web as cal
@@ -1208,6 +1214,8 @@ def armcal_action(robot, action, query):
         return "Kein Arm gefunden. USB stecken und Clanki neu starten."
     if action == "loose":
         arm.torque(False)
+        if not ARMCAL["loose"]:
+            _show_control_action(robot, "releasing")
         ARMCAL["loose"] = True
         position = getattr(arm, "teach_return_xyz", None)
         message = "Motoren locker. Den Arm von Hand zum gewünschten Punkt führen."
@@ -1242,6 +1250,8 @@ def armcal_action(robot, action, query):
                 return f"Einmessung prüfen: {exc}"
             apply_calibration(robot, new)
         arm.torque(True)
+        if ARMCAL["loose"]:
+            _show_control_action(robot, "holding")
         ARMCAL.update(pairs=[], loose=False)
         return f"Vier Kreuze gespeichert, Tischhöhe {new['z_table_mm']:.0f} mm. Motoren wieder fest."
     if action == "auto":
@@ -1254,6 +1264,8 @@ def armcal_action(robot, action, query):
         return "Automatisch einmessen startet. Arm fährt gleich los, Bereich frei halten."
     if action == "reset":
         arm.torque(True)
+        if ARMCAL["loose"]:
+            _show_control_action(robot, "holding")
         ARMCAL.update(pairs=[], arm=None, loose=False)
         return "Motoren wieder fest."
     return ""
@@ -1297,6 +1309,8 @@ def autocal(robot):
             for k, (x, y) in enumerate(targets):
                 ARMCAL["msg"] = f"Automatisch einmessen: Punkt {k + 1} von {len(targets)} …"
                 a.grip(True)
+                if k == 0:
+                    _show_control_action(robot, "curious")
                 # zügig auf sichere Höhe, dann langsam runter (mit Höchsttempo schoss er bis in den Tisch)
                 a.move(x, y, z_table + roarm.ABOVE_TABLE)
                 a.move(x, y, z_table + AUTOCAL_Z, spd=roarm.SPEED_DOWN)
@@ -1550,8 +1564,10 @@ def armtest_run(robot, name):
             with robot._arm_lock:
                 a = robot.arm_dev
                 ok = a.pick(x, y)
+                _show_control_action(robot, "picking")
                 time.sleep(1.0)
                 a.place(x, y)
+                _show_control_action(robot, "releasing")
                 a.rest()
             held = "Greifer hielt es" if ok else "Greifer war leer (ganz zu), also daneben gegriffen"
             ARMTEST["msg"] = f"Fertig: {name} bei x {x:.0f}, y {y:.0f} mm gegriffen und abgelegt. {held}."
@@ -1693,6 +1709,7 @@ def move_teach_point(robot, point):
             workspace.check_path(start, target)
             if not arm.move(*target, spd=roarm.SPEED_LIFT, exact=True):
                 raise RuntimeError("Keine Fahrtbestätigung.")
+            _show_control_action(robot, "curious")
             actual, settled = arm.settle(target, near_mm=3.)
             if settled is None or actual is None:
                 raise RuntimeError("Zielposition nicht bestätigt.")
@@ -2119,7 +2136,7 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
                     payload = self._json_object(1024)
                     if set(payload) != {"enabled"} or type(payload["enabled"]) is not bool:
                         raise ValueError("Für enabled wird true oder false erwartet.")
-                    robot.set_arm_light(payload["enabled"])
+                    brain.apply_arm_light(payload["enabled"])
                 result, status = robot.arm_light_state(), 200
             except ValueError as exc:
                 result, status = {"error": str(exc)}, 400

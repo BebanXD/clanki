@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from alignment import ToolPose
 from audio_volume import OutputVolume
 from process_monitor import ProcessMonitor
-from web_controls import SYSTEM_BODY, VISION_CONTROLS, VOLUME_CONTROL, VOLUME_CSS, VOLUME_SCRIPT
+from web_controls import LIVE_FRAME_SCRIPT, SYSTEM_BODY, VISION_CONTROLS, VOLUME_CONTROL, VOLUME_CSS, VOLUME_SCRIPT
 from robot import DETECTION_FPS_DEFAULT, FIST_OFFER_RANGE_MM, TOOLS, valid_scan
 
 if TYPE_CHECKING:
@@ -209,7 +209,7 @@ class RealRobot:
         self._table_lock = threading.Lock()
         self._detect_lock = threading.Lock()
         self.table_frame = None
-        self.table_watchers = 0  # offene /table-Streams; nur dann läuft die teure Erkennung für die Anzeige
+        self.table_watchers = 0  # offene MJPEG-Verbindungen der Tischansicht
         self.front_view = None
         self.table_dets = []
         self._alignment_snapshot = {}  # letzte für den Werkzeugauftrag angeforderte Aufnahme
@@ -1126,6 +1126,7 @@ def compose(robot):
 
 
 TABLE_REFRESH = 6.0  # s; so oft läuft die (teure) Werkzeugerkennung für die Live-Anzeige
+TABLE_VIEW_TIMEOUT = 3.0  # s; eine Einzelbild-Anfrage hält die Tischansicht kurz aktiv
 STREAM_WIDTH = 800   # px; Stream-Bilder verkleinert (JPEG-Kodieren in voller Größe kostete viel CPU)
 STREAM_FPS = 7
 
@@ -1137,20 +1138,42 @@ class JpegStream:
         self.view, self.robot = view, robot
         self.lock = threading.Lock()
         self.updated = -math.inf
-        self.part = b""
+        self.image = b""
+        self.part = None
+
+    def _update(self):
+        import cv2
+        now = time.monotonic()
+        if now - self.updated >= 1 / STREAM_FPS:
+            img = self.view(self.robot)
+            if img is None:
+                raise RuntimeError("Kein Kamerabild verfügbar.")
+            if img.shape[1] > STREAM_WIDTH:
+                img = cv2.resize(img, (STREAM_WIDTH, img.shape[0] * STREAM_WIDTH // img.shape[1]),
+                                 interpolation=cv2.INTER_AREA)
+            ok, encoded = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
+            if not ok:
+                raise RuntimeError("Kamerabild konnte nicht kodiert werden.")
+            self.image = encoded.tobytes()
+            self.part = None
+            self.updated = now
+
+    def jpeg(self):
+        # Abgebrochene Browseranfragen sollen sich bei einer blockierten Kamera nicht stapeln.
+        if not self.lock.acquire(timeout=1):
+            raise RuntimeError("Die Kamera liefert noch kein Bild.")
+        try:
+            self._update()
+            return self.image
+        finally:
+            self.lock.release()
 
     def frame(self):
-        import cv2
         with self.lock:
-            now = time.monotonic()
-            if now - self.updated >= 1 / STREAM_FPS:
-                img = self.view(self.robot)
-                if img.shape[1] > STREAM_WIDTH:
-                    img = cv2.resize(img, (STREAM_WIDTH, img.shape[0] * STREAM_WIDTH // img.shape[1]),
-                                     interpolation=cv2.INTER_AREA)
-                jpg = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
-                self.part = b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(jpg) + jpg + b"\r\n"
-                self.updated = now
+            self._update()
+            if self.part is None:
+                self.part = (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n" % len(self.image)
+                             + self.image + b"\r\n")
             return self.part
 
 
@@ -1485,7 +1508,7 @@ def html(title, body, here=""):
     nav = "".join(f'<li><a href="{u}"{" aria-current=page" if u == here else ""}>{t}</a></li>' for u, t in links)
     return f"""<!doctype html><html lang=de data-theme=dark><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>{title} · Clanki</title>
-<link rel=stylesheet href="/pico.css?v=2"><style>{CSS}{VOLUME_CSS}</style>
+<link rel=stylesheet href="/pico.css?v=3"><style>{CSS}{VOLUME_CSS}</style>
 <nav class=container-fluid aria-label="Clanki-Navigation">
 <ul><li class=clanki-brand><strong>Clanki</strong>
 <span id=clanki-status class=clanki-status role=status aria-atomic=true data-connection=pending>Verbinde …</span>
@@ -1498,7 +1521,7 @@ Drosselung ab 80 °C · Standardlimit 85 °C
 </span></span></li><li>{VOLUME_CONTROL}</li></ul><ul>{nav}
 <li><button class=stop onclick="fetch('/stop',{{method:'POST'}}).then(r=>r.text()).then(t=>this.textContent=t)"
 >Stopp</button></li></ul></nav>
-<main class=container-fluid>{body}</main>{STATUS_SCRIPT}{VOLUME_SCRIPT}"""
+<main class=container-fluid>{body}</main>{STATUS_SCRIPT}{VOLUME_SCRIPT}{LIVE_FRAME_SCRIPT}"""
 
 
 def note(text, warn=False):
@@ -1865,10 +1888,10 @@ def teach_save(robot, form):
 
 
 PAGE = html("Stream", """<div class=cams>
-<article><header><strong>Vorn</strong></header><img src="/front" alt="Vorderkamera"></article>
-<article><header><strong>Tisch</strong></header><img src="/table" alt="Tischkamera"></article>
+<article><header><strong>Vorn</strong></header><img data-live-src="/front.jpg" alt="Vorderkamera"></article>
+<article><header><strong>Tisch</strong></header><img data-live-src="/table.jpg" alt="Tischkamera"></article>
 <article><header><strong>Karte</strong><a href="/map/reset" class=secondary>neu anfangen</a></header>
-<img class=pixel src="/map" alt="Karte"></article></div>
+<img class=pixel data-live-src="/map.jpg" alt="Karte"></article></div>
 <div class=actions><a role=button href="/wake">Clanki ansprechen</a>
 <a role=button class=secondary href="/calibrate">Kalibrierung starten</a>
 <small class=hint>25 s in 1,5–3 m Abstand quer vor dem Roboter gehen, sonst niemand im Bild</small></div>""" + VISION_CONTROLS, here="/")
@@ -1897,7 +1920,7 @@ def drive_page(settings=None):
                        f'step="{step}" value="{value}"></label>')
     return html("Fahren", f"""<hgroup><h2>Fahren</h2><p>Pfeil gedrückt halten (Maus, Finger oder Pfeiltasten),
 loslassen hält an. Ein Fahrbefehl bricht einen laufenden Auftrag ab.</p></hgroup>
-<div class=cams><article><img src="/front" alt="Vorderkamera"></article>
+<div class=cams><article><img data-live-src="/front.jpg" alt="Vorderkamera"></article>
 <article class=pad><div class=pad3>
 <span></span><button data-v=1 data-w=0 aria-label="vorwärts">▲</button><span></span>
 <button data-v=0 data-w=1 aria-label="links drehen">◀</button><button class=stop data-v=0 data-w=0 aria-label="Stopp">■</button>
@@ -2049,7 +2072,7 @@ showArmStatus();
 
 
 def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=None, *, host="::", manual_drive=None):
-    """MJPEG-Stream von compose() unter http://<pi>:port/ (im Browser öffnen)."""
+    """Weboberfläche mit Live-Einzelbildern und MJPEG-Ansichten."""
     import cv2
     import json
     import calibration_web as cal
@@ -2065,6 +2088,8 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
     output_volume = OutputVolume()
     streams = {path: JpegStream(view, robot) for path, view in
                (("/front", compose), ("/table", compose_table), ("/map", compose_map))}
+    snapshots = {f"{path}.jpg": stream for path, stream in streams.items()}
+    table_requested_at = -math.inf
 
     class Stream(BaseHTTPRequestHandler):
         def _json(self, data, status=200):
@@ -2152,8 +2177,23 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
             self._body(data, "application/json; charset=utf-8", status)
 
         def do_GET(self):
+            nonlocal table_requested_at
             from urllib.parse import parse_qs, urlparse
             url = urlparse(self.path)
+            snapshot = snapshots.get(url.path)
+            if snapshot is not None:
+                if url.path == "/table.jpg":
+                    table_requested_at = time.monotonic()
+                try:
+                    try:
+                        jpeg = snapshot.jpeg()
+                    except (OSError, RuntimeError, cv2.error):
+                        self._json({"error": "Kein Kamerabild verfügbar."}, 503)
+                    else:
+                        self._body(jpeg, "image/jpeg")
+                except ConnectionError:
+                    pass  # Der Browser hat die Anfrage abgebrochen.
+                return
             if url.path == "/volume":
                 self._volume()
                 return
@@ -2290,10 +2330,7 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
                 return
             stream = streams.get(self.path)
             if stream is None:  # Übersichtsseite mit beiden Bildern
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(PAGE.encode())
+                self._body(PAGE.encode(), "text/html; charset=utf-8")
                 return
             self.send_response(200)
             self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
@@ -2414,7 +2451,8 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
 
     def refresh_tools():
         while server.fileno() >= 0:
-            if getattr(robot, "vision_mode", "auto") == "on" and robot.table_watchers > 0:
+            if getattr(robot, "vision_mode", "auto") == "on" and (
+                    robot.table_watchers > 0 or time.monotonic() - table_requested_at < TABLE_VIEW_TIMEOUT):
                 robot.tools(max_age=TABLE_REFRESH)
             time.sleep(TABLE_REFRESH)
     threading.Thread(target=refresh_tools, daemon=True).start()

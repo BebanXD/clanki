@@ -1,5 +1,106 @@
 """Clanki Stream vision controls and System resource monitor."""
 
+LIVE_FRAME_SCRIPT = """<script>
+(() => {
+    const images = Array.from(document.querySelectorAll("img[data-live-src]"));
+    if (!images.length) return;
+    const frameInterval = 1000 / 7;
+    const retryInterval = 500;
+    const requestTimeout = 2500;
+    let active = true;
+
+    function visible() {
+        return active && !document.hidden;
+    }
+
+    function watch(image) {
+        let timer = null;
+        let pending = null;
+        let displayed = null;
+
+        function schedule(delay = 0) {
+            if (visible() && pending === null && timer === null) {
+                timer = setTimeout(refresh, delay);
+            }
+        }
+
+        async function refresh() {
+            timer = null;
+            if (!visible()) return;
+            const started = performance.now();
+            const controller = new AbortController();
+            const {signal} = controller;
+            const timeout = setTimeout(() => controller.abort(), requestTimeout);
+            let decoder = null;
+            let next = null;
+            let success = false;
+            pending = controller;
+            signal.addEventListener("abort", () => decoder?.removeAttribute("src"), {once: true});
+
+            try {
+                const response = await fetch(image.dataset.liveSrc, {cache: "no-store", signal});
+                if (!response.ok) return;
+                const blob = await response.blob();
+                if (!blob.size || signal.aborted || !visible()) return;
+                next = URL.createObjectURL(blob);
+                decoder = new Image();
+                decoder.src = next;
+                await decoder.decode();
+                if (signal.aborted || !visible()) return;
+
+                image.src = next;
+                if (displayed !== null) URL.revokeObjectURL(displayed);
+                displayed = next;
+                next = null;
+                success = true;
+            } catch {
+                // Keep the last complete frame during a dropped request or invalid JPEG.
+            } finally {
+                clearTimeout(timeout);
+                if (next !== null) URL.revokeObjectURL(next);
+                pending = null;
+                const remaining = frameInterval - (performance.now() - started);
+                schedule(Math.max(success || signal.aborted ? 0 : retryInterval, remaining));
+            }
+        }
+
+        function pause(leave = false) {
+            clearTimeout(timer);
+            timer = null;
+            pending?.abort();
+            if (leave && displayed !== null) {
+                image.removeAttribute("src");
+                URL.revokeObjectURL(displayed);
+                displayed = null;
+            }
+        }
+
+        return {schedule, pause};
+    }
+
+    const streams = images.map(watch);
+
+    function updateVisibility() {
+        for (const stream of streams) {
+            if (visible()) stream.schedule();
+            else stream.pause();
+        }
+    }
+
+    document.addEventListener("visibilitychange", updateVisibility);
+    window.addEventListener("pagehide", () => {
+        active = false;
+        for (const stream of streams) stream.pause(true);
+    });
+    window.addEventListener("pageshow", () => {
+        active = true;
+        updateVisibility();
+    });
+    updateVisibility();
+})();
+</script>"""
+
+
 VISION_CONTROLS = """\
 <style>
 .vision-controls{display:flex;flex:none;align-items:center;flex-wrap:wrap;gap:.2rem .55rem;

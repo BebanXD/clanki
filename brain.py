@@ -94,6 +94,7 @@ FACE_SLEEP_AFTER = 45.0  # s ohne Bewegung, Befehl oder Gespräch
 FACE_REACTION_TIMES = {  # s
     "happy": 1.8, "excited": 1.6, "curious": 3.0, "surprised": 0.7,
     "confused": 2.0, "disappointed": 2.6, "light_on": 1.8, "worried": 2.0, "fistbump": 1.5,
+    "picking": 1.2, "releasing": 1.2, "holding": 1.2, "stopped": FACE_STOP_TIME,
 }
 FACE_STATUS = {
     "gone": "confused", "lost": "disappointed", "here": "excited",
@@ -122,6 +123,7 @@ class Brain(DirectCommands):
                                      search_angle=180.0, stop_distance=1.5, distance_tolerance=0.20,
                                      center_tolerance=20, target=DEFAULT_FOLLOW)
         self._target_revision = self._active_revision = 0
+        self._searched_for_person = False
         self._stop_pending = None
         self.grip_pending = False
         self.operator_status = ""
@@ -160,12 +162,12 @@ class Brain(DirectCommands):
             return self._mechanism_face
         if self.state == "FIND_PERSON" or (self.state in ("DRIVE", "FOLLOW") and self.search_rate):
             return "searching"
-        if self.state == "FOLLOW":
-            return self._drive_face(*self.cmd) or "idle"
-        if self.state == "DRIVE":
-            if self.stuck > STUCK_AFTER or self.timer > FACE_LOST_AFTER:
+        if self.state in ("DRIVE", "FOLLOW"):
+            if self.state == "DRIVE" and (self.stuck > STUCK_AFTER or self.timer > FACE_LOST_AFTER):
                 return "worried"
-            return self._drive_face(*self.cmd) or "stopped"
+            if reaction == "happy":
+                return reaction
+            return self._drive_face(*self.cmd) or ("idle" if self.state == "FOLLOW" else "stopped")
         if reaction:
             return reaction
         if speaking:
@@ -188,13 +190,13 @@ class Brain(DirectCommands):
         # Die Browsersteuerung fährt direkt. Der Base-Watchdog kann schon gestoppt haben,
         # bevor robot.v und robot.w wieder auf Null gesetzt werden.
         base = getattr(self.robot, "base", None)
-        if base is not None and not base.moving:
+        if not getattr(self.robot, "drive_available", True) or (base is not None and not base.moving):
             return None
         return self._drive_face(getattr(self.robot, "v", 0), getattr(self.robot, "w", 0))
 
     def _say(self, key, **kw):
-        if face := FACE_STATUS.get(key):
-            self._react(face)
+        if (face := FACE_STATUS.get(key)) and (key != "here" or self.face != "happy"):
+            self.show_reaction(face)
         self.say(random.choice(LINES[key]).format(**kw))
 
     # --- Befehle (thread-sicher) ---
@@ -305,20 +307,22 @@ class Brain(DirectCommands):
             self._follow_settings.update(updates)
             return self._follow_settings.copy()
 
+    def apply_arm_light(self, enabled):
+        self.robot.set_arm_light(enabled)
+        if enabled:
+            self.show_reaction("light_on")
+        else:
+            self._clear_reaction("light_on")
+            self._keep_awake()
+
     def set_light(self, enabled):
         if type(enabled) is not bool:
             return "Armlampe konnte nicht geschaltet werden. Bitte Licht ein oder aus angeben."
         try:
-            self.robot.set_arm_light(enabled)
+            self.apply_arm_light(enabled)
         except (ValueError, RuntimeError, OSError) as exc:
             self.show_confusion()
             return f"Armlampe konnte nicht geschaltet werden. {exc}"
-        if enabled:
-            self._react("light_on")
-        else:
-            with self._face_lock:
-                if self._reaction == "light_on":
-                    self._reaction_until = 0.0
         return "Einschaltbefehl für die Armlampe gesendet." if enabled else "Ausschaltbefehl für die Armlampe gesendet."
 
     set_arm_light = set_light
@@ -386,7 +390,7 @@ class Brain(DirectCommands):
         if r.holding is not None or r.busy() or r.v or r.w or r.arm == "blocked":
             self._finish_fistbump("Arm oder Fahrbasis ist belegt. Bedienbefehl verworfen.")
             return
-        self._react("fistbump")
+        self.show_reaction("fistbump")
         try:
             r.offer_fistbump()
         except (ValueError, RuntimeError, OSError) as exc:
@@ -430,7 +434,10 @@ class Brain(DirectCommands):
                 self.q.put(("stop", None))
                 if self.goal == "bring":
                     self.robot.set_follow_appearance(None)
+            releasing_pad = not (v or w) and self._manual_face() is not None
             self.robot.drive(v, w)
+            if releasing_pad:
+                self.show_reaction("stopped")
 
     def _queue_if_current(self, generation, cmd, arg):
         # Eine vor Stopp begonnene Prüfung darf danach keinen Auftrag nachreichen.
@@ -462,7 +469,7 @@ class Brain(DirectCommands):
     def describe(self):
         if self._vision_off():
             return VISION_OFF_MESSAGE
-        self._react("curious")
+        self.show_reaction("curious")
         tools = ", ".join(self.robot.tools(max_age=5)) or "keine Werkzeuge"
         p = self.robot.person()
         if p:
@@ -472,7 +479,7 @@ class Brain(DirectCommands):
         return f"Auf dem Tisch: {tools}. Vorne: {person}. Zustand: {self.state}."
 
     def show_confusion(self):
-        self._react("confused")
+        self.show_reaction("confused")
 
     def set_listening(self, active):
         with self._face_lock:
@@ -500,11 +507,19 @@ class Brain(DirectCommands):
             self._local_speaking = active
             self._awake_at = self._clock()
 
-    def _react(self, face):
+    def show_reaction(self, face):
+        """Zeitlich begrenztes Emote setzen, auch aus einem HTTP- oder Arm-Thread."""
         with self._face_lock:
+            if self._stop_pending == "stop":
+                return
             self._reaction = face
             self._awake_at = self._clock()
             self._reaction_until = self._awake_at + FACE_REACTION_TIMES[face]
+
+    def _clear_reaction(self, face):
+        with self._face_lock:
+            if self._reaction == face:
+                self._reaction_until = 0.0
 
     def _keep_awake(self):
         with self._face_lock:
@@ -661,7 +676,7 @@ class Brain(DirectCommands):
                         self._mechanism_face = "releasing"
             else:
                 self._to("IDLE")
-                self._react("happy")
+                self.show_reaction("happy")
 
     def _recipient_ready(self):
         if (self.goal != "bring" or self._stop_pending or self._vision_off()
@@ -671,13 +686,14 @@ class Brain(DirectCommands):
         return recipient is not None and 0 < recipient[1] <= ARRIVE_AT and valid_scan(self.robot.scan())
 
     def _start_navigation(self, goal):
+        self._clear_reaction("happy")
         with self._control_lock:
             self._drive(0, 0)
             target = self._follow_settings["target"]
             self.robot.set_follow_appearance(target, lock_target=goal != "follow")
             self._active_revision = self._target_revision
             self.goal = goal
-        self.search_complete = False
+        self.search_complete = self._searched_for_person = False
         self.last_offset, self.search_direction = None, 1.0  # ohne erste Sichtung links suchen
         self.search_rate = self.search_swept = 0.0
         self.release_to_recipient = False
@@ -686,21 +702,27 @@ class Brain(DirectCommands):
 
     def _search(self, settings):
         r = self.robot
+        if self.timer > FACE_LOST_AFTER:
+            self._clear_reaction("happy")
+        ambiguous = r.follow_ambiguous()
+        search_ready = not ambiguous and self.timer >= CAP_SEARCH_DELAY and r.follow_search_ready()
+        if search_ready:
+            self._searched_for_person = True
         remaining = math.radians(settings["search_angle"]) - self.search_swept
         if self.timer >= CAP_SEARCH_DELAY and remaining <= SEARCH_ANGLE_TOL:
             self.search_complete = True
         acquiring = self.goal == "come" and self.come_point is None
-        if acquiring and r.follow_ambiguous():
+        if acquiring and ambiguous:
             # Vor der ersten eindeutigen Sichtung gibt es noch keine zu schützende Zuordnung.
             with self._control_lock:
                 self._drive(0, 0)
                 if not self._stop_pending and self._active_revision == self._target_revision:
                     r.set_follow_appearance(settings["target"], lock_target=True)
         elif self.goal != "follow" and not acquiring and (
-                r.follow_ambiguous() or self.search_complete or self.timer >= SEARCH_TIMEOUT):
+                ambiguous or self.search_complete or self.timer >= SEARCH_TIMEOUT):
             self._to("IDLE")
             self._say("lost")
-        elif self.search_complete or self.timer < CAP_SEARCH_DELAY or not r.follow_search_ready():
+        elif self.search_complete or not search_ready:
             self._drive(0, 0)
         else:
             rate = min(CAP_SEARCH_W * settings["speed"] / FOLLOW_SPEED, remaining / SEARCH_COMMAND_HORIZON)
@@ -731,6 +753,13 @@ class Brain(DirectCommands):
             return
         if self.state == "FIND_PERSON":
             self._to("DRIVE")
+        if self._searched_for_person:
+            with self._control_lock:
+                if (not self._stop_pending and not self._vision_off()
+                        and self._active_revision == self._target_revision
+                        and not r.follow_ambiguous() and r.follow_person() is not None):
+                    self._searched_for_person = False
+                    self.show_reaction("happy")
         self.timer = self.search_swept = 0.0
         self.search_complete = False
         self._remember_follow_side(offset)
@@ -993,7 +1022,8 @@ class Brain(DirectCommands):
         if cmd == "stop":
             with self._control_lock:
                 self._drive(0, 0)
-                self._to("IDLE")
+                if self._stop_pending != "manual" or self.state != "IDLE":
+                    self._to("IDLE")
                 self._stop_pending = None
         elif cmd in ("fistbump", "grip", "open"):
             if arg != self._stop_generation:
@@ -1013,9 +1043,13 @@ class Brain(DirectCommands):
                     self._to("FIST_WAIT")
                 return
             try:
-                self._operator_message(r.operator_grip(cmd == "grip"))
+                message = r.operator_grip(cmd == "grip")
             except (ValueError, RuntimeError, OSError) as exc:
                 self._operator_message(str(exc))
+            else:
+                if arg == self._stop_generation:
+                    self.show_reaction("picking" if cmd == "grip" else "releasing")
+                self._operator_message(message)
         elif cmd in VISION_COMMANDS:
             if r.arm != "home" or r.busy():
                 return

@@ -4,7 +4,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError
 from urllib.request import build_opener, ProxyHandler, Request
 
@@ -41,6 +41,7 @@ class TableCameraFixture:
         r._handover_lock, r._handover_motion = threading.Lock(), None
         r.base, r.v, r.w = None, 0, 0
         r.front_view, r.front_active, r.table_active = None, False, False
+        r.vision_brain = None
         r.table_watchers, r.table_dets, r.table_frame, r._tools_cache = 0, [], None, None
 
 
@@ -142,6 +143,48 @@ class CalibrationWebTests(unittest.TestCase):
         self.api("/armcal/save", camera)
         self.assertEqual(self.api("/armcal/workspace"), saved)
         self.assertEqual(cal.read_record(self.path)[0]["arm_workspace"], saved["arm_workspace"])
+
+    def test_motor_controls_emit_only_successful_torque_changes(self):
+        robot = self.robot
+        show = self.enterContext(patch.object(robot.vision_brain, "show_reaction"))
+        path = "/armcal/control"
+        with self.assertRaises(HTTPError) as err:
+            self.api(path, {"action": "loose"})
+        self.assertEqual(err.exception.code, 409)
+
+        robot.arm_dev = Mock(teach_return_xyz=None)
+        torque = robot.arm_dev.torque
+        self.api("/armcal/status")
+        with self.assertRaises(HTTPError) as err:
+            self.api(path, {"action": "reset"})
+        self.assertEqual(err.exception.code, 409)
+        torque.assert_not_called()
+
+        torque.side_effect = OSError("USB getrennt")
+        with self.assertRaises(HTTPError) as err:
+            self.api(path, {"action": "loose"})
+        self.assertEqual(err.exception.code, 503)
+        self.assertFalse(self.api("/armcal/status")["loose"])
+        show.assert_not_called()
+
+        torque.side_effect = None
+        self.assertTrue(self.api(path, {"action": "loose"})["loose"])
+        with self.assertRaises(HTTPError) as err:
+            self.api(path, {"action": "loose"})
+        self.assertEqual(err.exception.code, 409)
+        show.assert_called_once_with("releasing")
+
+        torque.side_effect = OSError("USB getrennt")
+        with self.assertRaises(HTTPError) as err:
+            self.api(path, {"action": "reset"})
+        self.assertEqual(err.exception.code, 503)
+        self.assertTrue(self.api("/armcal/status")["loose"])
+        show.assert_called_once_with("releasing")
+
+        torque.side_effect = None
+        self.assertFalse(self.api(path, {"action": "reset"})["loose"])
+        self.assertEqual(torque.call_args_list, [call(False), call(False), call(True), call(True)])
+        self.assertEqual(show.call_args_list, [call("releasing"), call("holding")])
 
     def test_invalid_workspace_edits_keep_last_saved_profile(self):
         state = self.api("/armcal/workspace")

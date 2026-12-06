@@ -2,7 +2,7 @@ import math
 import unittest
 from unittest.mock import patch
 
-from brain import Brain, CAP_SEARCH_DELAY, CAP_TURN_CLEARANCE
+from brain import Brain, CAP_SEARCH_DELAY, CAP_TURN_CLEARANCE, FACE_REACTION_TIMES, LINES
 from robot import FakeRobot
 
 
@@ -11,12 +11,104 @@ class CapSearchTest(unittest.TestCase):
         self.robot = FakeRobot()
         self.robot.x, self.robot.y = 3.0, 3.0
         self.robot.obstacles = []
-        self.brain = Brain(self.robot, say=lambda text: None)
+        self.now = 0.0
+        self.said = []
+        self.brain = Brain(self.robot, say=self.said.append, clock=lambda: self.now)
+
+    def tick(self, dt):
+        self.now += dt
+        self.brain.tick(dt)
 
     def person_at(self, degrees, distance=2.0):
         angle = self.robot.th + math.radians(degrees)
         self.robot.person_pos = [self.robot.x + distance * math.cos(angle),
                                  self.robot.y + distance * math.sin(angle)]
+
+    def test_follow_celebrates_each_completed_search_once(self):
+        self.person_at(0)
+        self.brain.follow()
+        self.tick(0)
+        self.assertEqual(self.brain.face, "forward")
+        self.person_at(90)
+        self.tick(0.5)
+        self.person_at(0)
+        self.tick(0.05)
+        self.assertEqual(self.brain.face, "forward")
+
+        for _ in range(2):
+            self.person_at(90)
+            self.tick(CAP_SEARCH_DELAY)
+            self.assertEqual(self.brain.face, "searching")
+            self.person_at(0)
+            self.tick(0.05)
+            self.assertEqual(self.brain.face, "happy")
+            self.assertGreater(self.robot.v, 0)
+            self.tick(FACE_REACTION_TIMES["happy"] - 0.1)
+            self.assertEqual(self.brain.face, "happy")
+            self.tick(0.2)
+            self.assertEqual(self.brain.face, "forward")
+
+    def test_stationary_search_waits_for_confirmed_target_and_valid_scan(self):
+        self.person_at(90)
+        self.brain.set_follow_settings(search_angle=0)
+        self.brain.follow()
+        self.tick(0)
+        self.tick(CAP_SEARCH_DELAY + 5)
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.person_at(0)
+        self.robot.person_appearance = "red_hair"  # falsches Ziel
+        self.tick(0.05)
+        self.assertNotEqual(self.brain.face, "happy")
+        self.robot.person_appearance = "white_cap"
+        self.robot.scan = lambda: []
+        self.tick(0.05)
+        self.assertNotEqual(self.brain.face, "happy")
+        del self.robot.scan
+        self.tick(0.05)
+        self.assertEqual(self.brain.face, "happy")
+        self.brain.stop()
+        self.assertEqual(self.brain.face, "stopped")
+
+    def test_follow_waiting_for_usable_camera_frames_does_not_count_as_search(self):
+        self.person_at(90)
+        self.robot.follow_search_ready = lambda: False  # Kamera liefert nur veraltete oder mehrdeutige Bilder
+        self.brain.follow()
+        self.tick(0)
+        self.tick(CAP_SEARCH_DELAY + 5)
+        self.assertEqual(self.brain.cmd, (0, 0))
+        del self.robot.follow_search_ready
+        self.person_at(0)
+        self.tick(0.05)
+        self.assertEqual(self.brain.face, "forward")
+
+    def test_nearby_recipient_found_after_search_keeps_happy_on_arrival(self):
+        self.person_at(90)
+        self.brain.come()
+        self.tick(0)
+        self.tick(CAP_SEARCH_DELAY)
+        self.person_at(0, distance=self.brain.follow_settings["stop_distance"])
+        self.tick(0.05)
+        self.assertEqual(self.brain.state, "IDLE")
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.assertEqual(self.brain.face, "happy")
+        self.assertIn(self.said[-1], LINES["here"])
+        self.tick(FACE_REACTION_TIMES["happy"] + 0.1)
+        self.assertEqual(self.brain.face, "idle")
+
+    def test_delivery_recipient_found_then_lost_again(self):
+        self.person_at(90)
+        self.brain.bring("pliers")
+        self.tick(0)
+        self.tick(CAP_SEARCH_DELAY)
+        self.person_at(0)
+        self.tick(0.05)
+        self.assertEqual(self.brain.face, "happy")
+        self.person_at(90)
+        self.tick(0.5)
+        self.assertEqual(self.brain.face, "worried")
+        self.person_at(0)
+        self.tick(0.05)
+        self.assertEqual(self.brain.face, "forward")
 
     def test_right_exit_then_turn_in_place_and_reacquire(self):
         self.person_at(-22, distance=2.0)

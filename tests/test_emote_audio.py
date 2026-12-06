@@ -58,6 +58,48 @@ class EmoteAudioTests(unittest.TestCase):
         self.assertEqual(self.render(GAP_FRAMES), bytes(GAP_FRAMES * FRAME_BYTES))
         self.assertEqual(self.render(), self.speech)
 
+    def test_manual_action_wakes_once_then_plays_its_own_cue_after_the_gap(self):
+        self.audio._sounds["picking"] = self.other_cue
+        self.audio.face("sleepy")
+        self.audio.face("picking")
+        self.assertEqual(self.render(), self.cue)
+        self.audio.face("picking")
+        self.assertEqual(self.render(GAP_FRAMES), bytes(GAP_FRAMES * FRAME_BYTES))
+        self.assertEqual(self.render(), self.other_cue)
+        self.audio.face("picking")
+        self.assertEqual(self.render(GAP_FRAMES + 1), bytes((GAP_FRAMES + 1) * FRAME_BYTES))
+
+    def test_sleepy_voice_wake_uses_its_signature_once_in_either_thread_order(self):
+        self.audio._sounds["surprised"] = self.other_cue
+        for clip in ("surprised", "listening"):
+            for first, second in ((self.audio.face, self.audio.wake), (self.audio.wake, self.audio.face)):
+                with self.subTest(clip=clip, first=first.__name__):
+                    self.audio.face("sleepy")
+                    first(clip)
+                    self.assertEqual(self.render(), self.cue)
+                    if first == self.audio.wake:
+                        self.audio.face("sleepy")  # vor dem Sprachstart abgelesenes Bild
+                    second(clip)
+                    self.audio.speech(self.speech)
+                    self.assertEqual(self.render(GAP_FRAMES), bytes(GAP_FRAMES * FRAME_BYTES))
+                    self.assertEqual(self.render(), self.speech)
+                    self.assertEqual(self.render(GAP_FRAMES), bytes(GAP_FRAMES * FRAME_BYTES))
+                    self.assertEqual(self.render(), bytes(FRAME_BYTES))
+
+    def test_wake_only_on_leaving_sleep_and_never_while_previewing(self):
+        self.audio.face("idle")
+        self.assertEqual(self.render(), bytes(FRAME_BYTES))
+        self.audio.face("listening")
+        self.audio.face("idle")
+        self.assertEqual(self.render(), bytes(FRAME_BYTES))
+        self.audio.face("sleepy")
+        self.audio.face("idle")
+        self.assertEqual(self.render(), self.cue)
+        self.audio.face("sleepy", preview=True)
+        self.audio.face("curious", preview=True)
+        self.assertEqual(self.render(GAP_FRAMES), bytes(GAP_FRAMES * FRAME_BYTES))
+        self.assertEqual(self.render(), self.other_cue)
+
     def test_preview_plays_each_shipped_cue_with_a_half_second_gap(self):
         clips = []
         for name in CUE_NAMES:

@@ -20,6 +20,7 @@ class EmoteAudio:
         self._device = self._stream = None
         self._sounds = {}
         self._face = None
+        self._wake_face = None  # Aufwachwechsel, den Sprache oder Anzeigetakt bereits gemeldet hat
         self._pending = self._wake = self._cue = b""
         self._speech = bytearray()
         self._quiet = GAP_FRAMES
@@ -69,16 +70,32 @@ class EmoteAudio:
 
     def face(self, clip, *, preview=False):
         with self._lock:
-            if clip != self._face:
-                self._face = clip
-                name = "wake" if preview and clip == "listening" else clip
-                self._pending = self._sounds.get(name, b"")
+            if clip == self._face:
+                return
+            waking = not preview and self._face == "sleepy"
+            voice_announced = self._wake_face == clip
+            voice_expression = clip in ("surprised", "listening")
+            self._face = clip
+            self._wake_face = None
+            name = "wake" if preview and clip == "listening" else clip
+            self._pending = self._sounds.get(name, b"")
+            if waking and not voice_announced:
+                self._wake = self._sounds.get("wake", b"")
+                if voice_expression:
+                    self._wake_face = clip
+            if (waking or voice_announced) and voice_expression:
+                self._pending = b""
 
     def wake(self, clip):
         with self._lock:
-            self._face = clip
-            self._pending = b""
-            self._wake = self._sounds.get("surprised" if clip == "surprised" else "wake", b"")
+            # Der Anzeigetakt kann denselben Sprachstart bereits bemerkt haben.
+            if self._wake_face == clip and self._face == clip:
+                self._wake_face = None
+                return
+            self._wake_face = clip if self._face != clip else None
+            if clip in ("surprised", "listening"):
+                self._pending = b""
+            self._wake = self._sounds.get("wake", b"")
 
     def speech(self, pcm):
         if self._stream is not None:

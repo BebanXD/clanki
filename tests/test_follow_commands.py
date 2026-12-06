@@ -180,6 +180,24 @@ class DriveSettingsHTTPTest(unittest.TestCase):
         self.abort.assert_not_called()
         self.assertEqual((self.robot.v, self.robot.w), (0, 0))
 
+    def test_controller_arrows_and_stop_reach_the_live_face(self):
+        self.start_server(manual_drive=self.brain.drive_manually, stop=self.brain.stop)
+        for forward, turn, face in ((1, 0, "forward"), (-1, 0, "reverse"),
+                                    (0, 1, "turn_left"), (0, -1, "turn_right")):
+            with self.subTest(face=face):
+                path = f"/drive?forward={forward}&turn={turn}"
+                for _ in range(2):  # gedrückt halten
+                    self.assertEqual(self.request("POST", path)[0], 204)
+                    self.brain.tick(.05)
+                    self.assertEqual(self.brain.face, face)
+
+        self.assertEqual(self.request("POST", "/drive?forward=0&turn=0")[0], 204)
+        self.brain.tick(.05)
+        self.assertEqual((self.robot.v, self.robot.w), (0, 0))
+        self.assertEqual(self.brain.face, "stopped")
+        self.assertEqual(self.request("POST", "/stop")[0], 200)
+        self.assertEqual(self.brain.face, "stopped")
+
 
 if __name__ == "__main__":
     unittest.main()

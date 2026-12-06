@@ -1,8 +1,8 @@
 """Tischkamera. Rohpixel → radiale Entzerrung → Tischpunkt in Arm-x/y (m).
 
 Bildspiegelungen liegen ausschließlich in der Anzeige. Die vier physischen
-Referenzen folgen vom Arm aus dem Rand: oben rechts, oben links, unten links,
-unten rechts. Arm-x zeigt vorwärts, Arm-y nach links.
+Referenzen folgen vom Arm aus im Uhrzeigersinn: oben rechts, unten rechts,
+unten links, oben links. Arm-x zeigt vorwärts, Arm-y nach links.
 """
 import math
 from copy import deepcopy
@@ -11,8 +11,10 @@ import cv2
 import numpy as np
 
 
-TABLE_MARKS = [(0.35, -0.15), (0.35, 0.15), (0.12, 0.15), (0.12, -0.15)]
-CAMERA_FIELDS = ("camera_x_m", "camera_y_m", "camera_height_m", "table_height_m")
+TABLE_MARKS = [(0.35, -0.15), (0.12, -0.15), (0.12, 0.15), (0.35, 0.15)]
+CORNER_NAMES = ("oben rechts", "unten rechts", "unten links", "oben links")
+PROFILE_VERSION = 2
+SIZE_FIELDS = ("table_length_mm", "table_width_mm")
 MAX_CURVATURE = 0.3  # Kalibrierknopf: bei |k| <= 0,3 bleibt die radiale Abbildung bis zur Bildecke umkehrbar
 LEGACY_JAW_HEIGHT_M = 0.025  # bisherige automatische Einmessfahrt, 25 mm über Tisch
 
@@ -46,6 +48,46 @@ def _points(values, name, lengths):
             raise ValueError(f"{name}, Ecke {i}: Koordinaten fehlen.")
         result.append([_number(n, name) for n in point])
     return result
+
+
+def _camera_gap(profile):
+    if "camera_gap_m" in profile:
+        if profile["camera_gap_m"] is None:
+            return None
+        gap = _number(profile["camera_gap_m"], "Kameraabstand über der Tischfläche")
+        if gap <= 0:
+            raise ValueError("Der Kameraabstand über der Tischfläche muss positiv sein.")
+        return gap
+    cam, table = profile.get("camera_height_m"), profile.get("table_height_m")
+    if cam is None or table is None:
+        return None
+    cam, table = _number(cam, "Kamerahöhe"), _number(table, "Tischhöhe")
+    return cam - table if cam > table >= 0 else None
+
+
+def _ordered_pairs(profile, raw, arm):
+    version = profile.get("version", 1)
+    if type(version) is not int or version not in (1, PROFILE_VERSION):
+        raise ValueError("Unbekannte Version der Tischkalibrierung.")
+    if version == 1:  # Früher 1 OR, 2 OL, 3 UL, 4 UR. Beide Hälften jedes Messpaares mitnehmen.
+        order = (0, 3, 2, 1)
+        return [raw[i] for i in order], [arm[i] for i in order]
+    return raw, arm
+
+
+def _dimensions(arm):
+    xy = np.asarray([p[:2] for p in arm], dtype=float)
+    return {name: float(np.linalg.norm(xy[end] - xy[0])) for name, end in zip(SIZE_FIELDS, (1, 3))}
+
+
+def _resize(arm, dimensions, requested):
+    xy = np.asarray([p[:2] for p in arm], dtype=float)
+    # In der Basis der tatsächlich vermessenen Kanten skalieren; auch ein schiefes Viereck bleibt zugeordnet.
+    edges = xy[[1, 3]] - xy[0]
+    local = np.linalg.solve(edges.T, (xy - xy[0]).T).T
+    scaled_edges = np.asarray([[requested[key] / dimensions[key]] for key in SIZE_FIELDS]) * edges
+    resized = xy[0] + local @ scaled_edges
+    return [point.tolist() + original[2:] for point, original in zip(resized, arm)]
 
 
 def _convex(points, name):
@@ -126,9 +168,8 @@ class TableCalibration:
         center = np.mean([p[:2] for p in corners], axis=0) / 1000 if corners else np.mean(TABLE_MARKS, axis=0)
         self.table_center_m = np.asarray(profile.get("table_center_m", center), dtype=float)
         self.camera_xy_m = np.array([profile.get(k) if profile.get(k) is not None else c
-                                     for k, c in zip(CAMERA_FIELDS[:2], self.table_center_m)])
-        self.camera_height = profile.get("camera_height_m")
-        self.table_height = profile.get("table_height_m")
+                                     for k, c in zip(("camera_x_m", "camera_y_m"), self.table_center_m)])
+        self.camera_gap_m = _camera_gap(profile)
 
     @classmethod
     def from_record(cls, record):
@@ -141,9 +182,9 @@ class TableCalibration:
         height_m = _number(height_m, "Höhe über der Tischfläche")
         if height_m == 0:
             return 1.0
-        if self.camera_height is None or self.table_height is None:
-            raise ValueError("Für Punkte über dem Tisch Kamera- und Tischhöhe über Boden angeben.")
-        gap = self.camera_height - self.table_height
+        gap = self.camera_gap_m
+        if gap is None:
+            raise ValueError("Für Punkte über dem Tisch den Kameraabstand zur Tischfläche angeben.")
         if not 0 <= height_m < gap or math.isclose(height_m, gap, abs_tol=1e-12):
             raise ValueError("Prüfhöhe muss zwischen Tisch und Kamera liegen.")
         return 1 - height_m / gap
@@ -174,7 +215,7 @@ def corner_order(arm_mm):
     xy = np.asarray([p[:2] for p in arm_mm], dtype=float)
     delta = (xy - xy.mean(0)) / np.maximum(np.ptp(xy, axis=0), 1)
     i = int(np.argmax(delta[:, 0] - delta[:, 1]))
-    ring = np.argsort(np.arctan2(delta[:, 1], delta[:, 0])).tolist()
+    ring = np.argsort(-np.arctan2(delta[:, 1], delta[:, 0])).tolist()
     start = ring.index(i)
     return ring[start:] + ring[:start]
 
@@ -193,29 +234,35 @@ def _legacy_refs(record, size):
         return [raw[i] for i in order], [arm_mm[i] for i in order], "manual"
     # Auto-Einmessungen haben keine ROI und keine gespeicherten Rohklicks. Vier virtuelle
     # Anker aus der vorhandenen Abbildung machen das Raster im Editor darstellbar.
-    if arm_mm:
+    profile = record.get("table_camera", {})
+    physical = profile.get("arm_mm")
+    if physical:
+        _, refs = _ordered_pairs(profile, [None] * 4, physical)
+    elif arm_mm:
         xy = np.asarray([p[:2] for p in arm_mm])
         (x0, y0), (x1, y1) = xy.min(0), xy.max(0)
-        refs = [[x1, y0], [x1, y1], [x0, y1], [x0, y0]]
+        refs = [[x1, y0], [x0, y0], [x0, y1], [x1, y1]]
     else:
         refs = [[1000 * x, 1000 * y] for x, y in TABLE_MARKS]
-    raw = model.arm_to_raw(np.asarray(refs) / 1000)
+    raw = model.arm_to_raw(np.asarray([p[:2] for p in refs]) / 1000)
     # Virtuelle Ecken außerhalb des Kamerabilds: einen sichtbaren Bildbereich verwenden.
-    if np.any(raw < 0) or np.any(raw > np.array(size) - 1):
+    if not physical and (np.any(raw < 0) or np.any(raw > np.array(size) - 1)):
         w, h = np.array(size) - 1
         raw = np.array([(w*.2, h*.2), (w*.8, h*.2), (w*.8, h*.8), (w*.2, h*.8)])
         refs = (1000 * model.raw_to_arm(raw)).tolist()
         order = corner_order(refs)
         return raw[order].tolist(), [refs[i] for i in order], "auto"
-    return raw.tolist(), np.asarray(refs).tolist(), "auto"
+    return raw.tolist(), [[float(v) for v in point] for point in refs], "auto"
 
 
 def draft_from_record(record, image_size):
     size = _size(image_size)
     saved = record.get("table_camera", {})
+    default_mirror = not saved and record.get("H") is None
     old_size = tuple(saved.get("image_size", size))
     if saved.get("raw_pixels") is not None and saved.get("arm_mm"):
-        raw, arm, source = deepcopy(saved["raw_pixels"]), deepcopy(saved["arm_mm"]), saved.get("reference_source", "manual")
+        raw, arm = _ordered_pairs(saved, deepcopy(saved["raw_pixels"]), deepcopy(saved["arm_mm"]))
+        source = saved.get("reference_source", "manual")
     else:
         raw, arm, source = _legacy_refs(record, old_size)
     if old_size != size:
@@ -225,10 +272,11 @@ def draft_from_record(record, image_size):
         else:
             raw = [None] * 4
     return {
-        "image_size": list(size), "raw_pixels": raw, "arm_mm": arm, "reference_source": source,
+        "version": PROFILE_VERSION, "image_size": list(size), "raw_pixels": raw, "arm_mm": arm,
+        "reference_source": source, **_dimensions(arm),
         "curvature": saved.get("curvature", 0.0),
-        "mirror_x": saved.get("mirror_x", False), "mirror_y": saved.get("mirror_y", False),
-        **{key: saved.get(key) for key in CAMERA_FIELDS},
+        "mirror_x": saved.get("mirror_x", default_mirror), "mirror_y": saved.get("mirror_y", default_mirror),
+        "camera_x_m": saved.get("camera_x_m"), "camera_y_m": saved.get("camera_y_m"), "camera_gap_m": _camera_gap(saved),
     }
 
 
@@ -238,31 +286,39 @@ def record_from_draft(previous, draft, image_size):
         raise ValueError("Bildgröße hat sich geändert. Aktuelles Tischbild laden.")
     raw = _points(draft.get("raw_pixels"), "Bildpunkte", (2,))
     arm = _points(draft.get("arm_mm"), "Arm-Messpunkte", (2, 3))
+    raw, arm = _ordered_pairs(draft, raw, arm)
+    old = draft_from_record(previous, size)
     xy = np.asarray([p[:2] for p in arm])
-    if np.any(np.asarray(raw) < 0) or np.any(np.asarray(raw) > np.array(size) - 1):
-        raise ValueError("Bildpunkte müssen innerhalb des ursprünglichen Kamerabildes liegen.")
     _convex(raw, "Bildpunkte")
     _convex(xy, "Arm-Messpunkte")
-    if xy[:2, 0].mean() <= xy[2:, 0].mean() or xy[[1, 2], 1].mean() <= xy[[0, 3], 1].mean():
-        raise ValueError("Reihenfolge vom Arm: oben rechts, oben links, unten links, unten rechts.")
-    profile = {"image_size": list(size), "raw_pixels": raw, "arm_mm": arm}
+    if (xy[[0, 3], 0].mean() <= xy[[1, 2], 0].mean() or xy[[2, 3], 1].mean() <= xy[[0, 1], 1].mean()
+            or cv2.contourArea(np.float32(xy), oriented=True) >= 0):
+        raise ValueError("Reihenfolge vom Arm: " + ", ".join(CORNER_NAMES) + ".")
+    dimensions = _dimensions(arm)
+    requested = {key: _number(draft.get(key, value), key) for key, value in dimensions.items()}
+    if any(n <= 0 for n in requested.values()):
+        raise ValueError("Tischlänge und Tischbreite müssen positiv sein.")
+    same_xy = [p[:2] for p in old["arm_mm"]] == xy.tolist()
+    if same_xy and any(not math.isclose(requested[k], dimensions[k], rel_tol=1e-10) for k in SIZE_FIELDS):
+        arm = _resize(arm, dimensions, requested)
+        xy = np.asarray([p[:2] for p in arm])
+        _convex(xy, "Arm-Messpunkte")
+        same_xy = False
+    same = old["raw_pixels"] == raw and same_xy
+    virtual = same and old["reference_source"] == "auto" and arm == old["arm_mm"]
+    if not virtual and (np.any(np.asarray(raw) < 0) or np.any(np.asarray(raw) > np.array(size) - 1)):
+        raise ValueError("Bildpunkte müssen innerhalb des ursprünglichen Kamerabildes liegen.")
+    profile = {"version": PROFILE_VERSION, "image_size": list(size), "raw_pixels": raw, "arm_mm": arm,
+               **_dimensions(arm), "camera_gap_m": _camera_gap(draft)}
     for key in ("mirror_x", "mirror_y"):
-        if not isinstance(draft.get(key, False), bool):
+        if not isinstance(draft.get(key, old[key]), bool):
             raise ValueError("Spiegelung muss ein- oder ausgeschaltet sein.")
-        profile[key] = draft.get(key, False)
-    for key in CAMERA_FIELDS:
+        profile[key] = draft.get(key, old[key])
+    for key in ("camera_x_m", "camera_y_m"):
         profile[key] = None if draft.get(key) is None else _number(draft[key], key)
-    cam, table = profile["camera_height_m"], profile["table_height_m"]
-    if (cam is not None and cam <= 0) or (table is not None and table < 0):
-        raise ValueError("Kamerahöhe muss positiv sein, Tischhöhe darf bei null beginnen.")
-    if cam is not None and table is not None and cam <= table:
-        raise ValueError("Die Kamera muss über der Tischfläche liegen.")
     lens = RadialLens(size, draft.get("curvature", 0))
     profile["curvature"] = lens.k
-    old = draft_from_record(previous, size)
-    same = old["raw_pixels"] == raw and [p[:2] for p in old["arm_mm"]] == xy.tolist()
     same_size = previous.get("table_camera", {}).get("image_size", list(size)) == list(size)
-    virtual = same and old["reference_source"] == "auto" and arm == old["arm_mm"]
     profile["reference_source"] = "auto" if virtual else "manual"
     if virtual:
         # Ohne neue Eckmessungen gilt weiter die originale Messfahrt. Sie bleibt
@@ -282,7 +338,8 @@ def record_from_draft(previous, draft, image_size):
             raise ValueError("Keine eindeutige Tischabbildung möglich.")
         record["H"] = H.tolist()
     record.update(arm_mm=arm, pixels=corrected.tolist(), auto=False)
-    if (arm != old["arm_mm"] or record.get("z_table_mm") is None) and all(len(point) == 3 for point in arm):
+    z_changed = [p[2:] for p in arm] != [p[2:] for p in old["arm_mm"]]
+    if (z_changed or record.get("z_table_mm") is None) and all(len(point) == 3 for point in arm):
         record["z_table_mm"] = float(np.mean([point[2] for point in arm]))
     return record
 
@@ -295,8 +352,9 @@ def record_from_auto(previous, H, used_arm_mm, image_size, observation_height_m=
     fitted = np.asarray(H, dtype=float)
     if fitted.shape != (3, 3) or not np.isfinite(fitted).all() or np.linalg.matrix_rank(fitted) < 3:
         raise ValueError("Ungültige automatische Tischabbildung.")
-    profile = dict(previous.get("table_camera", {}))
-    profile["image_size"] = list(size)
+    profile = draft_from_record(previous, size)
+    if previous.get("H") is None:
+        profile.pop("arm_mm")  # Noch keine gemessenen Tischecken; Referenzen aus der Messfahrt gewinnen.
     source = {"H": fitted.tolist(), "height_m": _number(observation_height_m, "Messhöhe"),
               "image_size": list(size), "curvature": profile.get("curvature", 0.0)}
     return _auto_record(previous, profile, source, used_arm_mm)
@@ -304,8 +362,7 @@ def record_from_auto(previous, H, used_arm_mm, image_size, observation_height_m=
 
 def _auto_record(previous, profile, source, used_arm_mm):
     profile = dict(profile, auto_fit=source, reference_source="auto")
-    for key in ("raw_pixels", "arm_mm"):
-        profile.pop(key, None)
+    profile.pop("raw_pixels", None)  # Nach dem neuen Fit müssen die Bildanker neu projiziert werden.
     previous_model = TableCalibration.from_record(previous)
     if previous_model.H is not None:
         profile["table_center_m"] = previous_model.table_center_m.tolist()
@@ -327,9 +384,13 @@ def _auto_record(previous, profile, source, used_arm_mm):
     record = dict(previous, arm_mm=arm.tolist(),
                   pixels=None, auto=True, H=fitted.tolist(), table_camera=profile)
     model = TableCalibration.from_record(record)
-    if model.camera_height is not None and model.table_height is not None:
+    if model.camera_gap_m is not None:
         inv_scale = 1 / model._height_scale(source["height_m"])
         shift = model.camera_xy_m * (1 - inv_scale)
         to_plane = np.array([[inv_scale, 0, shift[0]], [0, inv_scale, shift[1]], [0, 0, 1]])
         record["H"] = (to_plane @ fitted).tolist()
+    profile["table_center_m"] = model.table_center_m.tolist()
+    if not profile.get("arm_mm"):
+        _, profile["arm_mm"], _ = _legacy_refs(record, size)
+    profile.update(_dimensions(profile["arm_mm"]))
     return record

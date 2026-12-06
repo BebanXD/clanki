@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from alignment import ToolPose
 from audio_volume import OutputVolume
+from base import LEFT, RIGHT
 from process_monitor import ProcessMonitor
 from web_controls import LIVE_FRAME_SCRIPT, SYSTEM_BODY, VISION_CONTROLS, VOLUME_CONTROL, VOLUME_CSS, VOLUME_SCRIPT
 from robot import DETECTION_FPS_DEFAULT, FIST_OFFER_RANGE_MM, TOOLS, valid_scan
@@ -1367,7 +1368,7 @@ def autocal(robot):
     Ausgleichs-Homographie samt festem Versatz Backe -> Greifermitte. Tischhöhe bleibt aus der letzten Einmessung
     (sieht die Kamera nicht). Speichert nur, wenn genau genug. Läuft im Hintergrund; Fortschritt in ARMCAL["msg"]."""
     import calibration_web as cal
-    from table_calibration import record_from_auto
+    from table_calibration import RadialLens, record_from_auto
     import numpy as np
     import vision
     import roarm
@@ -1384,7 +1385,7 @@ def autocal(robot):
             c, revision = cal.read_record(vision.CALIB)
         z_table = c.get("z_table_mm")
         if z_table is None:
-            ARMCAL["msg"] = "Erst einmal von Hand einmessen: die Tischhöhe kann die Kamera nicht messen."
+            ARMCAL["msg"] = "Für die automatische Messfahrt zuerst Arm-Z an den vier Tischmarken übernehmen und speichern."
             return
         if c.get("arm_mm"):  # Raster im Bereich der letzten Einmessung, etwas nach innen
             xy = np.array([p[:2] for p in c["arm_mm"]])
@@ -1395,7 +1396,7 @@ def autocal(robot):
         targets = [(x, y) for x in np.linspace(lo[0], hi[0], 3) for y in np.linspace(lo[1], hi[1], 3)
                    if AUTOCAL_REACH[0] <= math.hypot(x, y) <= AUTOCAL_REACH[1]]
         grab = robot.table_raw_frame
-        pix, used = [], []
+        pix, used, image_size = [], [], None
         with robot._arm_lock:
             for k, (x, y) in enumerate(targets):
                 checkpoint()
@@ -1419,6 +1420,9 @@ def autocal(robot):
                     continue  # nicht zur Ruhe gekommen oder nicht angekommen: Punkt auslassen
                 checkpoint(0.3)  # Kamera: ein frisches Bild nach dem Stillstand
                 closed = grab().copy()
+                if image_size is not None and closed.shape[1::-1] != image_size:
+                    raise ValueError("Bildgröße hat sich während der Einmessung geändert.")
+                image_size = closed.shape[1::-1]
                 checkpoint()
                 a.grip(False)
                 robot.manual_grip = False
@@ -1435,7 +1439,8 @@ def autocal(robot):
         if len(pix) < 6:
             ARMCAL["msg"] = f"Greifer nur an {len(pix)} von {len(targets)} Punkten im Bild gefunden. Sieht die Kamera den Tisch?"
             return
-        H, err, (off_a, off_b) = vision.fit_table_jaw(pix, [u[:2] for u in used])
+        lens = RadialLens(image_size, c.get("table_camera", {}).get("curvature", 0.0))
+        H, err, (off_a, off_b) = vision.fit_table_jaw(lens.corrected(pix), [u[:2] for u in used])
         good = sorted(err)[:max(3, len(err) - 2)]
         if H is None or np.mean(good) > AUTOCAL_MAX_MM:
             ARMCAL["msg"] = (f"Nicht genau genug (im Mittel {np.mean(good):.0f} mm), alte Einmessung bleibt. "
@@ -1448,7 +1453,7 @@ def autocal(robot):
             if cal.read_record(vision.CALIB)[1] != revision:
                 raise ValueError("Einmessung wurde inzwischen geändert. Bitte neu starten.")
             # H gehört zur Auflösung des entzerrten Bildes, die Backe lag über der Platte.
-            new = record_from_auto(c, H, used, closed.shape[1::-1], observation_height_m=AUTOCAL_Z / 1000)
+            new = record_from_auto(c, H, used, image_size, observation_height_m=AUTOCAL_Z / 1000)
             apply_calibration(robot, new)
         ARMCAL["msg"] = (f"Fertig: {len(pix)} Punkte, Abweichung im Mittel {np.mean(good):.1f} mm "
                          f"(höchstens {max(err):.0f} mm, Ausreißer zählen nicht). Backe sitzt {off_a} mm vor und "
@@ -1556,22 +1561,11 @@ def pi_temperature():
         return None
 
 
-def arm_temperatures(robot):
-    import calibration_web as cal
-    arm = getattr(robot, "arm_dev", None)
-    if arm is None:
-        return {"state": "disconnected", "celsius": [None] * 5}
-    if not cal.LOCK.acquire(blocking=False):
-        return arm.servo_temperatures(idle=False)
-    try:
-        if not robot._arm_lock.acquire(blocking=False):
-            return arm.servo_temperatures(idle=False)
-        try:
-            return arm.servo_temperatures(idle=True)
-        finally:
-            robot._arm_lock.release()
-    finally:
-        cal.LOCK.release()
+def drive_temperatures(robot):
+    drive_base = getattr(robot, "base", None)
+    if drive_base is None:
+        return {"state": "disconnected", "celsius": [None, None]}
+    return drive_base.servo_temperatures()
 
 
 WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
@@ -1593,15 +1587,15 @@ nav{position:sticky;top:0;z-index:5;background-color:var(--pico-background-color
     border-radius:.35rem;background:var(--pico-background-color);color:var(--pico-color);
     font-size:.8rem;line-height:1.45;box-shadow:0 .25rem .75rem #0005}
 .pi-temperature:is(:hover,:focus) > .pi-temperature-info{display:block;white-space:normal}
-.arm-temperature-item{max-inline-size:100%}
-.arm-temperatures{display:flex;align-items:baseline;flex-wrap:wrap;gap:.12rem .45rem;border:1px solid
+.drive-temperature-item{max-inline-size:100%}
+.drive-temperatures{display:flex;align-items:baseline;flex-wrap:wrap;gap:.12rem .45rem;border:1px solid
     var(--pico-muted-border-color);border-radius:.35rem;padding:.15rem .4rem;font-size:.77rem;line-height:1.35}
-.arm-temperatures dl{display:flex;flex-wrap:wrap;gap:.1rem .55rem;margin:0}
-.arm-temperatures dl>div{display:inline-flex;align-items:baseline;gap:.18rem;white-space:nowrap}
-.arm-temperatures dt,.arm-temperatures dd{margin:0}
-.arm-temperatures dt{color:var(--pico-muted-color)}
-.arm-temperatures dd{font-variant-numeric:tabular-nums}
-.arm-temperatures [hidden]{display:none}
+.drive-temperatures dl{display:flex;flex-wrap:wrap;gap:.1rem .55rem;margin:0}
+.drive-temperatures dl>div{display:inline-flex;align-items:baseline;gap:.18rem;white-space:nowrap}
+.drive-temperatures dt,.drive-temperatures dd{margin:0}
+.drive-temperatures dt{color:var(--pico-muted-color)}
+.drive-temperatures dd{font-variant-numeric:tabular-nums}
+.drive-temperatures [hidden]{display:none}
 nav ul{flex-wrap:wrap}
 nav a{white-space:nowrap}
 .grasp-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.35rem}
@@ -1629,9 +1623,8 @@ STATUS_SCRIPT = """<script>
     const status = document.getElementById("clanki-status");
     const temperature = document.getElementById("pi-temperature");
     const temperatureDetail = document.getElementById("pi-temperature-detail");
-    const armList = document.getElementById("arm-temperature-list");
-    const armDetails = document.querySelectorAll("[data-arm-temperature]");
-    const armMessage = document.getElementById("arm-temperature-message");
+    const driveReadings = document.querySelectorAll("[data-drive-temperature]");
+    const driveMessage = document.getElementById("drive-temperature-message");
     const decimal = new Intl.NumberFormat("de-DE", {maximumFractionDigits: 1});
 
     function show(connection, text) {
@@ -1645,17 +1638,14 @@ STATUS_SCRIPT = """<script>
         temperatureDetail.textContent = available ? `Aktuell ${decimal.format(celsius)} °C` : "Keine aktuelle Messung";
     }
 
-    function showArmTemperatures(sample) {
+    function showDriveTemperatures(sample) {
         const values = Array.isArray(sample?.celsius) ? sample.celsius : [];
-        const available = values.some(Number.isFinite);
-        armList.hidden = !available;
-        armMessage.hidden = available;
-        armDetails.forEach((element, index) => {
+        driveReadings.forEach((element, index) => {
             const value = values[index];
             element.textContent = Number.isFinite(value) ? `${decimal.format(value)} °C` : "— °C";
         });
-        armMessage.textContent = sample?.state === "unsupported" ? "— °C · Firmware ohne Temperaturdaten"
-            : sample?.state === "disconnected" ? "— °C · Kein Arm verbunden" : "— °C · Keine aktuelle Messung";
+        driveMessage.hidden = values.some(Number.isFinite);
+        driveMessage.textContent = sample?.state === "disconnected" ? "Fahrbasis nicht verbunden" : "Keine aktuelle Messung";
     }
 
     async function refresh() {
@@ -1665,15 +1655,15 @@ STATUS_SCRIPT = """<script>
                 signal: AbortSignal.timeout(2500),
             });
             if (!response.ok) throw new Error("Status nicht erreichbar");
-            const {text, cpu_celsius, arm_temperatures} = await response.json();
+            const {text, cpu_celsius, drive_temperatures} = await response.json();
             if (typeof text !== "string" || !text) throw new Error("Status fehlt");
             show("live", text);
             showTemperature(cpu_celsius);
-            showArmTemperatures(arm_temperatures);
+            showDriveTemperatures(drive_temperatures);
         } catch {
             show("offline", "Verbindung verloren");
             showTemperature(null);
-            showArmTemperatures(null);
+            showDriveTemperatures(null);
         } finally {
             setTimeout(refresh, 1000);
         }
@@ -1701,15 +1691,11 @@ def html(title, body, here=""):
 <strong>Raspberry Pi · CPU-Temperatur</strong><br>
 <span id=pi-temperature-detail>Keine aktuelle Messung</span><br>
 Drosselung ab 80 °C · Standardlimit 85 °C
-</span></span></li><li class=arm-temperature-item><div class=arm-temperatures role=group aria-label="Temperaturen der Armservos">
-<span>Armservos</span><span id=arm-temperature-message>— °C</span>
-<dl id=arm-temperature-list hidden>
-<div><dt title="Sockel · Servo 11">Sockel</dt><dd data-arm-temperature>— °C</dd></div>
-<div><dt title="Schulterantrieb · Servo 12">S1</dt><dd data-arm-temperature>— °C</dd></div>
-<div><dt title="Zweiter Schulterservo · Servo 13">S2</dt><dd data-arm-temperature>— °C</dd></div>
-<div><dt title="Ellbogen · Servo 14">Ellb.</dt><dd data-arm-temperature>— °C</dd></div>
-<div><dt title="Greifer · Servo 15">Griff</dt><dd data-arm-temperature>— °C</dd></div>
-</dl></div></li>
+</span></span></li><li class=drive-temperature-item><div class=drive-temperatures role=group aria-label="Temperaturen der Fahrservos">
+<span>Fahrservos</span><dl>
+<div><dt title="Servo {LEFT}">Links</dt><dd data-drive-temperature>— °C</dd></div>
+<div><dt title="Servo {RIGHT}">Rechts</dt><dd data-drive-temperature>— °C</dd></div>
+</dl><span id=drive-temperature-message hidden></span></div></li>
 <li>{VOLUME_CONTROL}</li></ul><ul>{nav}
 <li><button class=stop onclick="fetch('/stop',{{method:'POST'}}).then(r=>r.text()).then(t=>this.textContent=t)"
 >Stopp</button></li></ul></nav>
@@ -2041,7 +2027,7 @@ def calibration_api(robot, path, payload=None):
     if path == "/armcal/preview":
         new = cal.build_record(old, draft, size)
         position = robot.arm_dev.pos if robot.arm_dev else None
-        return cal.preview(new, draft, size, payload, position)
+        return cal.preview(new, size, payload, position)
     if path != "/armcal/save":
         raise ValueError("Unbekannte Aktion.")
     with calibration_access(robot, "save"):
@@ -2534,7 +2520,7 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
                 return
             if url.path == "/status":
                 self._json({"text": status_text(robot, brain), "cpu_celsius": pi_temperature(),
-                            "arm_temperatures": arm_temperatures(robot)})
+                            "drive_temperatures": drive_temperatures(robot)})
                 return
             if url.path == "/vision":
                 self._json(robot.vision_status())
@@ -2562,7 +2548,7 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
             if url.path in ("/armcal/state", "/armcal/status", "/armcal/raw.jpg", "/armcal/position", "/armcal/workspace"):
                 self._calibration(url.path)
                 return
-            if url.path in ("/calibration.css", "/calibration.js", "/workspace.js"):
+            if url.path in ("/calibration.css", "/calibration.js", "/workspace.js", "/setup3d.js"):
                 kind = "text/css" if url.path.endswith(".css") else "text/javascript"
                 with open(os.path.join(WEB, url.path[1:]), "rb") as f:
                     self._body(f.read(), kind + "; charset=utf-8")

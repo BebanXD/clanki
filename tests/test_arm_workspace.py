@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from arm_workspace import MotionDenied, Workspace, _joint_bounds
+from arm_workspace import L2, L3, MotionDenied, Workspace, _joint_bounds, elbow_position
 from roarm import FakeSerial, RoArm
 
 
@@ -20,6 +20,15 @@ def workspace(*zones, **settings):
 
 
 class GeometryTests(unittest.TestCase):
+    def test_preview_elbow_preserves_both_arm_lengths(self):
+        for tcp in ((220, 0, 100), (-180, 70, 130), (240, -190, -60)):
+            with self.subTest(tcp=tcp):
+                elbow = elbow_position(tcp)
+                self.assertAlmostEqual(math.dist((0, 0, 0), elbow), L2)
+                self.assertAlmostEqual(math.dist(elbow, tcp), L3)
+        self.assertIsNone(elbow_position((0, 0, 40)))
+        self.assertIsNone(elbow_position((600, 0, 100)))
+
     def test_taught_points_enclose_whole_keepout_and_clearance(self):
         data = zone("Tischbein", (220, -2, 95), (226, 2, 105))
         guard = workspace(data)

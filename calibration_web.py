@@ -9,6 +9,7 @@ import threading
 
 import numpy as np
 
+from arm_workspace import elbow_position
 from table_calibration import TableCalibration, draft_from_record, record_from_draft
 
 
@@ -74,7 +75,8 @@ def write_record(path, record):
 def state(record, revision, size, mechanics):
     draft = draft_from_record(record, size)
     draft.update({key: record.get(key, default) for key, default in mechanics.items()})
-    return {"draft": draft, "revision": revision, "calibrated": record.get("H") is not None}
+    return {"draft": draft, "revision": revision, "calibrated": record.get("H") is not None,
+            "z_table_mm": record.get("z_table_mm")}
 
 
 def finite(value):
@@ -108,24 +110,47 @@ def grip_target(xy, offset, side, along=0.0):
             xy[1] + offset[1] + side * cos_theta + along * sin_theta]
 
 
-def preview(record, draft, size, payload, arm_pos=None):
-    """Gitter und Greifziel aus demselben Kameramodell wie die Werkzeugerkennung."""
-    model = TableCalibration.from_record(record)
-    references = draft_from_record(record, size) if draft.get("reference_source") == "auto" else draft
-    corners = np.asarray([p[:2] for p in references["arm_mm"]], dtype=float)
-    lo, hi = corners.min(axis=0), corners.max(axis=0)
+def table_grid(model, corners):
+    """Rechtwinkliges Tischgitter ab Schraube 1. Für die Kamera zurück in Arm-mm umrechnen."""
+    origin = corners[0]
+    x_axis = corners[1] - origin
+    x_axis = x_axis / np.linalg.norm(x_axis)
+    axes = np.array([x_axis, [x_axis[1], -x_axis[0]]])
+    local = (corners - origin) @ axes.T
+    lo, hi = local.min(axis=0), local.max(axis=0)
     grid = []
     for dim, axis in enumerate("xy"):
-        # Etwa sechs Linien je Richtung; an glatten metrischen Koordinaten verankern.
-        span = max(hi[dim] - lo[dim], 1)
-        unit = 10 ** math.floor(math.log10(span / 5))
-        step = next(s * unit for s in (1, 2, 5, 10) if s * unit >= span / 5)
-        for value in np.arange(math.ceil(lo[dim] / step) * step, hi[dim] + 1e-8, step):
-            line = np.linspace(lo, hi, 33)
-            line[:, dim] = value
-            pixels = model.arm_to_raw(line / 1000)
-            grid.append({"axis": axis, "value_mm": float(value), "xy_mm": line[[0, -1]].tolist(),
+        spacing = max(hi[dim] - lo[dim], 1) / 5
+        unit = 10 ** math.floor(math.log10(spacing))
+        step = next(s * unit for s in (1, 2, 5, 10) if s * unit >= spacing)
+        for i in range(math.ceil(lo[dim] / step - 1e-10), math.floor(hi[dim] / step + 1e-10) + 1):
+            value = i * step
+            # Die vier gemessenen Marken dürfen leicht vom Rechteck abweichen.
+            crossings = []
+            for a, b in zip(local, np.roll(local, -1, axis=0)):
+                if abs(a[dim] - value) < 1e-8:
+                    crossings.append(a[1 - dim])
+                if min(a[dim], b[dim]) < value < max(a[dim], b[dim]):
+                    fraction = (value - a[dim]) / (b[dim] - a[dim])
+                    crossings.append(a[1 - dim] + fraction * (b[1 - dim] - a[1 - dim]))
+            if len(crossings) < 2 or max(crossings) - min(crossings) < 1e-8:
+                continue
+            ends = np.empty((2, 2))
+            ends[:, dim] = value
+            ends[:, 1 - dim] = min(crossings), max(crossings)
+            arm_ends = origin + ends @ axes
+            pixels = model.arm_to_raw(np.linspace(*arm_ends, 33) / 1000)
+            grid.append({"axis": axis, "value_mm": value, "xy_mm": arm_ends.tolist(),
                          "pixels": pixels.tolist()})
+    return {"origin_mm": origin.tolist(), "x_axis": axes[0].tolist(), "y_axis": axes[1].tolist()}, grid
+
+
+def preview(record, size, payload, arm_pos=None):
+    """Gitter und Greifziel aus demselben Kameramodell wie die Werkzeugerkennung."""
+    model = TableCalibration.from_record(record)
+    references = draft_from_record(record, size)
+    corners = np.asarray([p[:2] for p in references["arm_mm"]], dtype=float)
+    frame, grid = table_grid(model, corners)
 
     height = finite(payload.get("probe_height_mm", 0))
     pixel = payload.get("probe_pixel")
@@ -144,20 +169,24 @@ def preview(record, draft, size, payload, arm_pos=None):
                for a, b in zip(corners, np.roll(corners, -1, axis=0))]
     from roarm import TABLE_CLEAR
     grip_height = max(TABLE_CLEAR, record["grab_table_mm"])
-    project_at = grip_height if model.camera_height is not None and model.table_height is not None else 0
-    result = {"grid": grid, "outline": outline, "raw_corners": references["raw_pixels"],
+    gap = model.camera_gap_m
+    project_at = grip_height if gap is not None and 0 <= grip_height < 1000 * gap - 1e-8 else 0
+    z_table = record.get("z_table_mm")
+    result = {"table_frame": frame, "z_table_mm": z_table, "grid": grid, "outline": outline, "raw_corners": references["raw_pixels"],
               "arm_corners_mm": references["arm_mm"],
               "camera_xy_mm": (np.asarray(model.camera_xy_m) * 1000).tolist(),
               "probe": {"pixel": pixel, "xy_mm": xy.tolist(), "height_mm": height, "grip_mm": grip,
                         "grip_height_mm": grip_height, "grip_projected_height_mm": project_at,
                         "grip_pixel": model.arm_to_raw(np.asarray(grip) / 1000, project_at / 1000).tolist()},
               "arm": None}
-    if arm_pos is not None and record.get("z_table_mm") is not None:
-        height_arm = arm_pos[2] - record["z_table_mm"]
-        try:
-            pix = model.arm_to_raw(np.asarray(arm_pos[:2]) / 1000, height_arm / 1000)
-        except ValueError:
-            pass  # Ohne beide Höhen bleibt der Kameravergleich auf die Tischfläche beschränkt.
-        else:
-            result["arm"] = {"xy_mm": list(arm_pos[:2]), "height_mm": height_arm, "pixel": pix.tolist()}
+    if arm_pos is not None:
+        height_arm = arm_pos[2] - z_table if z_table is not None else None
+        pixel = None
+        if height_arm is not None:
+            try:
+                pixel = model.arm_to_raw(np.asarray(arm_pos[:2]) / 1000, height_arm / 1000).tolist()
+            except ValueError:
+                pass  # Gemessene Arm-XY bleiben auch ohne Höhenprojektion im Grundriss sichtbar.
+        result["arm"] = {"xy_mm": list(arm_pos[:2]), "xyz_mm": list(arm_pos[:3]), "elbow_mm": elbow_position(arm_pos),
+                         "height_mm": height_arm, "pixel": pixel}
     return result

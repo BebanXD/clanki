@@ -152,12 +152,14 @@ Kalibrierknöpfe Person: `PERSON_CONF`, `CAM_HFOV`, `PERSON_K`.
 
 ### Tischkamera und Greifer einmessen
 
-Im Clanki-Webmenü **Einmessen & Feinjustierung** (`/armcal`) liegen Livebild und kartesische Draufsicht nebeneinander. Der Ursprung liegt an der Arm-Basis. **+X** zeigt nach vorn, **+Y** nach links. Alle Maße im Menü sind Millimeter.
+Im Clanki-Webmenü **Einmessen & Feinjustierung** (`/armcal`) liegen Kamerabild und kartesische Draufsicht nebeneinander. Punkt **1** ist die Schraube an der fernen rechten Ecke aus Sicht des Arms. Hier liegt der Tischursprung **(0, 0) mm**. Im Graphen zeigt **+X** entlang der rechten Tischkante zum Arm, **+Y** rechtwinklig nach links. Die Felder „Arm X/Y/Z“ und die Sperrzonen verwenden weiterhin die Arm-Basis als Bezug. Alle Längen im Menü sind Millimeter.
 
-1. Vom Arm aus in dieser Reihenfolge messen und im Bild anklicken: **rechts oben → links oben → links unten → rechts unten**. „Oben“ bezeichnet die vom Arm entfernte Tischkante. Die Armkoordinaten pro Ecke lassen sich eintippen oder direkt am geführten Arm übernehmen. Bei umgekehrtem Kamerablick die Ansicht horizontal oder vertikal spiegeln.
+1. Die Greiferspitze auf die Schraube rechts oben setzen, die Armposition für Punkt **1** übernehmen und dieselbe Schraube im Bild anklicken. Dann im Uhrzeigersinn weitergehen: **2 rechts unten → 3 links unten → 4 links oben**. Neue Profile spiegeln die Kameraansicht horizontal und vertikal. Beide Schalter lassen sich einzeln an die Kameramontage anpassen.
 2. Die radiale Krümmung so justieren, dass die Gitterlinien an bekannten geraden Kanten auch *zwischen* den vier Marken stimmen. Mit einem zusätzlichen Prüfpunkt an einer bekannten Stelle die angezeigten X/Y-Werte vergleichen. Vier Eckpunkte allein bestimmen die Linsenkrümmung nicht.
-3. Kamera-X/Y sowie Kamera- und Tischhöhe über demselben Boden eintragen, sobald sie gemessen sind. Leere X/Y-Felder verwenden zunächst die Mitte der eingemessenen Fläche. Die vier Marken reichen für Punkte auf dem Tisch. Für die Projektion oberhalb des Tisches braucht das Modell beide Höhen.
-4. Versatz, Backenseite und Greifhöhe am Prüfpunkt einstellen. **Einmessung speichern** übernimmt das Kameramodell und die Mechanik gemeinsam. Der Greiftest im selben Menü verwendet die gespeicherten Werte und bewegt den Arm erst beim ausdrücklich ausgelösten Test.
+3. **Tischlänge** ist der Abstand von Marke 1 zu 2, **Tischbreite** der Abstand von 1 zu 4. Das Menü übernimmt die Maße aus den eingemessenen Marken. Beim Ändern eines Maßes bleibt Punkt 1 verankert. Für Punkte auf der Tischfläche genügen die vier Marken. Für einen erhöhten Greifer oder Prüfpunkt zusätzlich den senkrechten **Abstand Kamera über Tisch** eintragen. Das Modell korrigiert damit die Perspektive. Bei einer älteren Einmessung wird ein gültiger Abstand aus den bisherigen Bodenhöhen übernommen. Leere Kamera-X/Y-Felder verwenden vorläufig die Tischmitte.
+4. Versatz, Backenseite und Greifhöhe am Prüfpunkt einstellen. **Einmessung speichern** übernimmt das Kameramodell und die Mechanik gemeinsam. Für die automatische Messfahrt bestimmt Clanki die Höhe der Tischfläche im Arm-System aus den übernommenen Arm-Z-Werten der vier Marken. Der Greiftest im selben Menü verwendet die gespeicherten Werte und bewegt den Arm erst beim ausdrücklich ausgelösten Test.
+
+Über **3D-Ansicht** lässt sich der Aufbau um die Tischfläche drehen und zoomen. **+Z** zeigt von der Tischfläche nach oben. Die Ansicht zeigt die vier Marken, die Kamera, Prüfpunkt, Greifziel und die gespeicherten oder gerade bearbeiteten Sperrzonen. Bei verfügbarer Armposition stellt sie den Greifer an der zuletzt zurückgemeldeten Position dar. Den Ellbogen rekonstruiert sie aus der Geometrie des RoArm. Fehlen Höhen, kennzeichnet die Ansicht die betroffenen Positionen als XY-Projektionen. Ziehen oder Pfeiltasten drehen das Modell. Mausrad oder ± zoomen, **Ansicht zurücksetzen** stellt den Ausgangsblick wieder her.
 
 Die Kameraansicht zeigt das Rohbild mit dem projizierten Modell. Die Werkzeugerkennung arbeitet mit dem entsprechend entzerrten Bild. Frühere `calib.json`-Dateien bleiben lesbar. In der automatischen Einmessung zeigt der Editor aus der Abbildung errechnete Referenzpunkte, bis vier echte Tischmarken gesetzt werden.
 
@@ -179,7 +181,7 @@ Unter **Steuern** schließt **Greifen** die Backen an Ort und Stelle. Danach zei
 
 Für **Fistbump anbieten** den leeren Greifer zunächst mit freien Backen schließen und der Kamera die Hand zeigen. Bei der Meldung **Fistbump bereit** kann die Person den stillstehenden Greifer antippen. Stopp, Handverlust oder Zeitablauf beenden das Angebot. Die Simulation zeigt zusätzlich eine kurze Annäherung mit Abstand.
 
-Die Kopfzeile zeigt neben der Pi-Temperatur auch die fünf Armservos. Ein Strich steht für einen fehlenden oder veralteten Messwert. Die serienmäßige RoArm-M2-S-Firmware benötigt für Temperaturwerte über USB eine Erweiterung. [Firmware und Messwerte](firmware/README.md)
+Die Kopfzeile zeigt neben der Pi-Temperatur die Temperatur der beiden Fahrservos. Links ist Servo 11, rechts Servo 12. Ein Strich steht für einen fehlenden oder veralteten Messwert.
 
 Die **Armlampe** lässt sich unter **Steuern**, in der Konsole mit `light on` und `light off` oder per Sprache schalten. Das Bedienfeld zeigt den zuletzt über USB gesendeten Schaltbefehl.
 

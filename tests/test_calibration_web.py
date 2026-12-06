@@ -23,7 +23,8 @@ class TableCameraFixture:
 
     def __init__(self):
         self.frame = np.zeros((480, 640, 3), np.uint8)
-        self.corners = [[510, 85], [145, 75], [65, 390], [565, 395]]
+        # Physisch vom Arm aus: fern rechts, nah rechts, nah links, fern links.
+        self.corners = [[510, 85], [565, 395], [65, 390], [145, 75]]
         cv2.fillConvexPoly(self.frame, np.int32(self.corners), (149, 156, 162))
         for corner in self.corners:
             cv2.drawMarker(self.frame, corner, (30, 30, 30))
@@ -53,6 +54,7 @@ class CalibrationWebTests(unittest.TestCase):
         self.enterContext(patch.object(vision, "CALIB", str(self.path)))
         self.enterContext(patch.object(real_robot, "PICK_OFFSET", [0., 0.]))
         self.enterContext(patch.object(real_robot, "GRIP_SIDE", [10.]))
+        self.enterContext(patch.object(real_robot, "GRIP_ALONG", [0.]))
         self.enterContext(patch.dict(real_robot.ARMCAL, {"pairs": [], "arm": None, "loose": False,
                                                         "msg": ""}, clear=True))
         self.enterContext(patch.dict(real_robot.ARMTEST, {"running": False, "msg": ""}, clear=True))
@@ -79,16 +81,174 @@ class CalibrationWebTests(unittest.TestCase):
         with self.request(path, body) as response:
             return json.load(response)
 
+    def legacy_profile(self):
+        # V1 lief von fern rechts zuerst nach links. Dieses Profil stammt aus
+        # Arm-Messungen und ist gegenüber den Armachsen leicht gedreht.
+        arm = [[390, -120, -87], [150, -50, -91], [192, 94, -89], [432, 24, -86]]
+        raw_old = [self.fixture.corners[i] for i in (0, 3, 2, 1)]
+        arm_old = [arm[i] for i in (0, 3, 2, 1)]
+        h = cv2.getPerspectiveTransform(np.float32(raw_old), np.float32(arm_old)[:, :2].copy() / 1000)
+        record = {"H": h.tolist(), "pixels": raw_old, "arm_mm": arm_old, "z_table_mm": -113.,
+                  "pick_offset_mm": [-4., 7.], "grip_side_mm": 11., "grip_along_mm": 8., "grab_table_mm": 12.,
+                  "table_camera": {"image_size": [640, 480], "raw_pixels": raw_old, "arm_mm": arm_old,
+                                   "reference_source": "manual", "curvature": 0., "mirror_x": True, "mirror_y": False,
+                                   "camera_x_m": .27, "camera_y_m": -.04, "camera_height_m": 1.45, "table_height_m": .85}}
+        return arm, record
+
+    def test_existing_profiles_keep_physical_grip_and_height_after_migration(self):
+        arm, legacy = self.legacy_profile()
+        pixel = [301., 222.]
+        for profiled in (True, False):
+            with self.subTest(profiled=profiled):
+                old = dict(legacy)
+                if not profiled:
+                    old.pop("table_camera")
+                    # In diesen frühen Dateien durfte die erste Marke beliebig gewählt sein.
+                    old["arm_mm"] = [old["arm_mm"][i] for i in (2, 1, 0, 3)]
+                    old["pixels"] = [old["pixels"][i] for i in (2, 1, 0, 3)]
+                cal.write_record(self.path, old)
+                original = self.path.read_bytes()
+                state = self.api("/armcal/state")
+                draft = state["draft"]
+                self.assertEqual(draft["version"], 2)
+                self.assertEqual((draft["raw_pixels"], draft["arm_mm"]), (self.fixture.corners, arm))
+                self.assertAlmostEqual(draft["table_length_mm"], 250.)
+                self.assertAlmostEqual(draft["table_width_mm"], 150.)
+                if profiled:
+                    self.assertAlmostEqual(draft["camera_gap_m"], .60)
+                else:
+                    self.assertIsNone(draft["camera_gap_m"])
+                xy = cv2.perspectiveTransform(np.float64([[pixel]]), np.asarray(old["H"]))[0, 0]
+                expected_grip = cal.grip_target(xy * 1000, [-4., 7.], 11., 8.)
+                preview = self.api("/armcal/preview", {**state, "probe_pixel": pixel})
+                np.testing.assert_allclose(preview["probe"]["xy_mm"], xy * 1000)
+                np.testing.assert_allclose(preview["probe"]["grip_mm"], expected_grip)
+                self.assertEqual(self.path.read_bytes(), original)
+                saved = self.api("/armcal/save", state)
+                self.assertEqual(saved, self.api("/armcal/state"))
+                stored, _ = cal.read_record(self.path)
+                self.assertEqual(stored["H"], old["H"])
+                self.assertEqual(stored["z_table_mm"], old["z_table_mm"])
+                self.assertEqual(stored["table_camera"]["version"], 2)
+                model = self.robot._table[0].table_calibration
+                np.testing.assert_allclose(model.raw_to_arm(self.fixture.corners), np.array(arm)[:, :2] / 1000,
+                                           atol=1e-7)
+                np.testing.assert_allclose(real_robot.pick_mm(*model.raw_to_arm(pixel)), expected_grip)
+
+    def test_post_from_old_browser_maintains_pixel_pairs_and_submitted_measurement(self):
+        arm, old = self.legacy_profile()
+        cal.write_record(self.path, old)
+        revision = self.api("/armcal/state")["revision"]
+        draft = dict(old["table_camera"], pick_offset_mm=old["pick_offset_mm"],
+                     grip_side_mm=old["grip_side_mm"], grab_table_mm=old["grab_table_mm"])
+        # Der alte Browser hat gerade die damals zweite (jetzt vierte) Schraube neu gemessen.
+        draft["arm_mm"][1] = [435., 30., -88.]
+        arm[3] = draft["arm_mm"][1]
+        payload = {"revision": revision, "draft": draft, "probe_pixel": self.fixture.corners[3]}
+        preview = self.api("/armcal/preview", payload)
+        np.testing.assert_allclose(preview["probe"]["xy_mm"], arm[3][:2], atol=1e-4)
+        saved = self.api("/armcal/save", payload)
+        self.assertEqual(saved, self.api("/armcal/state"))
+        self.assertEqual((saved["draft"]["raw_pixels"], saved["draft"]["arm_mm"]), (self.fixture.corners, arm))
+        self.assertAlmostEqual(saved["draft"]["camera_gap_m"], .60)
+
+    def test_legacy_auto_profile_keeps_original_measurements_and_arm_coordinates(self):
+        arm, old = self.legacy_profile()
+        old.pop("table_camera")
+        # Bei einer Messfahrt enthält arm_mm die Messreihe, nicht die vier virtuellen Anzeigenummern.
+        old.update(pixels=None, auto=True, arm_mm=arm + [[270., -25., -89.], [320., 60., -89.]])
+        cal.write_record(self.path, old)
+        state = self.api("/armcal/state")
+        self.assertEqual(state["draft"]["reference_source"], "auto")
+        probe = [315., 240.]
+        expected = cv2.perspectiveTransform(np.float64([[probe]]), np.asarray(old["H"]))[0, 0]
+        preview = self.api("/armcal/preview", {**state, "probe_pixel": probe})
+        np.testing.assert_allclose(preview["probe"]["xy_mm"], 1000 * expected)
+        self.assertEqual(self.api("/armcal/save", state), self.api("/armcal/state"))
+        record, _ = cal.read_record(self.path)
+        self.assertTrue(record["auto"])
+        self.assertIsNone(record["pixels"])
+        self.assertEqual(record["arm_mm"], old["arm_mm"])
+        self.assertEqual(record["H"], old["H"])
+
+    def test_measure_table_on_rotated_axes_and_preview_matches_saved_geometry(self):
+        arm, old = self.legacy_profile()
+        cal.write_record(self.path, old)
+        state = self.api("/armcal/state")
+        # Beide Längen ändern, ohne die vom Benutzer gemessene Ecke 1 zu verschieben.
+        state["draft"].update(table_length_mm=300., table_width_mm=180.)
+        origin = np.float64(arm[0][:2])
+        axis_x, axis_y = np.array([-.96, .28]), np.array([.28, .96])
+        second, fourth = origin + 300 * axis_x, origin + 180 * axis_y
+        corners = np.array([origin, second, second + 180 * axis_y, fourth])
+        preview = self.api("/armcal/preview", {**state, "probe_pixel": self.fixture.corners[1]})
+        frame = preview["table_frame"]
+        np.testing.assert_allclose(frame["origin_mm"], origin)
+        np.testing.assert_allclose(frame["x_axis"], axis_x)
+        np.testing.assert_allclose(frame["y_axis"], axis_y)
+        np.testing.assert_allclose(np.array(preview["arm_corners_mm"])[:, :2], corners)
+        np.testing.assert_allclose(preview["probe"]["xy_mm"], second, atol=1e-4)
+        for line in preview["grid"]:
+            axis = axis_x if line["axis"] == "x" else axis_y
+            np.testing.assert_allclose((np.asarray(line["xy_mm"]) - origin) @ axis, line["value_mm"], atol=1e-6)
+        saved = self.api("/armcal/save", state)
+        self.assertEqual(saved, self.api("/armcal/state"))
+        np.testing.assert_allclose(np.asarray(saved["draft"]["arm_mm"])[:, 2], np.asarray(arm)[:, 2])
+        model = self.robot._table[0].table_calibration
+        np.testing.assert_allclose(model.raw_to_arm(self.fixture.corners) * 1000, corners, atol=1e-4)
+
+    def test_inconsistent_legacy_floor_heights_allow_table_preview_and_save(self):
+        _, legacy = self.legacy_profile()
+        self.robot.arm_dev = Mock(pos=(271., -37., 20.))
+        for camera_height in (.85, .72):
+            with self.subTest(camera_height=camera_height):
+                legacy["table_camera"]["camera_height_m"] = camera_height
+                cal.write_record(self.path, legacy)
+                state = self.api("/armcal/state")
+                self.assertIsNone(state["draft"]["camera_gap_m"])
+                preview = self.api("/armcal/preview", {**state, "probe_pixel": [300, 240]})
+                self.assertEqual(preview["arm"]["xy_mm"], [271., -37.])
+                self.assertEqual(preview["arm"]["height_mm"], 133.)
+                self.assertIsNone(preview["arm"]["pixel"])
+                self.assertEqual(preview["probe"]["grip_projected_height_mm"], 0)
+                saved = self.api("/armcal/save", state)
+                self.assertEqual(saved, self.api("/armcal/state"))
+                self.assertIsNone(saved["draft"]["camera_gap_m"])
+                self.assertEqual(cal.read_record(self.path)[0]["H"], legacy["H"])
+        self.robot.arm_dev.move.assert_not_called()
+
+    def test_explicit_gap_above_table_controls_elevated_probe_and_can_be_cleared(self):
+        state = self.api("/armcal/state")
+        state["draft"].update(raw_pixels=self.fixture.corners, camera_x_m=.27, camera_y_m=-.04, camera_gap_m=.5)
+        pixel = [370, 220]
+        floor = self.api("/armcal/preview", {**state, "probe_pixel": pixel})["probe"]["xy_mm"]
+        elevated = self.api("/armcal/preview", {**state, "probe_pixel": pixel, "probe_height_mm": 125})
+        center = np.array([270., -40.])
+        np.testing.assert_allclose(elevated["probe"]["xy_mm"], center + .75 * (np.asarray(floor) - center))
+        with self.assertRaises(HTTPError) as err:
+            self.api("/armcal/preview", {**state, "probe_pixel": pixel, "probe_height_mm": 500})
+        self.assertEqual(err.exception.code, 400)
+        saved = self.api("/armcal/save", state)
+        self.assertEqual(saved["draft"]["camera_gap_m"], .5)
+        saved["draft"]["camera_gap_m"] = None
+        self.api("/armcal/save", saved)
+        self.assertIsNone(self.api("/armcal/state")["draft"]["camera_gap_m"])
+
     def test_preview_save_reload_in_live_pipeline(self):
         with self.request("/armtest") as page:
-            self.assertIn(b"cal-camera", page.read())
+            html = page.read()
+            self.assertIn(b"cal-camera", html)
+            self.assertIn(b'src="/setup3d.js"', html)
+        with self.request("/setup3d.js") as script:
+            self.assertEqual(script.headers.get_content_type(), "text/javascript")
+            self.assertTrue(script.read())
         with self.request("/armcal/raw.jpg") as response:
             raw = cv2.imdecode(np.frombuffer(response.read(), np.uint8), cv2.IMREAD_COLOR)
             self.assertEqual(raw.shape, self.fixture.frame.shape)
         before = self.api("/armcal/state")
         draft = before["draft"]
         draft.update(raw_pixels=self.fixture.corners, curvature=0.16, mirror_x=True,
-                     camera_height_m=1., table_height_m=.45, pick_offset_mm=[5., -4.])
+                     camera_gap_m=.55, pick_offset_mm=[5., -4.])
         body = {"draft": draft, "revision": before["revision"], "probe_pixel": [300, 240], "probe_height_mm": 35}
         preview = self.api("/armcal/preview", body)
         self.assertEqual(len(preview["outline"]), 4)

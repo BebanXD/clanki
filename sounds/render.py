@@ -23,7 +23,7 @@ CUES = {
     "worried": ((0.065, 650, 595), (0.065, 660, 575), (0.095, 570, 490)),
     "surprised": ((0.135, 480, 1280), (0.072, 1290, 1120)),
     "sleepy": ((0.125, 530, 420), (0.180, 400, 290)),
-    "stopped": ((0.065, 810, 770), (0.085, 460, 420)),
+    "stopped": None,  # Ausgewählte Systempause aus stopped.wav übernehmen.
     "offering": ((0.088, 785, 780), (0.142, 1040, 1050)),
     "picking": ((0.075, 680, 435), (0.060, 910, 840)),
 }
@@ -64,10 +64,14 @@ def main():
     elapsed = 0.0
     for name, notes in CUES.items():
         volume = 0.15 if name == "sleepy" else 0.22
-        pcm = silence(EDGE_SILENCE) + silence(NOTE_GAP).join(
-            syllable(duration, start, end, volume) for duration, start, end in notes
-        ) + silence(EDGE_SILENCE)
-        write_wave(name, pcm)
+        if notes is None:
+            with wave.open(str(OUTPUT / f"{name}.wav"), "rb") as file:
+                pcm = file.readframes(file.getnframes())
+        else:
+            pcm = silence(EDGE_SILENCE) + silence(NOTE_GAP).join(
+                syllable(duration, start, end, volume) for duration, start, end in notes
+            ) + silence(EDGE_SILENCE)
+            write_wave(name, pcm)
         seconds = len(pcm) / (2 * RATE)
         print(f"{elapsed:6.3f}s  {name:<12} {seconds:.3f}s")
         preview.append(pcm)

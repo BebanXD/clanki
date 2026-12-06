@@ -100,7 +100,7 @@ Die Personenerkennung nutzt dort automatisch den Hailo-8 (`yolov8s_h8.hef`, ~11 
 
 ### Zielperson wählen und fahren
 
-Nach dem Einschalten wartet Clanki auf einen Auftrag. Auf der Seite „Fahren“ (`http://<pi>:8080/drive`) zuerst die **Zielperson** wählen. „Weiße Kappe“ ist voreingestellt. „Alle Personen“ erlaubt die Auswahl einer Person unabhängig vom Kopfmerkmal, „Rote Haare (Test)“ sucht nach roten Haaren. **Komm her** fährt einmal zur erfassten Position der Zielperson. **Folgen** fährt ihr fortlaufend nach. Auch „Bring mir …“ verwendet die gewählte Zielperson. Die Auswahl gilt für Browser, Tippbefehle und Sprache.
+Nach dem Einschalten wartet Clanki auf einen Auftrag. Auf der Seite „Steuern“ (`http://<pi>:8080/drive`) zuerst die **Zielperson** wählen. „Weiße Kappe“ ist voreingestellt. „Alle Personen“ erlaubt die Auswahl einer Person unabhängig vom Kopfmerkmal, „Rote Haare (Test)“ sucht nach roten Haaren. **Komm her** fährt einmal zur erfassten Position der Zielperson. **Folgen** fährt ihr fortlaufend nach. Auch „Bring mir …“ verwendet die gewählte Zielperson. Die Auswahl gilt für Browser, Tippbefehle und Sprache.
 
 Auf der Fahrseite gelten **Tempo** (0,05–0,30 m/s, anfangs 0,15 m/s) und **maximaler Suchwinkel** (0–180°, anfangs 180°) für alle Zielauswahlen, auch bei „Komm her“ und „Bring mir …“. Das Steuerkreuz nutzt dasselbe Tempo. Der **Stoppabstand beim Folgen** (0,6–3,0 m, anfangs 1,5 m) legt den Abstand für die kontinuierliche Verfolgung fest. Clanki bremst bereits 60 cm vor diesem Abstand ab. Für „Komm her“ und die Werkzeugübergabe gilt weiterhin ein eigener Ankunftsabstand von 0,75 m. Änderungen gelten im laufenden Betrieb auch für andere geöffnete Fahrseiten.
 
@@ -161,6 +161,8 @@ Im Clanki-Webmenü **Einmessen & Feinjustierung** (`/armcal`) liegen Livebild un
 
 Die Kameraansicht zeigt das Rohbild mit dem projizierten Modell. Die Werkzeugerkennung arbeitet mit dem entsprechend entzerrten Bild. Frühere `calib.json`-Dateien bleiben lesbar. In der automatischen Einmessung zeigt der Editor aus der Abbildung errechnete Referenzpunkte, bis vier echte Tischmarken gesetzt werden.
 
+Bei stillstehendem Arm lassen sich Einstellungen auch mit geschlossenem Greifer, bei gelösten Motoren und bei pausierter Erkennung speichern. Ist die Tischkamera offline, verwendet das Menü die Bildgröße aus der letzten Einmessung. Während einer Armbewegung zeigt der Speichern-Knopf den Grund für die Sperre. **Stopp** bricht die automatische Neun-Punkte-Einmessung ab. Der bereits an den Arm gesendete Schritt kann noch auslaufen. Das bisherige Profil bleibt beim Abbruch aktiv.
+
 ### Sperrvolumen und Greifer
 
 Unter **Einmessen & Feinjustierung → Sperrzonen** eine Zone benennen und die äußersten Punkte im Arm-Koordinatensystem in mm erfassen. Zwei diagonal gegenüberliegende Ecken reichen aus. Aus den kleinsten und größten X-, Y- und Z-Werten aller Punkte entsteht ein achsenparalleler Quader. Draufsicht und Seitenansicht zeigen seine Ausdehnung.
@@ -173,9 +175,13 @@ Der RoArm-Treiber prüft bei aktiven Zonen vor dem Senden die aktuelle Rückmeld
 
 Die Grenzen der Quader werden beim Laden oder Speichern einmal aus den Messpunkten ermittelt. Pro Fahrt deckt die Prüfung den Weg mit Abschnitten von höchstens 12 mm ab und vergleicht die zusammengefassten Gelenk- und Greiferhüllen mit den gespeicherten Quadern. Zusätzliche Lehrpunkte im selben Quader verursachen während der Fahrt keinen zusätzlichen Rechenaufwand. Für einen freien Weg von 119 mm dauerte die reine Geometrieprüfung auf einem AMD64-Entwicklungsrechner rund 0,13 ms bei einer Zone, 0,22 ms bei acht und 0,55 ms bei 32 Zonen (Python 3.12, Median aus sieben Reihen à 150 Aufrufen). Die USB-Rückmeldung kommt hinzu. Eine Zeitmessung auf dem Pi steht aus.
 
-Unter **Fahren** schließt **Greifen** die Backen an Ort und Stelle. **Loslassen** öffnet einen manuell geschlossenen Greifer wieder. Für **Fistbump anbieten** den leeren Greifer zunächst mit freien Backen schließen und der Kamera die Hand zeigen. Bei der Meldung **Fistbump bereit** kann die Person den stillstehenden Greifer antippen. Stopp, Handverlust oder Zeitablauf beenden das Angebot. Die Simulation zeigt zusätzlich eine kurze Annäherung mit Abstand.
+Unter **Steuern** schließt **Greifen** die Backen an Ort und Stelle. Danach zeigt derselbe Knopf **Loslassen**. Zur Handführung den Arm abstützen und daneben **Motoren lösen** wählen. Über **Motoren festsetzen** endet die Handführung. Bei aktiven Sperrzonen führt man den Arm dafür von Hand an die angezeigte Freigabeposition zurück.
 
-Die **Armlampe** lässt sich auf der Fahrseite, in der Konsole mit `light on` und `light off` oder per Sprache schalten. Die Fahrseite zeigt den zuletzt über USB gesendeten Schaltbefehl.
+Für **Fistbump anbieten** den leeren Greifer zunächst mit freien Backen schließen und der Kamera die Hand zeigen. Bei der Meldung **Fistbump bereit** kann die Person den stillstehenden Greifer antippen. Stopp, Handverlust oder Zeitablauf beenden das Angebot. Die Simulation zeigt zusätzlich eine kurze Annäherung mit Abstand.
+
+Die Kopfzeile zeigt neben der Pi-Temperatur auch die fünf Armservos. Ein Strich steht für einen fehlenden oder veralteten Messwert. Die serienmäßige RoArm-M2-S-Firmware benötigt für Temperaturwerte über USB eine Erweiterung. [Firmware und Messwerte](firmware/README.md)
+
+Die **Armlampe** lässt sich unter **Steuern**, in der Konsole mit `light on` und `light off` oder per Sprache schalten. Das Bedienfeld zeigt den zuletzt über USB gesendeten Schaltbefehl.
 
 Webcam eines anderen Rechners übers Netz schicken (Empfänger: `--cam 'udp://[::]:5000?overrun_nonfatal=1&fifo_size=500000'`):
 

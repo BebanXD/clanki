@@ -73,6 +73,43 @@ class OperatorTests(unittest.TestCase):
         self.r.holding = "ratchet"
         self.assertIn("Werkzeug", command(self.b, "fistbump"))
         self.assertIn("Werkzeug", command(self.b, "grip"))
+
+    def test_panel_selects_one_action_and_drops_duplicate_or_stopped_grips(self):
+        from real_robot import operator_controls
+        state = lambda: operator_controls(self.r, self.b, True)
+        self.assertEqual(state()["grip_action"], "grip")
+        command(self.b, "grip")
+        self.assertFalse(state()["grip_available"])
+        command(self.b, "grip")
+        self.assertEqual(self.b.q.qsize(), 1)
+        self.b.stop()
+        self.advance(.05)
+        self.assertTrue(state()["grip_available"])
+        self.assertFalse(self.r.manual_grip)
+        command(self.b, "grip")
+        self.advance(.05)
+        self.assertEqual(state()["grip_action"], "release")
+        command(self.b, "grip")
+        self.assertTrue(self.b.q.empty())
+        command(self.b, "release")
+        self.advance(.05)
+        self.assertEqual(state()["grip_action"], "grip")
+
+    def test_panel_offers_release_for_handover_or_recovery(self):
+        from real_robot import operator_controls
+        self.r.arm = "blocked"
+        self.assertEqual(operator_controls(self.r, self.b, True)["grip_action"], "release")
+        self.r.holding, self.r.arm = "pliers", "handover"
+        self.b._to("HANDOVER")
+        self.assertTrue(operator_controls(self.r, self.b, True)["grip_available"])
+        command(self.b, "release")
+        command(self.b, "release")
+        self.assertEqual(self.b.q.qsize(), 1)
+        self.assertFalse(operator_controls(self.r, self.b, True)["grip_available"])
+        self.advance(.05)
+        controls = operator_controls(self.r, self.b, True)
+        self.assertEqual(controls["grip_action"], "release")
+        self.assertFalse(controls["grip_available"])
         self.assertTrue(self.b.q.empty())
 
     def test_stop_supersedes_operator_command_still_in_queue(self):
@@ -174,8 +211,10 @@ class StationaryHardwareTests(unittest.TestCase):
 
     def test_page_exposes_gesture_and_live_outcome(self):
         page = drive_page()
-        for name in ('data-cmd="fistbump"', 'data-cmd="grip"', 'data-cmd="release"', "/operator-status"):
+        for name in ('data-cmd="fistbump"', "id=operator-grip", "id=operator-torque", "/operator-controls", "<h2>Steuern</h2>"):
             self.assertIn(name, page)
+        self.assertNotIn('data-cmd="grip"', page)
+        self.assertNotIn('data-cmd="release"', page)
 
     def test_driver_transport_only_reads_during_offer_and_only_moves_jaw_on_request(self):
         import roarm

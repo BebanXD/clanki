@@ -22,6 +22,10 @@ from pathlib import Path
 
 from arm_workspace import MotionDenied, Workspace, xyz
 
+TEMPERATURE_INTERVAL = 5.0  # s zwischen Messungen, gemeinsam für alle offenen Browser
+TEMPERATURE_MAX_AGE = 15.0
+EMPTY_TEMPERATURES = (None,) * 5  # Servos 11 bis 15 in der Reihenfolge der Firmware
+
 # Kalibrierknöpfe: an der echten Montage nachmessen
 Z_ABOVE = 120.0    # mm über der Arm-Basis: Anfahrhöhe über dem Werkzeug (nach der Einmessung: Tisch + ABOVE_TABLE)
 Z_GRAB = 20.0      # mm: Greifhöhe (nach der Einmessung: Tisch + GRAB_TABLE)
@@ -89,6 +93,25 @@ def find_port(exclude=()):
     return None
 
 
+class HandoverMotion:
+    """Freigabe einer Übergabe bis zum Stopp. Nur der kurze Schreibvorgang wird mit dem Stopp synchronisiert."""
+    def __init__(self):
+        self.stopped = threading.Event()
+        self._lock = threading.Lock()
+
+    def cancel(self):
+        with self._lock:
+            self.stopped.set()
+
+    def write_if_active(self, write, cmd):
+        with self._lock:
+            if self.stopped.is_set():
+                return False
+            if not write(cmd):
+                raise OSError("Übergabefahrt unvollständig an den Arm übertragen.")
+            return True
+
+
 class RoArm:
     def __init__(self, port, serial_cls=None, *, calibration_path=None):
         # Vor dem Öffnen des Ports laden, auch beim CLI-Start und bei der automatischen Portsuche.
@@ -102,6 +125,9 @@ class RoArm:
         self._io_lock = threading.RLock()
         self._feedback_stamp = None
         self._arm_light_enabled = None
+        self._temperature_wanted = threading.Event()
+        self._temperature_probe_after = 0.0
+        self._temperature_sample = (0.0, "missing", EMPTY_TEMPERATURES)
         self._manual = False
         self._return_pose = None
         # RTS/DTR nicht schalten: sonst startet der ESP32 im Arm beim Öffnen neu (so auch die Waveshare-Beispiele).
@@ -109,7 +135,7 @@ class RoArm:
         if serial_cls is None:
             import serial
 
-            self.s = serial.Serial(baudrate=115200, timeout=0.5)
+            self.s = serial.Serial(baudrate=115200, timeout=0.5, write_timeout=0.25)
             self.s.port, self.s.dtr, self.s.rts = port, False, False
             self.s.open()
         else:
@@ -156,22 +182,73 @@ class RoArm:
         data = (json.dumps(cmd, allow_nan=False) + "\n").encode()
         return self.s.write(data) == len(data)
 
-    def _read_feedback(self, timeout):
-        self._feedback_stamp = None
-        self.pos = None
+    def servo_temperatures(self, *, idle):
+        """Aktuelle °C je Servo. Wenn der Arm belegt ist, fragt der nächste reguläre T105 mit."""
+        now = time.monotonic()
+        if now >= self._temperature_probe_after:
+            self._temperature_wanted.set()
+        if idle and self._temperature_wanted.is_set() and self._io_lock.acquire(blocking=False):
+            try:
+                if self._temperature_wanted.is_set() and time.monotonic() >= self._temperature_probe_after:
+                    self._read_feedback(0.3, temperature_only=True)
+            except OSError:
+                self._temperature_sample = (time.monotonic(), "missing", EMPTY_TEMPERATURES)
+            finally:
+                self._io_lock.release()
+        stamp, state, values = self._temperature_sample
+        if time.monotonic() - stamp > TEMPERATURE_MAX_AGE:
+            state, values = "missing", EMPTY_TEMPERATURES
+        return {"state": state, "celsius": list(values)}
+
+    def _save_temperatures(self, msg):
+        values = msg["servo_celsius"]
+        if isinstance(values, list) and len(values) == 5:
+            readings = tuple(v if type(v) is int and 0 <= v <= 255 else None for v in values)
+        else:
+            readings = EMPTY_TEMPERATURES
+        state = "measured" if any(v is not None for v in readings) else "missing"
+        self._temperature_sample = (time.monotonic(), state, readings)
+
+    def _read_feedback(self, timeout, *, temperature_only=False):
+        if not temperature_only:
+            self._feedback_stamp = None
+            self.pos = None
+        query = {"T": 105}
+        temperatures = self._temperature_wanted.is_set() and time.monotonic() >= self._temperature_probe_after
+        if temperatures:
+            self._temperature_probe_after = time.monotonic() + TEMPERATURE_INTERVAL
+            self._temperature_wanted.clear()
+            query["servo_temperatures"] = True
         self.s.reset_input_buffer()
-        self._write({"T": 105})
+        if not self._write(query) and temperature_only:
+            raise OSError("Unvollständige Temperaturabfrage.")
         deadline = time.monotonic() + timeout
+        plain_reply = False
         while time.monotonic() < deadline:
+            if temperature_only and getattr(self.s, "in_waiting", None) == 0:
+                time.sleep(0.005)
+                continue
             try:
                 msg = json.loads(self.s.readline().decode(errors="replace"))
                 if not isinstance(msg, dict) or msg.get("T") != 1051:
                     continue
-                self.pos = xyz([msg[k] for k in ("x", "y", "z")])
+                pos = xyz([msg[k] for k in ("x", "y", "z")])
             except (ValueError, KeyError):
                 continue
+            if temperatures and "servo_celsius" in msg:
+                self._save_temperatures(msg)
+                if temperature_only:
+                    return msg
+            elif temperature_only:
+                # Der optionale Firmware-Stream kann vor der angeforderten Antwort eintreffen.
+                plain_reply = True
+                continue
+            self.pos = pos
             self._feedback_stamp = time.monotonic()
             return msg
+        if temperatures:
+            state = "unsupported" if plain_reply else "missing"
+            self._temperature_sample = (time.monotonic(), state, EMPTY_TEMPERATURES)
         return None
 
     def feedback(self):
@@ -204,7 +281,7 @@ class RoArm:
                 raise MotionDenied("Motoren sind zum Führen gelöst.")
             return self._start_pose()[0]
 
-    def send(self, **cmd):
+    def send(self, *, handover_motion=None, **cmd):
         """Letzte Schranke vor dem Schreiben eines Aktorbefehls, auch für direkte Aufrufe."""
         with self._io_lock:
             op = cmd.get("T")
@@ -237,6 +314,8 @@ class RoArm:
                     raise MotionDenied("Unzulässige Bewegungsgeschwindigkeit.")
                 if self._workspace.zones:
                     self._start_pose(target)
+                if handover_motion is not None:
+                    return handover_motion.write_if_active(self._write, cmd)
             elif op == 106:
                 self._validate_jaw(cmd.get("cmd"))
                 if self._workspace.zones:
@@ -299,7 +378,7 @@ class RoArm:
             for k, value in zip(("b", "s", "e", "t"), expected)
         )
 
-    def move(self, x, y, z, spd=SPEED, wait=True, *, exact=False):
+    def move(self, x, y, z, spd=SPEED, wait=True, *, exact=False, handover_motion=None):
         x, y, z = xyz((x, y, z))
         if Z_FLOOR is not None and z < Z_FLOOR:
             if exact:
@@ -317,7 +396,8 @@ class RoArm:
                 _, feedback = self._start_pose(goal)
                 jaw = feedback.get("t")
                 self._validate_jaw(jaw)
-            self.send(T=104, x=goal[0], y=goal[1], z=goal[2], t=jaw, spd=spd)
+            if self.send(T=104, x=goal[0], y=goal[1], z=goal[2], t=jaw, spd=spd, handover_motion=handover_motion) is False:
+                return False
             self.t = jaw
             if not wait:
                 return True
@@ -408,8 +488,8 @@ class RoArm:
         self.grip(False)
         self.move(x_mm, y_mm, Z_ABOVE)
 
-    def handover(self):
-        self.move(*HANDOVER, spd=SPEED_CARRY)
+    def handover(self, *, handover_motion=None):
+        self.move(*HANDOVER, spd=SPEED_CARRY, handover_motion=handover_motion)
 
     def rest(self):
         """In die Ruhepose (aus dem Kamerabild). Greifer bleibt, wie er ist. Steht der Arm tief, erst senkrecht hoch:

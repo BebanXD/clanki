@@ -61,15 +61,21 @@
     $("zone-remove").disabled = off || missing;
     $("zone-add").disabled = off || zones().length >= 32;
     const full = points().length >= 256;
-    const noReading = !arm.arm_available || arm.auto || arm.grip_running || arm.teach_running;
+    const reasons = arm.blocked || {};
+    const noReading = !arm.arm_available || Boolean(reasons.position);
     $("zone-capture").disabled = off || missing || full || noReading;
     $("zone-point-add").disabled = off || missing || full;
     $("zone-remeasure").disabled = off || noPoint || noReading;
-    $("zone-move").disabled = off || noReading || arm.loose || !validPoint(points()[pi]);
+    $("zone-move").disabled = off || !arm.arm_available || Boolean(reasons.move_point) || !validPoint(points()[pi]);
+    $("zone-move").title = reasons.move_point || "";
+    $("zone-capture").title = $("zone-remeasure").title = reasons.position || "";
     $("zone-point-remove").disabled = off || noPoint;
     $("zone-points").disabled = off || noPoint;
     inputs.forEach(input => { input.disabled = off || noPoint; });
-    $("zone-save").disabled = off || !dirty() || Boolean(problem()) || Boolean(arm.auto || arm.grip_running || arm.teach_running);
+    const saveReason = dirty() && reasons.save;
+    $("zone-save").disabled = off || !dirty() || Boolean(problem()) || Boolean(saveReason);
+    $("zone-save-reason").textContent = saveReason || "";
+    $("zone-save-reason").hidden = !saveReason;
   }
   function options(select, labels, index, empty) {
     select.replaceChildren(...(labels.length ? labels : [empty]).map((label, i) => new Option(label, i)));

@@ -185,24 +185,33 @@
     arm = next; controls();
   });
 
+  function boxCorners(box, vertical = false) {
+    const [x0, y0, z0] = box.min, [x1, y1, z1] = box.max;
+    return vertical ? [[x0,y0,z0], [x1,y0,z0], [x1,y0,z1], [x0,y0,z1]]
+      : [[x0,y0,z0], [x1,y0,z0], [x1,y1,z0], [x0,y1,z0]];
+  }
   function plotPoints() {
     const active = saved?.arm_workspace.zones ?? [];
-    return [...active, ...zones()].flatMap(z => z.points_mm.filter(validPoint));
+    return [...active, ...zones()].flatMap(z => {
+      const points = z.points_mm.filter(validPoint), b = bounds(points);
+      return b ? [...points, ...boxCorners(b)] : [];
+    });
   }
-  function drawFootprints(ctx, project) {
+  function drawFootprints(ctx, project, vertical = false) {
     if (!saved) return;
     const active = saved.arm_workspace.zones;
     function box(z, index, pending) {
       const b = bounds(z.points_mm);
       if (!b) return;
-      const a = project(b.min), c = project(b.max);
-      const left = Math.min(a[0], c[0]), top = Math.min(a[1], c[1]);
-      const w = Math.abs(c[0] - a[0]), h = Math.abs(c[1] - a[1]);
+      const polygon = boxCorners(b, vertical).map(project);
       ctx.fillStyle = pending ? "rgba(255,195,103,.13)" : "rgba(255,110,121,.19)";
       ctx.strokeStyle = pending ? "#ffd381" : "#ff8590";
       ctx.setLineDash(pending ? [5, 3] : []); ctx.lineWidth = 2;
-      ctx.fillRect(left, top, w, h); ctx.strokeRect(left, top, w, h);
-      ctx.fillStyle = ctx.strokeStyle; ctx.fillText("S" + (index + 1), left + 3, top + 14);
+      ctx.beginPath(); ctx.moveTo(...polygon[0]);
+      for (const p of polygon.slice(1)) ctx.lineTo(...p);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      const [x, y] = polygon.reduce((a, b) => a[1] < b[1] ? a : b);
+      ctx.fillStyle = ctx.strokeStyle; ctx.fillText("S" + (index + 1), x + 3, y + 14);
     }
     ctx.save();
     active.forEach((z, i) => box(z, i, false));
@@ -251,7 +260,7 @@
     ctx.moveTo(12, oz); ctx.lineTo(w - 12, oz); ctx.moveTo(ox, 10); ctx.lineTo(ox, h - 10); ctx.stroke();
     ctx.fillStyle = "#dce6e9"; ctx.fillText("+X →", w - 39, oz - 4); ctx.fillText("+Z ↑", ox + 3, 13);
     ctx.fillText("0", ox - 9, oz + 11);
-    drawFootprints(ctx, project);
+    drawFootprints(ctx, project, true);
   }
   function redraw() {
     const all = plotPoints(), b = bounds(points());
@@ -266,7 +275,13 @@
     $("zone-dimensions").textContent = text;
     window.dispatchEvent(new Event("clanki-workspace-changed"));
   }
-  window.clankiWorkspace = {dirty, plotPoints, drawFootprints};
+  function volumes() {
+    const active = saved?.arm_workspace.zones ?? [];
+    return [...active.map(z => ({...bounds(z.points_mm), name: z.name, pending: false})),
+      ...zones().filter(z => !active.some(a => equal(a.points_mm, z.points_mm)))
+        .map(z => ({...bounds(z.points_mm), name: z.name, pending: true}))].filter(zone => zone.min && zone.max);
+  }
+  window.clankiWorkspace = {dirty, plotPoints, drawFootprints, volumes};
   new ResizeObserver(() => elevation(plotPoints())).observe($("zone-elevation"));
   load();
 })();

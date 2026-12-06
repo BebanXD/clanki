@@ -78,6 +78,17 @@ def _joint_bounds(point, radius):
     return ((b - db, b + db), shoulder, elbow)
 
 
+def elbow_position(tcp_mm):
+    """Ellbogen im Serienmodell, bezogen auf den Schulterursprung. Bei uneindeutiger Pose ohne Modellpunkt."""
+    try:
+        base, shoulder, _ = _joint_bounds(xyz(tcp_mm), 0.0)
+    except MotionDenied:
+        return None
+    angle = shoulder[0] + SHOULDER_OFFSET
+    radius = L2 * math.sin(angle)
+    return [radius * math.cos(base[0]), radius * math.sin(base[0]), L2 * math.cos(angle)]
+
+
 def _trig(low, high, phase=0.0):
     """Wertebereich von sin(a + phase), einschließlich innerer Extrema."""
     low, high = low + phase, high + phase

@@ -19,7 +19,7 @@ import numpy as np
 
 from alignment import ToolPose
 from robot import TOOLS
-from table_calibration import TABLE_MARKS, TableCalibration, draft_from_record, record_from_draft
+from table_calibration import CORNER_NAMES, TABLE_MARKS, TableCalibration, draft_from_record, record_from_draft
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CALIB = os.path.join(HERE, "calib.json")
@@ -838,20 +838,24 @@ def calib(args):
     size = (frame.shape[1], frame.shape[0])
     previous, revision = read_record(CALIB)
     draft = draft_from_record(previous, size)
+    mx, my = draft["mirror_x"], draft["mirror_y"]
+    if mx:
+        frame = cv2.flip(frame, 1)
+    if my:
+        frame = cv2.flip(frame, 0)
     clicks = []
-    names = ["oben rechts", "oben links", "unten links", "unten rechts"]
     cv2.namedWindow("Kalibrierung")
     cv2.setMouseCallback("Kalibrierung", lambda e, x, y, *_: e == cv2.EVENT_LBUTTONDOWN and clicks.append((x, y)))
     while len(clicks) < 4:
         img = frame.copy()
         for c in clicks:
             cv2.circle(img, c, 6, (0, 0, 255), -1)
-        cv2.putText(img, f"Vom Arm: {names[len(clicks)]} {draft['arm_mm'][len(clicks)][:2]} mm", (10, 25),
+        cv2.putText(img, f"Vom Arm: {CORNER_NAMES[len(clicks)]} {draft['arm_mm'][len(clicks)][:2]} mm", (10, 25),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
         cv2.imshow("Kalibrierung", img)
         if cv2.waitKey(30) & 0xFF == ord("q"):
             return
-    draft["raw_pixels"] = clicks
+    draft["raw_pixels"] = [[size[0] - 1 - u if mx else u, size[1] - 1 - v if my else v] for u, v in clicks]
     record = record_from_draft(previous, draft, size)
     if read_record(CALIB)[1] != revision:
         raise ValueError("Einmessung wurde inzwischen geändert. Neue Einmessung laden.")

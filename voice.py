@@ -332,7 +332,7 @@ if __name__ == "__main__":
     assert len(ended) == 8, "nur der letzte Satz zählt"
     # Separate Übergabe nach Quittierung des vorherigen Stopps.
     brain = Brain(FakeRobot(), say=lambda _: None)
-    brain.state = "HANDOVER"
+    brain._to("HANDOVER")
     v.brain, v.commands = brain, VoiceCommands(brain)
     for text in ("Bitte noch nicht loslassen", "Ich hab es fast", "Soll ich loslassen?", "Nein danke"):
         Voice._heard(v, text)
@@ -342,7 +342,12 @@ if __name__ == "__main__":
     assert brain.q.queue[-1] == ("release", None)
     time.sleep(0.1)  # läuft im eigenen Thread
     assert ended[-1] == "später", "während der Übergabe nicht sofort auflegen"
-    brain.q.queue.clear()
+    # Der zweite Zuruf gehört zur selben Übergabe. Der ausstehende Befehl genügt.
+    Voice._heard(v, "Okay, lass los")
+    assert brain.q.qsize() == 1
+    brain = Brain(FakeRobot(), say=lambda _: None)
+    brain._to("HANDOVER")
+    v.brain, v.commands = brain, VoiceCommands(brain)
     Voice._heard(v, "Okay, lass los")
     assert brain.q.queue[-1] == ("release", None), "loslassen auf Befehl"
     print("ok")

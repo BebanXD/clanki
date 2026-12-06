@@ -18,6 +18,7 @@ class FrontCameraFollowTest(unittest.TestCase):
         self.robot.arm = "home"
         self.robot.vision_mode = "auto"
         self.robot._vision_lock = threading.Lock()
+        self.robot._handover_lock, self.robot._handover_motion = threading.Lock(), None
         self.robot._front_seen_at = 0.0
         self.robot._busy_until = 0
         self.robot.drive = Mock()

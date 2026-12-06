@@ -2,8 +2,9 @@ import json
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import build_opener, ProxyHandler, Request
 
@@ -14,6 +15,7 @@ import calibration_web as cal
 import real_robot
 import roarm
 import vision
+from brain import Brain
 
 
 class TableCameraFixture:
@@ -35,6 +37,10 @@ class TableCameraFixture:
         r._table_raw = lambda: self.frame.copy()
         r._table = (v, lambda: v.rectify_table(r._table_raw()))
         r._busy_until, r.arm, r.holding, r.arm_dev = 0, "home", None, None
+        r._arm_jobs, r.manual_grip, r.dropped = 0, False, False
+        r._handover_lock, r._handover_motion = threading.Lock(), None
+        r.base, r.v, r.w = None, 0, 0
+        r.front_view, r.front_active, r.table_active = None, False, False
         r.table_watchers, r.table_dets, r.table_frame, r._tools_cache = 0, [], None, None
 
 
@@ -46,6 +52,9 @@ class CalibrationWebTests(unittest.TestCase):
         self.enterContext(patch.object(vision, "CALIB", str(self.path)))
         self.enterContext(patch.object(real_robot, "PICK_OFFSET", [0., 0.]))
         self.enterContext(patch.object(real_robot, "GRIP_SIDE", [10.]))
+        self.enterContext(patch.dict(real_robot.ARMCAL, {"pairs": [], "arm": None, "loose": False,
+                                                        "msg": ""}, clear=True))
+        self.enterContext(patch.dict(real_robot.ARMTEST, {"running": False, "msg": ""}, clear=True))
         for key in ("GRAB_TABLE", "Z_GRAB", "Z_ABOVE", "Z_FLOOR"):
             self.enterContext(patch.object(roarm, key, getattr(roarm, key)))
         self.fixture = TableCameraFixture()
@@ -167,6 +176,205 @@ class CalibrationWebTests(unittest.TestCase):
         self.assertEqual(self.robot.grasp_problem("pliers"), "wide")
         self.robot.grasp_settings["max_skew_deg"] = 5
         self.assertEqual(self.robot.grasp_problem("pliers"), "skew")
+
+    def test_static_grips_and_hand_guidance_accept_profiles_without_moving(self):
+        r = self.robot
+        r.arm_dev = Mock(pos=None)
+        r.vision_brain = Brain(r)
+        for arm, holding, manual, loose in (("home", None, True, False), ("holding", "pliers", False, False),
+                                            ("handover", "pliers", False, False), ("blocked", None, True, False),
+                                            ("home", None, False, True)):
+            with self.subTest(arm=arm, loose=loose):
+                r.arm, r.holding, r.manual_grip = arm, holding, manual
+                real_robot.ARMCAL["loose"] = loose
+                if holding:
+                    r.vision_brain.state = "HANDOVER"
+                    r.vision_brain.stop()
+                    r.vision_brain.tick(.05)
+                    self.assertEqual(r.vision_brain.state, "IDLE")
+                blocked = self.api("/armcal/status")["blocked"]
+                self.assertIsNone(blocked["save"])
+                self.assertIsNone(blocked["position"])
+                self.assertTrue(blocked["grip"])
+                self.assertTrue(blocked["loose"])
+                state = self.api("/armcal/state")
+                state["draft"].update(raw_pixels=self.fixture.corners)
+                state["draft"]["pick_offset_mm"][0] += 1
+                self.api("/armcal/save", state)
+                workspace = self.api("/armcal/workspace")
+                workspace["grasp_settings"]["max_skew_deg"] += 1
+                self.api("/armcal/workspace", workspace)
+                self.assertEqual((r.arm, r.holding, r.manual_grip, real_robot.ARMCAL["loose"]),
+                                 (arm, holding, manual, loose))
+        r.arm_dev.torque.assert_not_called()
+        r.arm_dev.grip.assert_not_called()
+        r.arm_dev.move.assert_not_called()
+
+    def test_camera_offline_uses_only_previously_saved_resolution(self):
+        state = self.api("/armcal/state")
+        state["draft"]["raw_pixels"] = self.fixture.corners
+        with patch.object(self.robot, "table_raw_frame", side_effect=RuntimeError("Kamera aus")):
+            for path, body in (("/armcal/state", None), ("/armcal/save", state), ("/armcal/preview", state)):
+                with self.assertRaises(HTTPError) as err:
+                    self.api(path, body)
+                self.assertEqual(err.exception.code, 503)
+        self.api("/armcal/save", state)
+        self.robot.vision_mode = "off"
+        with patch.object(self.robot, "table_raw_frame", side_effect=OSError("Kamera aus")):
+            draft = self.api("/armcal/state")
+            draft["draft"]["pick_offset_mm"][0] += 4
+            self.assertTrue(self.api("/armcal/preview", draft)["outline"])
+            self.assertEqual(self.api("/armcal/save", draft)["draft"]["image_size"], [640, 480])
+            self.assertEqual(self.api("/armcal/state")["draft"]["pick_offset_mm"], [4, 0])
+
+    def test_recognition_pause_allows_static_grip_and_hand_guidance(self):
+        r = self.robot
+        r.vision_brain = Brain(r)
+        r.arm_dev = Mock()
+        r.arm, r.holding = "handover", "pliers"
+        r.vision_brain.state = "HANDOVER"
+        with self.assertRaisesRegex(RuntimeError, "HANDOVER"):
+            r.set_vision_mode("off")
+        r.vision_brain.stop()
+        r.vision_brain.tick(.05)
+        r.set_vision_mode("off")
+        self.assertEqual((r.vision_mode, r.arm, r.holding), ("off", "handover", "pliers"))
+        r.set_vision_mode("on")
+        r.arm, r.holding = "home", None
+        real_robot.ARMCAL["loose"] = True
+        r.set_vision_mode("off")
+        self.assertTrue(real_robot.ARMCAL["loose"])
+        r.set_vision_mode("on")
+        real_robot.ARMTEST["running"] = True
+        with self.assertRaisesRegex(RuntimeError, "Greiftest"):
+            r.set_vision_mode("off")
+        r.arm_dev.torque.assert_not_called()
+        r.arm_dev.grip.assert_not_called()
+
+    def test_profile_save_waits_for_read_only_poll(self):
+        r = self.robot
+        r.holding, r.arm = "pliers", "holding"
+        workspace = self.api("/armcal/workspace")
+        poll_busy, release_poll, save_started = threading.Event(), threading.Event(), threading.Event()
+
+        def feedback():
+            poll_busy.set()
+            release_poll.wait(3)
+            return {"t": 2.85}
+
+        r.arm_dev = Mock(feedback=feedback)
+        def save_profile():
+            save_started.set()
+            return real_robot.workspace_api(r, workspace)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            read = pool.submit(r._poll_grip)
+            self.assertTrue(poll_busy.wait(1))
+            save = pool.submit(save_profile)
+            try:
+                self.assertTrue(save_started.wait(1))
+                with self.assertRaises(TimeoutError):
+                    save.result(timeout=.05)
+            finally:
+                release_poll.set()
+            read.result(timeout=3)
+            self.assertEqual(save.result(timeout=3), workspace)
+        self.assertEqual(r.holding, "pliers")
+
+    def test_save_during_real_job_stays_blocked_after_stop_until_motion_finishes(self):
+        r = self.robot
+        r.arm_dev = Mock(pos=None)
+        r.vision_brain = Brain(r)
+        camera, workspace = self.api("/armcal/state"), self.api("/armcal/workspace")
+        camera["draft"]["raw_pixels"] = self.fixture.corners
+        running, finish, workers = threading.Event(), threading.Event(), []
+
+        def move(device):
+            workers.append(threading.current_thread())
+            running.set()
+            finish.wait(5)
+
+        r._arm_job(move, 0)
+        self.assertTrue(running.wait(1))
+        try:
+            r.vision_brain.stop()
+            r.vision_brain.tick(.05)
+            for path, payload in (("/armcal/save", camera), ("/armcal/workspace", workspace),
+                                  ("/armcal/control", {"action": "loose"})):
+                with self.assertRaises(HTTPError) as err:
+                    self.api(path, payload)
+                self.assertEqual(err.exception.code, 409)
+                self.assertIn("Armbewegung", json.load(err.exception)["error"])
+            self.assertFalse(self.path.exists())
+        finally:
+            finish.set()
+        workers[0].join(timeout=3)
+        self.assertIsNone(self.api("/armcal/status")["blocked"]["save"])
+        self.api("/armcal/save", camera)
+
+    def test_motor_release_rechecks_base_and_job_and_excludes_drive_until_refixed(self):
+        r = self.robot
+        r.base, r.arm_dev, r.vision_brain = Mock(), Mock(teach_return_xyz=None), Brain(r)
+        for state, v, pending in (("DRIVE", 0, False), ("IDLE", .2, False), ("IDLE", 0, True)):
+            r.vision_brain.state, r.v, r.vision_brain.grip_pending = state, v, pending
+            with self.assertRaises(HTTPError) as err:
+                self.api("/armcal/control", {"action": "loose"})
+            self.assertEqual(err.exception.code, 409)
+        r.arm_dev.torque.assert_not_called()
+        r.vision_brain.grip_pending = False
+        entering_torque, proceed = threading.Event(), threading.Event()
+
+        def torque(on):
+            if not on:
+                entering_torque.set()
+                proceed.wait(3)
+
+        r.arm_dev.torque.side_effect = torque
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.api, "/armcal/control", {"action": "loose"})
+            self.assertTrue(entering_torque.wait(1))
+            r.drive(.1, 0)
+            self.assertEqual(r.v, 0)
+            proceed.set()
+            self.assertTrue(pending.result(timeout=3)["loose"])
+        r.drive(.1, 0)
+        self.assertEqual(r.v, 0)
+        self.assertFalse(self.api("/armcal/control", {"action": "reset"})["loose"])
+        r.drive(.1, 0)
+        self.assertGreater(r.v, 0)
+
+    def test_failed_movement_blocks_queued_release_before_arm_lock_is_handed_over(self):
+        r = self.robot
+        r.arm_dev = Mock()
+        r.arm, r.holding = "holding", "pliers"
+        handling_error, finish = threading.Event(), threading.Event()
+        original_failure = r._arm_failed
+        def delayed_failure(exc):
+            handling_error.set()
+            finish.wait(3)
+            original_failure(exc)
+
+        make_thread, workers = threading.Thread, []
+        def record_worker(**kwargs):
+            worker = make_thread(**kwargs)
+            workers.append(worker)
+            return worker
+
+        with patch.object(r, "_arm_failed", delayed_failure), patch("real_robot.threading.Thread", side_effect=record_worker):
+            try:
+                r._arm_job(Mock(side_effect=RuntimeError("Fahrt nicht bestätigt")), 0)
+                self.assertTrue(handling_error.wait(1))
+                r.arm_release()
+                self.assertTrue(r._arm_lock.locked())
+                self.assertEqual(r.holding, "pliers")
+            finally:
+                finish.set()
+                for worker in workers:
+                    worker.join(timeout=3)
+        r.arm_dev.release.assert_not_called()
+        self.assertEqual(r.arm, "blocked")
+        self.assertTrue(r.manual_grip)
+        self.assertFalse(r.busy())
 
     def test_changing_grasp_limits_revokes_an_existing_camera_pick(self):
         state = self.api("/armcal/workspace")

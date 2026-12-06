@@ -125,6 +125,7 @@ class Brain(DirectCommands):
                                      search_angle=180.0, stop_distance=1.5, target=DEFAULT_FOLLOW)
         self._target_revision = self._active_revision = 0
         self._stop_pending = None
+        self.grip_pending = False
         self.operator_status = ""
         self._stop_generation = 0
         self._last_nudge = None
@@ -331,8 +332,12 @@ class Brain(DirectCommands):
         parked_holding = self.state == "IDLE" and self.robot.arm == "holding"
         if self.robot.arm != "handover" and self.state != "HANDOVER" and not parked_holding:
             return "Ich halte gerade nichts hin, da gibt es nichts loszulassen."  # ehrlich, sonst behauptet der Agent es
-        if not self._queue_if_current(generation, "release", None):
-            return "Loslassen durch Stopp verworfen."
+        with self._control_lock:
+            if self.grip_pending or (self.state == "HANDOVER" and getattr(self, "release_wanted", False)):
+                return "Loslassen ist bereits angefragt."
+            if not self._queue_if_current(generation, "release", None):
+                return "Loslassen durch Stopp verworfen."
+            self.grip_pending = True
         return "Lasse los."
 
     def grip(self):
@@ -354,8 +359,14 @@ class Brain(DirectCommands):
             return "Der Roboter hat einen laufenden Auftrag."
         if self.robot.arm == "blocked" and action != "open":
             return "Armposition prüfen. Erst mit Loslassen den Greifer an Ort und Stelle öffnen."
-        if not self._queue_if_current(generation, action, generation):
-            return "Greiferbefehl durch Stopp verworfen."
+        with self._control_lock:
+            if self.grip_pending:
+                return "Der Greifer führt den letzten Befehl noch aus."
+            if action == "grip" and self.robot.manual_grip:
+                return "Der manuelle Griff ist bereits geschlossen."
+            if not self._queue_if_current(generation, action, generation):
+                return "Greiferbefehl durch Stopp verworfen."
+            self.grip_pending = action in ("grip", "open")
         return "Fistbump angefragt." if action == "fistbump" else "Greiferbefehl angefragt."
 
     def _operator_message(self, message):
@@ -398,11 +409,13 @@ class Brain(DirectCommands):
             self._stop_generation += 1
             enqueue_stop = not self._stop_pending
             self._stop_pending = "stop"
+            if enqueue_stop:
+                self.q.put(("stop", None))
             try:
                 self._brake_now()
             finally:
-                if enqueue_stop:
-                    self.q.put(("stop", None))
+                if cancel := getattr(self.robot, "cancel_arm_activity", None):
+                    cancel()
         self._show_stopped()
         return "Gestoppt."
 
@@ -434,8 +447,13 @@ class Brain(DirectCommands):
                 cmd, arg = self.q.get_nowait()
             except queue.Empty:
                 return
-            if cmd == "stop" or not self._stop_pending:
-                self._handle(cmd, arg)
+            try:
+                if cmd == "stop" or not self._stop_pending:
+                    self._handle(cmd, arg)
+            finally:
+                if cmd in ("grip", "open", "release"):
+                    with self._control_lock:
+                        self.grip_pending = False
 
     def _brake_now(self):
         self._drive(0, 0)

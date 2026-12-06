@@ -35,8 +35,8 @@ class ArmLightWebTests(unittest.TestCase):
     def test_drive_page_shows_arm_light_alongside_existing_controls(self):
         with self.opener.open(self.url.removesuffix("/arm/light") + "/drive", timeout=5) as response:
             page = response.read().decode("utf-8")
-        for control in ('id="arm-light"', 'data-light=on', 'data-light=off', 'data-cmd="grip"',
-                        'data-cmd="release"', 'id="speed"', 'id=grasp-order'):
+        for control in ('id="arm-light"', 'data-light=on', 'data-light=off', 'id=operator-grip',
+                        'id=operator-torque', 'id="speed"', 'id=grasp-order'):
             with self.subTest(control=control):
                 self.assertIn(control, page)
         self.assertNotIn('data-cmd="table ', page)

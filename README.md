@@ -100,11 +100,13 @@ Die Personenerkennung nutzt dort automatisch den Hailo-8 (`yolov8s_h8.hef`, ~11 
 
 ### Zielperson wählen und fahren
 
-Nach dem Einschalten wartet Clanki auf einen Auftrag. Auf der Seite „Fahren“ (`http://<pi>:8080/drive`) zuerst die **Zielperson** wählen. „Weiße Kappe“ ist voreingestellt. „Alle Personen“ erlaubt die Auswahl einer Person unabhängig vom Kopfmerkmal, „Rote Haare (Test)“ sucht nach roten Haaren. **Komm her** fährt einmal zur erfassten Position der Zielperson. **Folgen** fährt ihr fortlaufend nach. Auch „Bring mir …“ verwendet die gewählte Zielperson. Die Auswahl gilt für Browser, Tippbefehle und Sprache.
+Nach dem Einschalten wartet Clanki auf einen Auftrag. Auf der Seite „Steuern“ (`http://<pi>:8080/drive`) zuerst die **Zielperson** wählen. „Weiße Kappe“ ist voreingestellt. „Alle Personen“ erlaubt die Auswahl einer Person unabhängig vom Kopfmerkmal, „Rote Haare (Test)“ sucht nach roten Haaren. **Komm her** fährt einmal zur erfassten Position der Zielperson. **Folgen** fährt ihr fortlaufend nach. Auch „Bring mir …“ verwendet die gewählte Zielperson. Die Auswahl gilt für Browser, Tippbefehle und Sprache.
 
-Auf der Fahrseite gelten **Tempo** (0,05–0,30 m/s, anfangs 0,15 m/s) und **maximaler Suchwinkel** (0–180°, anfangs 180°) für alle Zielauswahlen, auch bei „Komm her“ und „Bring mir …“. Das Steuerkreuz nutzt dasselbe Tempo. Der **Stoppabstand beim Folgen** (0,6–3,0 m, anfangs 1,5 m) legt den Abstand für die kontinuierliche Verfolgung fest. Clanki bremst bereits 60 cm vor diesem Abstand ab. Für „Komm her“ und die Werkzeugübergabe gilt weiterhin ein eigener Ankunftsabstand von 0,75 m. Änderungen gelten im laufenden Betrieb auch für andere geöffnete Fahrseiten.
+Auf der Fahrseite gelten **Tempo** (0,05–0,30 m/s, anfangs 0,15 m/s) und **maximaler Suchwinkel** (0–180°, anfangs 180°) für alle Zielauswahlen, auch bei „Komm her“ und „Bring mir …“. Das Steuerkreuz nutzt dasselbe Tempo. **Stoppabstand** (0,6–3,0 m, anfangs 1,5 m) und **Abstandstoleranz** (±5 bis ±50 cm, anfangs ±20 cm) gelten für „Folgen“ und „Komm her“. Für die Werkzeugübergabe beträgt der Ankunftsabstand 0,75 m. Änderungen an den Reglern gelten im laufenden Betrieb.
 
-Beim **Folgen** fährt Clanki langsam gerade rückwärts, wenn die Person dem eingestellten Abstand um mehr als 10 cm zu nahe kommt. Die Rückfahrt endet am Sollabstand, bei einem Hindernis, fehlenden LiDAR-Messungen im Rückraum oder wenn Clanki die Zielperson verliert.
+Die **Toleranz um die Bildmitte** bestimmt die Breite des Streifens zwischen den beiden Linien im Frontbild (5–60 % der Bildbreite). Bei den voreingestellten 20 % reichen die Linien von 40 bis 60 % der Bildbreite. Beim Folgen dreht sich Clanki auf der Stelle zur Person, bis ihr Kopf zwischen den Linien liegt. Auch im richtigen Abstand kann er sich so neu ausrichten. Kommt die Person zu nah, hat das gerade Zurücksetzen Vorrang. Clanki nutzt dafür höchstens das halbe eingestellte Tempo. Ein Hindernis oder fehlende aktuelle LiDAR-Messungen im Rückraum begrenzen die Rückfahrt.
+
+Mit den Startwerten stehen beide Räder still, sobald die Person zwischen 1,30 und 1,70 m entfernt und zwischen den Linien sichtbar ist. **Folgen** bleibt aktiv und reagiert, wenn die Person einen der Bereiche verlässt. **Komm her** plant den Weg zur ersten bestätigten Position und endet beim ersten gemeinsamen Halt. Für die Ankunft zählt die aktuelle Sichtung der zugeordneten Person. Ein Halt wegen eines Hindernisses oder Sichtverlusts löst keine Ankunftsmeldung aus.
 
 Mit **Erkennungsrate** direkt neben **Tempo** stellst du ein, wie viele neue Bilder der Frontkamera Clanki pro Sekunde höchstens auswertet. Der Regler reicht von 2 bis 8 Bildern/s und startet bei 3. Er gilt für alle Zielpersonen und Aufträge. Bei 2 Bildern/s liegen mindestens 0,5 Sekunden zwischen zwei Auswertungen. Das spart Rechenarbeit, schnell bewegte Personen können sich zwischen den Bildern aber weiter bewegen. LiDAR und Fahrsteuerung behalten ihren eigenen Takt.
 
@@ -119,13 +121,11 @@ Mit **Erkennungsrate** direkt neben **Tempo** stellst du ein, wie viele neue Bil
 
 Nach Übernahme der Änderungen den laufenden Pi-Dienst mit `systemctl --user restart clanki` neu starten. Wer Sprache nutzt, führt vorher einmal `uv run setup_agent.py` aus, damit der ElevenLabs-Agent den neuen Auftrag kennt.
 
-Für den ersten Fahrtest den Arm in Ruhepose bringen und in einer freien Fläche vor die Vorderkamera treten. Den passenden Auftrag wählen, ein paar Schritte zurückgehen und stehen bleiben. Mit den Startwerten soll Clanki mit höchstens 0,15 m/s nachfahren und bei etwa 1,5 m Abstand anhalten.
-
-Mit der weißen Kappe seitwärts gehen, bis der Kopf im äußeren Viertel des Bilds liegt. Clanki dreht sich bei freiem Platz auf der Stelle mit, auch wenn die Person schon in Halteabstand steht. Erst wenn die Kappe wieder im mittleren Viertel sichtbar ist, kann er weiter vorwärtsfahren.
+Für den ersten Fahrtest den Arm in Ruhepose bringen und in einer freien Fläche vor die Vorderkamera treten. „Folgen“ wählen und einen Schritt zur Seite gehen. Sobald der Kopf eine Linie im Frontbild überschreitet, soll sich Clanki bei freiem Platz zur Person drehen. Anschließend zurücktreten und beobachten, wie er wieder nachfährt. Bei „Komm her“ endet der Auftrag, sobald Abstand und Bildausrichtung erstmals passen.
 
 Zum Testen der Suche mit der Kappe links oder rechts aus dem Bild gehen. Clanki hält drei Sekunden an und dreht sich dann auf der Stelle zur zuletzt gesehenen Seite. Der eingestellte Suchwinkel begrenzt die Drehung. Bei 0° bleibt Clanki stehen. Sobald er die Person wieder zuordnen kann, folgt er ihr weiter. Bei mehreren möglichen Zielen, fehlenden aktuellen Kamerabildern oder ungenügendem Platz laut LiDAR bleibt er stehen. Ein veralteter LiDAR-Scan sperrt die Bewegung ebenfalls. „Stopp“ beendet das Folgen auch während der Suche.
 
-Ohne erste Sichtung beginnt die Suche links. Die Steuerung schätzt den gedrehten Winkel aus Drehbefehl und Zeit. Nach Ausschöpfen des Winkels wartet „Folgen“ im Stand. „Komm her“ und „Bring mir …“ brechen bei unklarer Zuordnung, erreichtem Suchwinkel oder nach 15 Sekunden ohne bestätigte Sichtung ab. Die Kamera gleicht die letzte Position und die Farbe der Kleidung am Oberkörper ab. Bei ähnlich gekleideten Personen an derselben Stelle kann die Zuordnung irren. Vor dem Ausstrecken des Arms muss die Zielperson erneut in Reichweite bestätigt sein.
+„Folgen“ und „Komm her“ beginnen die Suche ohne erste Sichtung nach drei Sekunden links auf der Stelle. Die Steuerung schätzt den Suchwinkel aus Drehbefehl und Zeit. Ist er ausgeschöpft, wartet Clanki im Stand auf die erste eindeutige Sichtung. Hat „Komm her“ bereits eine Person erfasst und verliert sie wieder, bricht der Auftrag bei unklarer Zuordnung, ausgeschöpftem Suchwinkel oder nach 15 Sekunden ohne bestätigte Sichtung ab. Bei „Bring mir …“ gelten diese Grenzen bereits ab Auftragsbeginn. Die Kamera gleicht Position und Farbe der Oberbekleidung ab. Bei ähnlich gekleideten Personen an derselben Stelle kann die Zuordnung irren. Vor dem Ausstrecken des Arms muss die Zielperson erneut in Reichweite bestätigt sein.
 
 Clanki vergleicht die Helligkeit der Kappe mit ihrer Umgebung. Ist die Kappe kurz im Schatten, reicht nach einem klaren Treffer auch ein schwächerer Hinweis am Kopf derselben Person. Dafür muss die Kamera den Körper weiterhin eindeutig im aktuellen Bild erkennen. Ähnlich gefärbte Kopfbedeckungen können ebenfalls passen. Nach einer Unterbrechung kann auch eine andere Person mit demselben Merkmal zum Ziel werden.
 
@@ -161,6 +161,8 @@ Im Clanki-Webmenü **Einmessen & Feinjustierung** (`/armcal`) liegen Livebild un
 
 Die Kameraansicht zeigt das Rohbild mit dem projizierten Modell. Die Werkzeugerkennung arbeitet mit dem entsprechend entzerrten Bild. Frühere `calib.json`-Dateien bleiben lesbar. In der automatischen Einmessung zeigt der Editor aus der Abbildung errechnete Referenzpunkte, bis vier echte Tischmarken gesetzt werden.
 
+Bei stillstehendem Arm lassen sich Einstellungen auch mit geschlossenem Greifer, bei gelösten Motoren und bei pausierter Erkennung speichern. Ist die Tischkamera offline, verwendet das Menü die Bildgröße aus der letzten Einmessung. Während einer Armbewegung zeigt der Speichern-Knopf den Grund für die Sperre. **Stopp** bricht die automatische Neun-Punkte-Einmessung ab. Der bereits an den Arm gesendete Schritt kann noch auslaufen. Das bisherige Profil bleibt beim Abbruch aktiv.
+
 ### Sperrvolumen und Greifer
 
 Unter **Einmessen & Feinjustierung → Sperrzonen** eine Zone benennen und die äußersten Punkte im Arm-Koordinatensystem in mm erfassen. Zwei diagonal gegenüberliegende Ecken reichen aus. Aus den kleinsten und größten X-, Y- und Z-Werten aller Punkte entsteht ein achsenparalleler Quader. Draufsicht und Seitenansicht zeigen seine Ausdehnung.
@@ -173,9 +175,13 @@ Der RoArm-Treiber prüft bei aktiven Zonen vor dem Senden die aktuelle Rückmeld
 
 Die Grenzen der Quader werden beim Laden oder Speichern einmal aus den Messpunkten ermittelt. Pro Fahrt deckt die Prüfung den Weg mit Abschnitten von höchstens 12 mm ab und vergleicht die zusammengefassten Gelenk- und Greiferhüllen mit den gespeicherten Quadern. Zusätzliche Lehrpunkte im selben Quader verursachen während der Fahrt keinen zusätzlichen Rechenaufwand. Für einen freien Weg von 119 mm dauerte die reine Geometrieprüfung auf einem AMD64-Entwicklungsrechner rund 0,13 ms bei einer Zone, 0,22 ms bei acht und 0,55 ms bei 32 Zonen (Python 3.12, Median aus sieben Reihen à 150 Aufrufen). Die USB-Rückmeldung kommt hinzu. Eine Zeitmessung auf dem Pi steht aus.
 
-Unter **Fahren** schließt **Greifen** die Backen an Ort und Stelle. **Loslassen** öffnet einen manuell geschlossenen Greifer wieder. Für **Fistbump anbieten** den leeren Greifer zunächst mit freien Backen schließen und der Kamera die Hand zeigen. Bei der Meldung **Fistbump bereit** kann die Person den stillstehenden Greifer antippen. Stopp, Handverlust oder Zeitablauf beenden das Angebot. Die Simulation zeigt zusätzlich eine kurze Annäherung mit Abstand.
+Unter **Steuern** schließt **Greifen** die Backen an Ort und Stelle. Danach zeigt derselbe Knopf **Loslassen**. Zur Handführung den Arm abstützen und daneben **Motoren lösen** wählen. Über **Motoren festsetzen** endet die Handführung. Bei aktiven Sperrzonen führt man den Arm dafür von Hand an die angezeigte Freigabeposition zurück.
 
-Die **Armlampe** lässt sich auf der Fahrseite, in der Konsole mit `light on` und `light off` oder per Sprache schalten. Die Fahrseite zeigt den zuletzt über USB gesendeten Schaltbefehl.
+Für **Fistbump anbieten** den leeren Greifer zunächst mit freien Backen schließen und der Kamera die Hand zeigen. Bei der Meldung **Fistbump bereit** kann die Person den stillstehenden Greifer antippen. Stopp, Handverlust oder Zeitablauf beenden das Angebot. Die Simulation zeigt zusätzlich eine kurze Annäherung mit Abstand.
+
+Die Kopfzeile zeigt neben der Pi-Temperatur auch die fünf Armservos. Ein Strich steht für einen fehlenden oder veralteten Messwert. Die serienmäßige RoArm-M2-S-Firmware benötigt für Temperaturwerte über USB eine Erweiterung. [Firmware und Messwerte](firmware/README.md)
+
+Die **Armlampe** lässt sich unter **Steuern**, in der Konsole mit `light on` und `light off` oder per Sprache schalten. Das Bedienfeld zeigt den zuletzt über USB gesendeten Schaltbefehl.
 
 Webcam eines anderen Rechners übers Netz schicken (Empfänger: `--cam 'udp://[::]:5000?overrun_nonfatal=1&fifo_size=500000'`):
 

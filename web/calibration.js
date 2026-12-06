@@ -78,18 +78,23 @@
   }
   function controls() {
     const blocked = saving || busyAction;
-    const motion = Boolean(status.auto || status.grip_running || status.teach_running);
+    const reasons = status.blocked || {};
     root.querySelectorAll("input,[data-mark],#cal-clear").forEach(control => {
       if (!control.closest("#arbeitsraum")) control.disabled = !draft;
     });
-    $("cal-save").disabled = blocked || motion || !dirty() || !geometryReady() || Boolean(invalidInput());
-    $("cal-read").disabled = !draft || blocked || status.arm_available === false || motion;
+    const saveReason = dirty() && (reasons.save || (!geometryReady() && "Zum Speichern alle vier Eckpunkte vervollständigen.")
+      || (invalidInput() && "Bitte die markierten Zahlenfelder korrigieren."));
+    $("cal-save").disabled = blocked || !dirty() || Boolean(saveReason);
+    message("cal-save-reason", saveReason || "");
+    $("cal-save-reason").hidden = !saveReason;
+    $("cal-read").disabled = !draft || blocked || status.arm_available === false || Boolean(reasons.position);
+    $("cal-read").title = reasons.position || "";
     root.querySelectorAll("[data-cal-action]").forEach(button => {
       const action = button.dataset.calAction;
       const physical = ["loose", "auto", "grip", "reset"].includes(action);
-      button.disabled = blocked || (physical && status.arm_available === false)
-        || motion || (["grip", "auto"].includes(action) && (!draft || dirty() || window.clankiWorkspace?.dirty()))
-        || (action === "grip" && Boolean(status.loose));
+      const needsSave = ["grip", "auto"].includes(action) && (!draft || dirty() || window.clankiWorkspace?.dirty());
+      button.title = reasons[action] || (needsSave ? "Zuerst die Einmessung und geänderte Greiferwerte speichern." : "");
+      button.disabled = blocked || (physical && status.arm_available === false) || Boolean(button.title);
     });
   }
   function draftNotice() {

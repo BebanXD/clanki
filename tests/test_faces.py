@@ -92,6 +92,39 @@ class BrainFaceTests(unittest.TestCase):
                 self.advance(0.05)
                 self.assertEqual(self.brain.face, face)
 
+    def test_pad_wakes_on_motion_and_shows_stop_once_on_release(self):
+        self.now += FACE_SLEEP_AFTER + 1
+        self.brain.drive_manually(0, 0)
+        self.advance(0.05)
+        self.assertEqual(self.brain.face, "sleepy")
+
+        for speeds, face in (((0.2, 0), "forward"), ((0, 0.6), "turn_left"),
+                             ((-0.2, 0), "reverse"), ((0, -0.6), "turn_right")):
+            self.brain.drive_manually(*speeds)
+            self.advance(0.05)
+            self.assertEqual(self.brain.face, face)
+        self.brain.drive_manually(0, 0)
+        self.advance(0.05)
+        self.assertEqual(self.brain.face, "stopped")
+        for _ in range(8):
+            self.brain.drive_manually(0, 0)
+            self.advance(0.2)
+        self.assertEqual(self.brain.face, "idle")
+
+    def test_gripper_face_follows_confirmed_action(self):
+        self.now += FACE_SLEEP_AFTER + 1
+        self.brain.grip()
+        self.advance(0.05)
+        self.assertEqual(self.brain.face, "picking")
+        self.brain.open_grip()
+        self.advance(0.05)
+        self.assertEqual(self.brain.face, "releasing")
+        self.advance(1.5)
+        self.robot.holding = "pliers"
+        self.brain.grip()
+        self.advance(0.05)
+        self.assertEqual(self.brain.face, "idle")
+
     def test_stop_overrides_motion_immediately_and_expires(self):
         self.robot.person_pos = [1.0, 5.0]
         self.brain.come()
@@ -143,13 +176,13 @@ class BrainFaceTests(unittest.TestCase):
         self.assertEqual(self.brain.face, "idle")
 
         self.robot.person_pos = [30.0, 30.0]
-        self.brain.come()
+        self.brain.bring("pliers")  # ohne Empfänger endet die strikte Übergabesuche
         self.assertIn("disappointed", self.advance(20, until="disappointed"))
         self.advance(5)
         self.assertEqual(self.brain.face, "idle")
 
         self.robot.th = 0.0
-        self.robot.person_pos = [self.robot.x + 0.65, self.robot.y]
+        self.robot.person_pos = [self.robot.x + 1.5, self.robot.y]
         self.brain.come()
         self.assertIn("excited", self.advance(1, until="excited"))
         self.advance(5)

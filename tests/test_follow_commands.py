@@ -115,13 +115,16 @@ class DriveSettingsHTTPTest(unittest.TestCase):
         status, raw = self.request("GET", "/follow-settings")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(raw), {"speed": .15, "detection_fps": 3, "search_angle": 180, "stop_distance": 1.5,
-                                           "target": "white_cap"})
-        settings = {"speed": .25, "detection_fps": 6, "search_angle": 30, "stop_distance": 2.2, "target": "person"}
+                                           "distance_tolerance": .20, "center_tolerance": 20, "target": "white_cap"})
+        settings = {"speed": .25, "detection_fps": 6, "search_angle": 30, "stop_distance": 2.2,
+                    "distance_tolerance": .35, "center_tolerance": 35, "target": "person"}
         status, raw = self.request("POST", "/follow-settings", settings)
         self.assertEqual((status, json.loads(raw)), (200, settings))
         self.assertEqual(self.brain.follow_settings, settings)
         self.assertEqual(self.robot.detection_fps, 6)
         self.assertEqual(self.request("POST", "/follow-settings", {"detection_fps": 2.5})[0], 400)
+        self.assertEqual(self.request("POST", "/follow-settings", {"distance_tolerance": .55})[0], 400)
+        self.assertEqual(self.request("POST", "/follow-settings", {"center_tolerance": 65})[0], 400)
         self.assertEqual(self.request("POST", "/follow-settings", {"speed": .05, "search_angle": 181})[0], 400)
         self.assertEqual(self.brain.follow_settings, settings)
         self.abort.assert_not_called()
@@ -132,12 +135,23 @@ class DriveSettingsHTTPTest(unittest.TestCase):
         form = DrivePageControls()
         form.feed(raw.decode())
         self.assertIn("Erkennungsrate", raw.decode())
-        self.assertEqual(list(form.sliders)[:2], ["speed", "detection_fps"])
+        self.assertIn("Abstandstoleranz ±", raw.decode())
+        self.assertIn("Toleranz um die Bildmitte", raw.decode())
+        self.assertIn('id="center-guides"', raw.decode())
+        self.assertIn("Abstandsbereich von", raw.decode())
+        self.assertIn('for="stop_distance distance_tolerance"', raw.decode())
+        self.assertEqual(list(form.sliders), ["speed", "detection_fps", "search_angle", "stop_distance",
+                                              "distance_tolerance", "center_tolerance"])
+        self.assertLess(raw.index(b'id="still-range"'), raw.index(b'id="center_tolerance"'))
         self.assertEqual(form.sliders["detection_fps"], (2, 8, 6))
         self.assertEqual(form.steps["detection_fps"], 1)
         self.assertEqual(form.sliders["speed"], (.05, .30, .25))
         self.assertEqual(form.sliders["search_angle"], (0, 180, 30))
         self.assertEqual(form.sliders["stop_distance"], (.6, 3.0, 2.2))
+        self.assertEqual(form.sliders["distance_tolerance"], (.05, .50, .35))
+        self.assertEqual(form.steps["distance_tolerance"], .05)
+        self.assertEqual(form.sliders["center_tolerance"], (5, 60, 35))
+        self.assertEqual(form.steps["center_tolerance"], 5)
         self.assertEqual(form.target_options, {"white_cap": False, "person": True, "red_hair": False})
 
     def test_manual_pad_uses_updated_speed_and_accepts_existing_velocity_commands(self):
@@ -165,6 +179,24 @@ class DriveSettingsHTTPTest(unittest.TestCase):
                          [(.20, -.80), (.10, -.20), (0.0, 0.0)])
         self.abort.assert_not_called()
         self.assertEqual((self.robot.v, self.robot.w), (0, 0))
+
+    def test_controller_arrows_and_stop_reach_the_live_face(self):
+        self.start_server(manual_drive=self.brain.drive_manually, stop=self.brain.stop)
+        for forward, turn, face in ((1, 0, "forward"), (-1, 0, "reverse"),
+                                    (0, 1, "turn_left"), (0, -1, "turn_right")):
+            with self.subTest(face=face):
+                path = f"/drive?forward={forward}&turn={turn}"
+                for _ in range(2):  # gedrückt halten
+                    self.assertEqual(self.request("POST", path)[0], 204)
+                    self.brain.tick(.05)
+                    self.assertEqual(self.brain.face, face)
+
+        self.assertEqual(self.request("POST", "/drive?forward=0&turn=0")[0], 204)
+        self.brain.tick(.05)
+        self.assertEqual((self.robot.v, self.robot.w), (0, 0))
+        self.assertEqual(self.brain.face, "stopped")
+        self.assertEqual(self.request("POST", "/stop")[0], 200)
+        self.assertEqual(self.brain.face, "stopped")
 
 
 if __name__ == "__main__":

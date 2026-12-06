@@ -18,6 +18,7 @@ class FrontCameraFollowTest(unittest.TestCase):
         self.robot.arm = "home"
         self.robot.vision_mode = "auto"
         self.robot._vision_lock = threading.Lock()
+        self.robot._handover_lock, self.robot._handover_motion = threading.Lock(), None
         self.robot._front_seen_at = 0.0
         self.robot._busy_until = 0
         self.robot.drive = Mock()
@@ -37,6 +38,7 @@ class FrontCameraFollowTest(unittest.TestCase):
 
     @patch("real_robot.time.monotonic")
     def test_change_target_and_stop_on_ambiguity_or_loss(self, clock):
+        self.brain.set_follow_settings(stop_distance=1.0)  # Testpersonen außerhalb des Ruhebereichs
         clock.return_value = 10
         command(self.brain, "follow red_hair")
         self.brain.tick(0.05)
@@ -63,6 +65,14 @@ class FrontCameraFollowTest(unittest.TestCase):
 
         self.frame[33:55, 236:284] = 220
         self.observe(11)
+        self.assertEqual(self.brain.cmd[0], 0)
+        self.assertLess(self.brain.cmd[1], 0)
+        # Nach der Drehung ist dieselbe Kappe mittig im Bild; jetzt fährt die Basis wieder vor.
+        self.frame[:] = 38
+        self.frame[33:55, 166:214] = 220
+        centered = dict(self.right, box=[130, 30, 250, 190])
+        self.robot._update_front(self.frame, [centered], None, 11)
+        self.brain.tick(.05)
         self.assertGreater(self.brain.cmd[0], 0)
         clock.return_value += PERSON_STALE + 0.1  # Kamera liefert kein neues Bild
         self.brain.tick(0.05)

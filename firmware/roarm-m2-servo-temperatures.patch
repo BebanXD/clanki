@@ -1,0 +1,56 @@
+diff --git a/RoArm-M2_example/uart_ctrl.h b/RoArm-M2_example/uart_ctrl.h
+index e07b3e2..e527220 100644
+--- a/RoArm-M2_example/uart_ctrl.h
++++ b/RoArm-M2_example/uart_ctrl.h
+@@ -68,3 +68,3 @@ void jsonCmdReceiveHandler(){
+-												RoArmM2_infoFeedback();
+-												break;
++												RoArmM2_infoFeedback(jsonCmdReceive["servo_temperatures"] == true);
++												break;
+
+diff --git a/RoArm-M2_example/RoArm-M2_example.ino b/RoArm-M2_example/RoArm-M2_example.ino
+index e0587da..e78b694 100644
+--- a/RoArm-M2_example/RoArm-M2_example.ino
++++ b/RoArm-M2_example/RoArm-M2_example.ino
+@@ -1,7 +1,7 @@
+ #include <ArduinoJson.h>
+ StaticJsonDocument<256> jsonCmdReceive;
+ StaticJsonDocument<256> jsonInfoSend;
+-StaticJsonDocument<256> jsonInfoHttp;
++StaticJsonDocument<384> jsonInfoHttp;
+
+ #include <SCServo.h>
+ #include <Preferences.h>
+diff --git a/RoArm-M2_example/RoArm-M2_module.h b/RoArm-M2_example/RoArm-M2_module.h
+index e7b3d98..b36bb90 100644
+--- a/RoArm-M2_example/RoArm-M2_module.h
++++ b/RoArm-M2_example/RoArm-M2_module.h
+@@ -559,7 +559,9 @@ void RoArmM2_getPosByServoFeedback() {
+
+
+ // feedback info in json.
+-void RoArmM2_infoFeedback() {
++void RoArmM2_infoFeedback(bool includeTemperatures = false) {
++  // T105 refreshes the other four servos. Read the second shoulder only on request.
++  if (includeTemperatures) getFeedback(SHOULDER_DRIVEN_SERVO_ID, true);
+   jsonInfoHttp.clear();
+   jsonInfoHttp["T"] = 1051;
+   jsonInfoHttp["x"] = lastX;
+@@ -577,6 +579,17 @@ void RoArmM2_infoFeedback() {
+   jsonInfoHttp["torS"] = servoFeedback[SHOULDER_DRIVING_SERVO_ID - 11].load - servoFeedback[SHOULDER_DRIVEN_SERVO_ID - 11].load;
+   jsonInfoHttp["torE"] = servoFeedback[ELBOW_SERVO_ID - 11].load;
+   jsonInfoHttp["torH"] = servoFeedback[GRIPPER_SERVO_ID - 11].load;
++  if (includeTemperatures) {
++    JsonArray temperatures = jsonInfoHttp.createNestedArray("servo_celsius");
++    for (byte i = 0; i < 5; ++i) {  // servo IDs 11 through 15
++      const ServoFeedback &servo = servoFeedback[i];
++      if (servo.status && servo.temper >= 0 && servo.temper <= 255) {
++        temperatures.add((int)servo.temper);
++      } else {
++        temperatures.add(nullptr);
++      }
++    }
++  }
+
+   String getInfoJsonString;
+   serializeJson(jsonInfoHttp, getInfoJsonString);

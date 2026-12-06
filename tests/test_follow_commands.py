@@ -1,12 +1,10 @@
 import json
-import threading
 import unittest
 from copy import deepcopy
 from html.parser import HTMLParser
 from http.client import HTTPConnection
-from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 from elevenlabs import PromptAgentApiModelOutput
 
@@ -14,7 +12,7 @@ from brain import Brain
 from real_robot import drive_page, serve
 from robot import FakeRobot
 from run import command
-from setup_agent import FOLLOW_TOOL, follow_tool_update
+from setup_agent import TOOL_DEFS, agent_tool_settings
 
 
 class FollowCommands(unittest.TestCase):
@@ -33,51 +31,39 @@ class FollowCommands(unittest.TestCase):
         command(brain, "follow pink_hat")
         self.assertTrue(brain.q.empty())
 
-    def test_voice_setup_keeps_attached_tools_and_reuses_follow_tool(self):
-        api = Mock()
-        current = PromptAgentApiModelOutput(tools=[FOLLOW_TOOL]).tools[0]
-        follow_tool = SimpleNamespace(id="follow-id", tool_config=current)
-        api.tools.list.return_value = SimpleNamespace(tools=[], next_cursor=None)
-        api.tools.create.return_value = follow_tool
-        prompt = SimpleNamespace(tools=None, tool_ids=["stop-id"])
-        expected = {"tool_ids": ["stop-id", "follow-id"]}
-        self.assertEqual(follow_tool_update(api, prompt), expected)
-        api.tools.create.assert_called_once()
-
-        # Erneuter Aufruf nach fehlgeschlagenem agents.update() findet das schon angelegte Tool.
-        api.tools.list.return_value.tools = [follow_tool]
-        self.assertEqual(follow_tool_update(api, prompt), expected)
-        prompt.tool_ids = expected["tool_ids"]
-        self.assertEqual(follow_tool_update(api, prompt), {})
-        api.tools.create.assert_called_once()
-        api.tools.update.assert_not_called()
-
     def test_voice_setup_migrates_existing_follow_tool_and_preserves_other_tools(self):
-        old = deepcopy(FOLLOW_TOOL)
+        definitions = {d["name"]: d for d in TOOL_DEFS}
+        follow = definitions["clanki_follow_person"]
+        old = deepcopy(follow)
         old["parameters"]["required"] = ["appearance"]
         old["parameters"]["properties"]["appearance"]["enum"] = ["red_hair", "white_cap"]
-        stop = {"type": "client", "name": "stop", "description": "Sofort anhalten."}
-        prompt = PromptAgentApiModelOutput(tools=[stop, old])
-        updated = follow_tool_update(Mock(), prompt)
-        self.assertEqual([tool["name"] for tool in updated["tools"]], ["stop", FOLLOW_TOOL["name"]])
-        self.assertEqual(updated["tools"][1], FOLLOW_TOOL)
-        self.assertEqual(follow_tool_update(Mock(), PromptAgentApiModelOutput(**updated)), {})
-        self.assertEqual(FOLLOW_TOOL["parameters"]["required"], [])
-        self.assertEqual(set(FOLLOW_TOOL["parameters"]["properties"]["appearance"]["enum"]),
-                         {"person", "white_cap", "red_hair"})
+        custom = {**definitions["stop"], "name": "custom"}
+
+        inline = PromptAgentApiModelOutput(tools=[custom, old])
+        updated = agent_tool_settings(None, inline)
+        by_name = {d["name"]: d for d in updated["tools"]}
+        self.assertIn("custom", by_name)
+        self.assertEqual(by_name[follow["name"]], follow)
 
         api = Mock()
-        attached = SimpleNamespace(id="follow-id", tool_config=prompt.tools[1])
-        api.tools.list.return_value = SimpleNamespace(tools=[attached], next_cursor=None)
-        ids = SimpleNamespace(tools=None, tool_ids=["stop-id", "follow-id"])
-        self.assertEqual(follow_tool_update(api, ids), {})
-        api.tools.create.assert_not_called()
-        api.tools.update.assert_called_once()
-        args, kwargs = api.tools.update.call_args
-        self.assertEqual(args, ("follow-id",))
-        updated_config = kwargs["request"].tool_config
-        self.assertFalse(updated_config.parameters.required)
-        self.assertIn("person", updated_config.parameters.properties["appearance"].enum)
+        records = {name: definition for name, definition in definitions.items()
+                   if name != follow["name"]}
+        records.update({"custom-id": custom, "old-follow": old})
+        api.tools.get.side_effect = lambda tool_id: SimpleNamespace(tool_config=records[tool_id])
+        def create(request):
+            records["new-follow"] = request["tool_config"]
+            return SimpleNamespace(id="new-follow")
+        api.tools.create.side_effect = create
+
+        prompt = SimpleNamespace(tools=None, tool_ids=list(records))
+        updated = agent_tool_settings(api, prompt)
+        self.assertIn("custom-id", updated["tool_ids"])
+        self.assertIn("new-follow", updated["tool_ids"])
+        self.assertNotIn("old-follow", updated["tool_ids"])
+        self.assertEqual(records["new-follow"], follow)
+        self.assertEqual(agent_tool_settings(api, SimpleNamespace(**updated)), updated)
+        api.tools.create.assert_called_once()
+        api.tools.update.assert_not_called()
 
 
 class DrivePageControls(HTMLParser):
@@ -90,7 +76,7 @@ class DrivePageControls(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if tag == "input" and attrs.get("type") == "range":
+        if tag == "input" and attrs.get("type") == "range" and "data-setting" in attrs:
             self.sliders[attrs["id"]] = tuple(float(attrs[a]) for a in ("min", "max", "value"))
             self.steps[attrs["id"]] = float(attrs["step"])
         if tag == "select":
@@ -108,20 +94,14 @@ class DriveSettingsHTTPTest(unittest.TestCase):
         self.robot = FakeRobot()
         self.brain = Brain(self.robot)
         self.abort = Mock()
-        # Den echten Handler auf Loopback testen. Die Kamera-Threads bleiben aus.
-        with (patch.object(ThreadingHTTPServer, "__init__", autospec=True, return_value=None) as create,
-              patch("real_robot.threading.Thread")):
-            serve(self.robot, 0, brain=self.brain, abort=self.abort)
-        handler = create.call_args.args[2]
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-        worker = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": .01})
-        worker.start()
+
+    def start_server(self, **kwargs):
+        self.server = serve(self.robot, 0, brain=self.brain, abort=self.abort, host="::1", **kwargs)
         self.addCleanup(self.server.server_close)
-        self.addCleanup(worker.join)
         self.addCleanup(self.server.shutdown)
 
     def request(self, method, path, body=None):
-        conn = HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+        conn = HTTPConnection("::1", self.server.server_port, timeout=3)
         try:
             conn.request(method, path, json.dumps(body) if body is not None else None,
                          {"Content-Type": "application/json"})
@@ -131,6 +111,7 @@ class DriveSettingsHTTPTest(unittest.TestCase):
             conn.close()
 
     def test_settings_api_validates_and_updates_the_live_drive_page(self):
+        self.start_server()
         status, raw = self.request("GET", "/follow-settings")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(raw), {"speed": .15, "detection_fps": 3, "search_angle": 180, "stop_distance": 1.5,
@@ -167,6 +148,7 @@ class DriveSettingsHTTPTest(unittest.TestCase):
         self.assertEqual(form.target_options, {"white_cap": False, "person": True, "red_hair": False})
 
     def test_manual_pad_uses_updated_speed_and_accepts_existing_velocity_commands(self):
+        self.start_server()
         self.assertEqual(self.request("POST", "/drive?forward=1&turn=0")[0], 204)
         self.assertAlmostEqual(self.robot.v, .15)
         self.assertEqual(self.request("POST", "/follow-settings", {"speed": .05})[0], 200)
@@ -174,6 +156,22 @@ class DriveSettingsHTTPTest(unittest.TestCase):
         self.assertAlmostEqual(self.robot.v, .05)
         self.assertEqual(self.request("POST", "/drive?v=0.1&w=-0.2")[0], 204)
         self.assertEqual((self.robot.v, self.robot.w), (.1, -.2))
+
+
+    def test_manual_drive_callback_receives_validated_velocities_and_release(self):
+        manual_drive = Mock()
+        self.start_server(manual_drive=manual_drive)
+        self.assertEqual(self.request("POST", "/follow-settings", {"speed": .20})[0], 200)
+
+        self.assertEqual(self.request("POST", "/drive?forward=1&turn=-1")[0], 204)
+        self.assertEqual(self.request("POST", "/drive?v=0.1&w=-0.2")[0], 204)
+        self.assertEqual(self.request("POST", "/drive?forward=0&turn=0")[0], 204)
+        self.assertEqual(self.request("POST", "/drive?forward=2")[0], 400)
+
+        self.assertEqual([call.args for call in manual_drive.call_args_list],
+                         [(.20, -.80), (.10, -.20), (0.0, 0.0)])
+        self.abort.assert_not_called()
+        self.assertEqual((self.robot.v, self.robot.w), (0, 0))
 
 
 if __name__ == "__main__":

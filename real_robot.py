@@ -13,10 +13,21 @@ import threading
 import time
 from typing import TYPE_CHECKING, NamedTuple
 
-from robot import DETECTION_FPS_DEFAULT, TABLE_LEVELS, TOOLS, valid_scan
+from alignment import ToolPose
+from audio_volume import OutputVolume
+from process_monitor import ProcessMonitor
+from web_controls import SYSTEM_BODY, VISION_CONTROLS, VOLUME_CONTROL, VOLUME_CSS, VOLUME_SCRIPT
+from robot import DETECTION_FPS_DEFAULT, FIST_OFFER_RANGE_MM, TOOLS, valid_scan
 
 if TYPE_CHECKING:
     from vision import PersonTrack, WhiteCapTracker
+
+
+class PickObservation(NamedTuple):
+    pose: ToolPose
+    frame: object
+    detection: dict
+    problem: str | None
 
 # Kalibrierknopf: welche Kamera wo steckt; pi0/pi1 = Flachbandkabel, 0/1/… = USB (/dev/videoN)
 FRONT_CAM = os.environ.get("CLANKI_FRONT_CAM", "pi0")
@@ -79,10 +90,9 @@ def load_front_calib():
 
 
 # Übergabe an die Hand (Vorderkamera, Pose-Modell). Kalibrierknöpfe – an der echten Montage nachmessen:
-# Konrad 05.12. nachmittags (neuer Tisch): Kamera 33 cm vor dem Arm, 61 cm über dem Tisch (Tisch 11,4 cm unter der
-# Arm-Basis), Arm zeigt zur Kamera, beide schauen nach vorn
+# Die Vorderkamera sitzt 33 cm vor der Armbasis. Sie blickt zur Übergabeseite hinter dem Arm.
 CAM_IN_ARM = (0.33, 0.0, 0.61 - 0.114)  # m: Vorderkamera im Arm-System (x = Arm geradeaus, y links, z hoch)
-CAM_YAW = 0.0       # Grad: Blickrichtung der Kamera im Arm-System (links positiv)
+CAM_YAW = 180.0     # Grad: Blickrichtung der Kamera im Arm-System (links positiv)
 HAND_AHEAD = 0.30   # m: so weit hält man die Hand vor den Körper (LiDAR misst den Körper); 05.12.: 0.25 lag zu weit weg
 REACH = (0.15, 0.40)  # m: waagerechte Reichweite des Arms mit Werkzeug
 HAND_Z = (0.00, 0.30)  # m: Höhe über der Arm-Basis, in der übergeben wird
@@ -99,7 +109,6 @@ GRIP_CHECK = 0.5    # s: so oft prüfen, ob der Greifer das Werkzeug noch hält
 SLAM_HZ = 4.0       # Karten-Updates je Sekunde (jeder Scan = ~10/s fraß ein Viertel der CPU)
 DRIVE_V_MAX = 0.3   # m/s: Höchsttempo der echten Fahrbasis (Ablaufsteuerung plant mit bis zu 0,8)
 DRIVE_W_MAX = 1.0   # rad/s
-TABLE_SECONDS = 0.0  # so lange "fährt" der Tisch; 0, solange es keinen Hubtisch gibt (dann echte Rückmeldung)
 CORRECT_MAX = 0.04  # m: größte Korrektur aus dem Nachmessen per Kamera (sonst Fehlmessung)
 PICK_CAM_MARGIN = 0.15  # rad: Greifer nur so knapp vor "leer" -> zur Sicherheit mit der Kamera nachsehen
 PICK_CHECK_M = 0.03  # liegt das Werkzeug nach dem Greifen noch so nah an der alten Stelle: daneben gegriffen
@@ -109,13 +118,13 @@ PICK_OFFSET = [0.0, 0.0]
 # geöffneten Backen liegt neben der Armmitte. Mittig angefahren landet die feste Backe AUF dem Werkzeug und
 # schiebt es weg (grasplog 05.12.). Im Greiftest einstellbar, kommt aus calib.json
 GRIP_SIDE = [10.0]
+GRIP_ALONG = [0.0]  # mm entlang der Armrichtung (vom Arm weg positiv)
 
 
 def pick_mm(x, y):
     """Werkzeugposition (m, Arm-System) -> Greifbefehl in mm: + Versatz (fest) + seitlich zur Armrichtung."""
-    a = math.atan2(y, x)
-    return (x * 1000 + PICK_OFFSET[0] - GRIP_SIDE[0] * math.sin(a),
-            y * 1000 + PICK_OFFSET[1] + GRIP_SIDE[0] * math.cos(a))  # mm (x vom Arm weg, y nach links): Korrektur fürs Greifen, aus calib.json
+    from calibration_web import grip_target
+    return tuple(grip_target((x * 1000, y * 1000), PICK_OFFSET, GRIP_SIDE[0], GRIP_ALONG[0]))
 
 
 def load_table_height():
@@ -124,9 +133,11 @@ def load_table_height():
     import roarm
     import vision
     if os.path.exists(vision.CALIB):
-        c = json.load(open(vision.CALIB))
+        with open(vision.CALIB, encoding="utf-8") as f:
+            c = json.load(f)
         PICK_OFFSET[:] = c.get("pick_offset_mm", [0.0, 0.0])
         GRIP_SIDE[0] = c.get("grip_side_mm", GRIP_SIDE[0])
+        GRIP_ALONG[0] = c.get("grip_along_mm", 0.0)
         roarm.GRAB_TABLE = c.get("grab_table_mm", roarm.GRAB_TABLE)
         z = c.get("z_table_mm")
         if z is not None:
@@ -157,7 +168,11 @@ class FollowFrame(NamedTuple):
 class RealRobot:
     def __init__(self, lidar=None):
         from lidar import Lidar
+        import calibration_web as cal
+        import vision
         load_front_calib()
+        self.grasp_settings = cal.grasp_settings(cal.read_record(vision.CALIB)[0])
+        self.arm_error = None
         self.lidar = lidar or Lidar()
         self.arm_dev = self.base = None
         if not lidar:
@@ -176,7 +191,7 @@ class RealRobot:
                 log(f"RoArm-Suche: {e}")
             log(f"RoArm an {self.arm_dev.s.port}" if self.arm_dev else "Kein RoArm gefunden, Arm bleibt Platzhalter")
             load_table_height()
-        self.level, self.arm, self.holding = "low", "home", None
+        self.arm, self.holding = "home", None
         self.v = self.w = 0.0
         self._busy_until = 0.0
         self._person, self._person_stamp = None, 0.0
@@ -184,19 +199,29 @@ class RealRobot:
         self._follow_frame = None
         self._track = None  # (winkel, distanz) zuletzt, für die LiDAR-Verfolgung aus der Nähe
         self._hand = None  # ((x, y) Pixel, (h, w) Bild, zeitpunkt) der ausgestreckten Hand (Vorderkamera)
+        self._gesture_hand = None  # nur die Hand aus dem letzten verarbeiteten Bild
+        self.manual_grip = False
+        self._fist_pose = None
         self.front_person = None  # Erkennung der Hauptperson (nächste per LiDAR), für die Anzeige
         self._arm_lock = threading.Lock()
-        if self.arm_dev:  # Arm beim Start aus dem Kamerabild
-            threading.Timer(0.5, lambda: self._arm_job(lambda a: a.rest(), 0)).start()
-        self._front = self._table = None
+        self._front = self._table = self._table_raw = self._table_view = None
+        self._table_stamp = 0.0
         self._table_lock = threading.Lock()
         self._detect_lock = threading.Lock()
         self.table_frame = None
         self.table_watchers = 0  # offene /table-Streams; nur dann läuft die teure Erkennung für die Anzeige
         self.front_view = None
         self.table_dets = []
+        self._alignment_snapshot = {}  # letzte für den Werkzeugauftrag angeforderte Aufnahme
         self._tools_cache = None  # (zeitpunkt, ergebnis) der letzten Erkennung
         self.detection_fps = DETECTION_FPS_DEFAULT
+        self.vision_mode = "auto"
+        self.vision_brain = None
+        self.front_calibrating = False
+        self.front_active = self.table_active = False
+        self._vision_generation = 0
+        self._front_seen_at = 0.0
+        self._vision_lock = threading.Lock()
         threading.Thread(target=self._watch_front, daemon=True).start()
         from slam import Slam
         self.slam = Slam()
@@ -205,8 +230,61 @@ class RealRobot:
         self._corr = None  # (werkzeug, (dx, dy) m): Korrektur aus dem Nachmessen per Kamera
         self.dropped = False  # Greifer ging leer zu, während er etwas halten sollte (Ablaufsteuerung reagiert)
         threading.Thread(target=self._watch_grip, daemon=True).start()
+        if self.arm_dev:  # Erst nach der Initialisierung und nur bei freiem Arm parken.
+            def initial_rest():
+                with cal.LOCK:
+                    if self.arm == "home" and not self.busy() and not self.manual_grip and not self._arm_lock.locked():
+                        self._arm_job(lambda a: a.rest(), 0)
+            threading.Timer(0.5, initial_rest).start()
 
     # --- Wahrnehmung (echt) ---
+    def _front_needed(self):
+        from brain import VISION_MISSIONS
+        return self.vision_mode == "on" or (
+            self.vision_mode == "auto" and (
+                self.front_calibrating or
+                (self.vision_brain is not None and self.vision_brain.state in VISION_MISSIONS
+                 and self.vision_brain.state != "ALIGN")
+            )
+        )
+
+    def front_ready(self):
+        return time.monotonic() - self._front_seen_at <= PERSON_STALE
+
+    def _clear_front_recognition(self):
+        self._person = self._track = self._hand = self._gesture_hand = self._follow_frame = self.front_person = None
+        self._person_stamp = self._front_seen_at = 0.0
+
+    def set_vision_mode(self, mode):
+        if mode not in ("auto", "on", "off"):
+            raise ValueError("Unbekannter Modus für die Bilderkennung.")
+        with self._vision_lock:
+            if mode == self.vision_mode:
+                return
+            brain = self.vision_brain
+            if mode == "off" and (
+                self.arm != "home" or self.busy() or ARMTEST["running"] or
+                (brain is not None and brain.state in ("ALIGN", "PICK", "HANDOVER", "RELEASE", "FISTBUMP"))
+            ):
+                raise RuntimeError("Erst den laufenden Armablauf abschließen, dann die Bilderkennung ausschalten.")
+            reset = mode == "off" or self.vision_mode == "off"
+            self.vision_mode = mode
+            if not reset:
+                return
+            self._vision_generation += 1
+            self._clear_front_recognition()
+            if self.front_view is not None:
+                self.front_view = (self.front_view[0], [], None)
+            self.table_dets, self.table_frame, self._tools_cache = [], None, None
+            self._alignment_snapshot = {}
+            self._table_stamp = 0.0
+            self.front_active = False
+        if mode == "off" and brain is not None and brain.state in ("FIND_PERSON", "DRIVE", "FOLLOW", "FIST_WAIT"):
+            brain.stop()  # Kameragesteuerte Fahrt beim Ausschalten sofort beenden.
+
+    def vision_status(self):
+        return {"mode": self.vision_mode, "front_active": self.front_active, "table_active": self.table_active}
+
     def scan(self):
         return self.lidar.scan()
 
@@ -245,11 +323,14 @@ class RealRobot:
         return frame.image_offset if frame else None
 
     def person(self):
+        if getattr(self, "vision_mode", "auto") == "off":
+            return None
         if self._follow_mode.appearance is not None:
             return self.follow_person()
         age = time.monotonic() - self._person_stamp
-        if self._person is not None and age <= PERSON_STALE:
-            bearing, cam_dist, cut = self._person
+        person = self._person
+        if person is not None and age <= PERSON_STALE:
+            bearing, cam_dist, cut = person
             bearing += math.radians(FRONT_OFFSET)
             self._track = (bearing, fuse(bearing, cam_dist, self.scan(), cut=cut))
             return self._track
@@ -259,39 +340,113 @@ class RealRobot:
     def tools(self, max_age=0):
         """Tischkamera auf Anfrage (~1–2 s auf dem Pi): name -> (x, y) in Arm-Koordinaten.
         max_age > 0: ein höchstens so altes Ergebnis wiederverwenden (fürs Gespräch; Greifen will frisch)."""
-        if max_age and self._tools_cache and time.monotonic() - self._tools_cache[0] < max_age:
-            return dict(self._tools_cache[1])
-        found = self._detect_tools()
-        self._tools_cache = (time.monotonic(), found)
-        return dict(found)
+        with self._detect_lock:  # Bild, Entzerrung, H und Cache gehören zu derselben Einmessung.
+            if self.vision_mode == "off":
+                return {}
+            generation = self._vision_generation
+            if max_age and self._tools_cache and time.monotonic() - self._tools_cache[0] < max_age:
+                return dict(self._tools_cache[1])
+            found = self._detect_tools()
+            with self._vision_lock:
+                if generation != self._vision_generation:
+                    return {}
+                self._tools_cache = (time.monotonic(), found)
+            return dict(found)
 
-    def _detect_tools(self):
+    def _observe_table(self):
+        """Aufrufer hält _detect_lock von der entzerrten Aufnahme bis zur Auswertung."""
+        with self._vision_lock:
+            if self.vision_mode == "off":
+                return None
+            generation = self._vision_generation
+            self.table_active = True
         try:
             v, grab = self.table_source()
             frame = grab()
-            with self._detect_lock:  # Stream-Auffrischung, Anfragen und Anlernen teilen sich das Modell
-                p = self.arm_dev.pos if self.arm_dev else None
-                # Arm selbst aus der Erkennung rechnen - nur wenn er gerade über dem Tisch ist (nicht in Ruhepose)
-                v.arm_xy = (p[0] / 1000, p[1] / 1000) if p and self.arm != "home" and math.hypot(*p[:2]) > 80 else None
-                all_dets = v.detect(frame)
-            self.table_dets, self.table_frame = all_dets, frame  # Anzeige zeigt alles, auch "unknown"
+            if generation != self._vision_generation:
+                return None
+            p = self.arm_dev.pos if self.arm_dev else None
+            v.arm_xy = (p[0] / 1000, p[1] / 1000) if p and self.arm != "home" and math.hypot(*p[:2]) > 80 else None
+            all_dets = v.detect(frame)
+            with self._vision_lock:
+                if generation != self._vision_generation:
+                    return None
+                self.table_dets, self.table_frame = all_dets, frame
+                self._table_stamp = time.monotonic()
             dets = [d for d in all_dets if d["name"] in TOOLS]
-        except Exception as e:  # keine Kamera, kein Problem: dann liegt eben nichts auf dem Tisch
+            return v, frame, dets
+        except (Exception, SystemExit) as e:
             log(f"Tischkamera: {e}")
+            return None
+        finally:
+            self.table_active = False
+
+    def tool_poses(self):
+        import vision
+        with self._detect_lock:
+            generation = self._vision_generation
+            self._alignment_snapshot = {}
+            observation = self._observe_table()
+            if observation is None:
+                self._tools_cache = None
+                return {}
+            v, frame, dets = observation
+            positions = self._positions(v, frame, dets)
+            poses = v.tool_poses(dets)
+            snapshot = {name: PickObservation(poses[name], frame, det, self._check_detection(v.H, det))
+                        for name, det in vision._best_tools(dets).items() if name in poses}
+            with self._vision_lock:
+                if generation != self._vision_generation or self.vision_mode == "off":
+                    return {}
+                self._tools_cache = time.monotonic(), positions
+                self._alignment_snapshot = snapshot
+            return poses
+
+    def _detect_tools(self):
+        observation = self._observe_table()
+        if observation is None:
             return {}
+        return self._positions(*observation)
+
+    @staticmethod
+    def _positions(v, frame, dets):
         if v.H is not None:
             return v.tools(dets)
         # ponytail: Platzhalter-Abbildung ohne calib.json, bis die Tischmarken eingemessen sind
         h, w = frame.shape[:2]
         return {d["name"]: (0.12 + 0.23 * (1 - d["center"][1] / h), 0.15 - 0.3 * d["center"][0] / w) for d in dets}
 
+    def table_camera(self):
+        with self._table_lock:
+            if self._table_raw is None:
+                import vision
+                self._table_raw = vision.open_source(["--cam", TABLE_CAM])
+            return self._table_raw
+
     def table_source(self):
-        """Tischkamera einmal öffnen (Lese-Thread hält das neueste Bild), dann gemeinsam nutzen."""
-        with self._table_lock:  # Stream und Erkennung greifen gleichzeitig zu; nur einmal öffnen
+        """Tischmodell erst beim ersten Erkennungsauftrag laden."""
+        grab = self.table_camera()
+        with self._table_lock:
             if self._table is None:
                 import vision
-                self._table = (vision.Vision(("table",)), vision.open_source(["--cam", TABLE_CAM]))
-        return self._table
+                model = vision.Vision(("table",))
+                self._table = (model, lambda: model.rectify_table(grab()))
+            return self._table
+
+    def table_raw_frame(self):
+        return self.table_camera()()
+
+    def table_view_frame(self):
+        frame = self.table_raw_frame()
+        with self._table_lock:
+            if self._table is not None:
+                model = self._table[0]
+            else:
+                if self._table_view is None:
+                    import vision
+                    self._table_view = vision.Vision(())
+                model = self._table_view
+        return model.rectify_table(frame)
 
     def _map(self):
         """Jeden neuen LiDAR-Scan in die Karte: Selbstortung (slam.py)."""
@@ -345,16 +500,11 @@ class RealRobot:
         return bearing if h is None else h
 
     def _watch_front(self):
-        try:
-            import vision
-            vision.CAM_HFOV = math.radians(FRONT_HFOV)
-            v = vision.Vision(("front",))
-            grab = vision.open_source(["--cam", FRONT_CAM], timestamped=True,
-                                      frame_rate=lambda: self.detection_fps, max_age=PERSON_STALE)
-        except Exception as e:
-            log(f"Vorderkamera nicht verfügbar, sehe keine Personen: {e}")
-            return
+        import vision
+        vision.CAM_HFOV = math.radians(FRONT_HFOV)
+        grab = model = None
         last_start = last_stamp = -math.inf
+        retry_model_at = 0.0
         while True:
             # Start-zu-Start, auch wenn Inferenz oder Aufnahme länger als eine Periode dauert.
             remaining = 1 / self.detection_fps - (time.monotonic() - last_start)
@@ -362,10 +512,16 @@ class RealRobot:
                 time.sleep(remaining)
                 continue  # bei live geändertem Regler die Frist neu berechnen
             try:
+                if grab is None:
+                    grab = vision.open_source(["--cam", FRONT_CAM], timestamped=True,
+                                              frame_rate=lambda: self.detection_fps, max_age=PERSON_STALE)
                 frame, stamp = grab()
-            except Exception as e:
-                self._follow_frame = None
-                log(f"Aufnahme der Vorderkamera fehlgeschlagen: {e}")
+            except (Exception, SystemExit) as exc:
+                with self._vision_lock:
+                    self.front_active = False
+                    self.front_view = None
+                    self._clear_front_recognition()
+                log(f"Vorderkamera nicht verfügbar: {exc}")
                 time.sleep(1)
                 continue
             now = time.monotonic()
@@ -375,20 +531,37 @@ class RealRobot:
             if frame is None or not 0 <= last_start - stamp <= PERSON_STALE or stamp <= last_stamp:
                 continue
             last_stamp = stamp
+            with self._vision_lock:
+                generation = self._vision_generation
+                if not self._front_needed() or now < retry_model_at:
+                    self.front_active = False
+                    self._clear_front_recognition()
+                    self.front_view = (frame, [], None)
+                    continue
+                self.front_active = True
             try:
+                if model is None:
+                    model = vision.Vision(("front",))
+                if generation != self._vision_generation:
+                    continue
                 confidence = vision.CAP_PERSON_CONF if self._follow_mode.appearance == "white_cap" else vision.PERSON_CONF
-                dets = v.detect(frame, person_conf=confidence)
-            except Exception as e:  # Hailo kann bei PCIe-Aussetzern hängen: neu verbinden statt still sterben
-                self._follow_frame = None
-                log(f"Personenerkennung ausgefallen, verbinde neu: {e}")
-                time.sleep(1)
-                try:
-                    v = vision.Vision(("front",))
-                except Exception as e:
-                    log(f"Neuverbindung gescheitert: {e}")
+                detections = model.detect(frame, person_conf=confidence)
+            except (Exception, SystemExit) as exc:
+                with self._vision_lock:
+                    self.front_active = False
+                    self.front_view = (frame, [], None)
+                    self._clear_front_recognition()
+                log(f"Personenerkennung ausgefallen, neuer Versuch: {exc}")
+                model = None
+                retry_model_at = time.monotonic() + 1.0
                 continue
-            if time.monotonic() - stamp <= PERSON_STALE:
-                self._update_front(frame, dets, v, stamp)
+            with self._vision_lock:
+                if generation == self._vision_generation and self._front_needed():
+                    if time.monotonic() - stamp <= PERSON_STALE:
+                        self._update_front(frame, detections, model, stamp)
+                        self._front_seen_at = stamp
+                    else:
+                        self.front_view = (frame, [], None)
 
     def _update_front(self, frame, dets, v, stamp):
         import vision
@@ -397,7 +570,7 @@ class RealRobot:
             return
         scan = self.scan()
         if mode.appearance and not valid_scan(scan):
-            self._follow_frame = self.front_person = self._hand = None
+            self._follow_frame = self.front_person = self._hand = self._gesture_hand = None
             self.front_view = (frame, dets, v)
             if mode.track:
                 mode.track.missing = True
@@ -437,14 +610,28 @@ class RealRobot:
         dets = [d for d in dets if d["name"] != "person" or d is self.front_person]
         self.front_view = (frame, dets, v)
         hd = vision.main_hand(dets, self.front_person)
+        self._gesture_hand = (hd, frame.shape[:2], stamp) if hd else None
         if hd:
             self._hand = (hd, frame.shape[:2], stamp)
         elif mode.lock_target:
             self._hand = None
 
-    # --- Aktoren (Platzhalter) ---
-    # ponytail: Fahrbasis, Tisch und RoArm-M2 fehlen noch; hier deren Ansteuerung einsetzen
+    # --- Aktoren ---
+    @property
+    def drive_available(self) -> bool:
+        return self.base is not None
+
+    def vision_drive(self, v, w):
+        """Befehle der Ablaufsteuerung mit dem Moduswechsel synchronisieren."""
+        with self._vision_lock:
+            if self.vision_mode == "off":
+                v, w = 0, 0
+            self.drive(v, w)
+        return v, w
+
     def drive(self, v, w):
+        if self.arm == "fistbump" or ARMCAL["loose"] or ARMCAL.get("teach_running") or ARMCAL.get("auto"):
+            v, w = 0.0, 0.0
         # ponytail: feste Grenzen für die ersten Fahrten auf der echten Basis; anheben, wenn sie sicher fährt
         v = max(-DRIVE_V_MAX, min(DRIVE_V_MAX, v))
         w = max(-DRIVE_W_MAX, min(DRIVE_W_MAX, w))
@@ -454,28 +641,49 @@ class RealRobot:
         if self.base:
             self.base.drive(v, w)
 
-    def table(self, level):
-        assert level in TABLE_LEVELS, level
-        log(f"Tisch -> {level}")
-        self.level = level
-        self._hold(TABLE_SECONDS)
+    def arm_nudge(self, name, nudge):
+        # ponytail: Die Kapselbewegung braucht kalibrierte Kontaktpunkte und eine geprüfte Tischhöhe am RoArm.
+        log(f"{name}: Ausrichtstoß am echten Arm noch nicht eingemessen.")
+        return False
+
+    def cancel_nudge(self):
+        # Es gibt keinen laufenden physischen Stoß. Vor dem nächsten Auftrag neu messen.
+        with self._detect_lock:
+            self._alignment_snapshot = {}
 
     def arm_pick(self, name, x, y):
+        import calibration_web as cal
+        # Kameraspeichern, Greifergrenzen und Einmessfahrten teilen sich cal.LOCK.
+        # Nach der Reservierung erkennen sie den laufenden Griff an holding/busy().
+        with cal.LOCK, self._detect_lock, self._vision_lock:
+            picked = self._alignment_snapshot.pop(name, None)
+            self._alignment_snapshot.clear()
+            if (self.vision_mode == "off" or not picked or picked.problem or (x, y) != picked.pose.grasp_xy
+                    or self.arm != "home" or self.holding is not None or self.manual_grip
+                    or self.busy() or self._arm_lock.locked() or self.v or self.w):
+                return False
+            self.holding, self.arm = name, "holding"
+            self._pick_xy, self._grip_ok = (x, y), False
+            self._attempt = (picked.frame, picked.detection)
+            corr = self._corr[1] if self._corr and self._corr[0] == name else (0.0, 0.0)
+            target_mm = pick_mm(x + corr[0], y + corr[1])
         log(f"Arm greift {name} bei ({x:.2f}, {y:.2f}) m")
-        self.holding, self.arm = name, "holding"
-        self._pick_xy, self._grip_ok = (x, y), True
-        # Nach einem Fehlgriff: um die per Kamera gemessene Abweichung des Greifers korrigieren
-        corr = self._corr[1] if self._corr and self._corr[0] == name else (0.0, 0.0)
         if corr != (0.0, 0.0):
             log(f"Korrigiere um {corr[0] * 1000:+.0f} / {corr[1] * 1000:+.0f} mm (Kamera)")
-        # Was die Tischkamera vor dem Griff sah: daraus wird nach dem Griff gelernt (pick_ok)
-        dets = [d for d in self.table_dets if d["name"] == name]
-        self._attempt = (self.table_frame, max(dets, key=lambda d: d["conf"])) if dets else None
         mode = self._follow_mode
 
         def job(a):
-            self._grip_ok = a.pick(*pick_mm(x + corr[0], y + corr[1]),
-                                   at_bottom=lambda: self._measure_grip(name, (x, y), corr))
+            if mode.lock_target and not self._recipient_ready(mode):
+                self.holding, self.arm = None, "home"
+                self._attempt = None
+                return
+            def check_before_grip():
+                if mode.lock_target and not self._recipient_ready(mode):
+                    return False
+                self._measure_grip(name, (x, y), corr)
+                return not mode.lock_target or self._recipient_ready(mode)
+
+            self._grip_ok = a.pick(*target_mm, at_bottom=check_before_grip)
             log(f"Greifer hält etwas: {'ja' if self._grip_ok else 'nein'}")
             if self._grip_ok and not mode.lock_target:
                 # aus dem Kamerabild und gleich dahin, wo übergeben wird: zur Hand, wenn sie schon zu sehen ist
@@ -487,6 +695,7 @@ class RealRobot:
                 else:
                     a.handover()
         self._arm_job(job, 2.5)
+        return True
 
     def _measure_grip(self, name, target, applied):
         """Greifer steht unten: Tischbild gegen das Bild vor dem Griff -> wo steht der Greifer wirklich?
@@ -506,9 +715,9 @@ class RealRobot:
             if c is None:
                 log("Greifer im Bild nicht gefunden, keine Korrektur")
                 return
-            # gewollt steht die Armmitte um GRIP_SIDE neben dem Greifpunkt (feste Backe), das ist kein Fehler
-            ang = math.atan2(target[1], target[0])
-            want = (target[0] - GRIP_SIDE[0] / 1000 * math.sin(ang), target[1] + GRIP_SIDE[0] / 1000 * math.cos(ang))
+            # Seiten- und Längsversatz der Backen gehören zum erwarteten Mittelpunkt.
+            command = pick_mm(*target)
+            want = ((command[0] - PICK_OFFSET[0]) / 1000, (command[1] - PICK_OFFSET[1]) / 1000)
             err = (want[0] - c[0], want[1] - c[1])
             log(f"Greifer steht {err[0] * 1000:+.0f} / {err[1] * 1000:+.0f} mm neben dem Greifpunkt")
             total = (applied[0] + err[0], applied[1] + err[1])
@@ -517,15 +726,20 @@ class RealRobot:
         except Exception as e:
             log(f"Nachmessen fehlgeschlagen: {e}")
 
-    def grasp_problem(self, name):
-        """Vor dem Griff (nach tools()): kann der Greifer das Werkzeug dort packen? -> None, "skew", "wide"."""
+    def _check_detection(self, H, det):
         import vision
-        dets = [d for d in self.table_dets if d["name"] == name]
-        H = self._table[0].H if self._table else None
-        if not dets or H is None:
-            return None
-        d = max(dets, key=lambda d: d["conf"])
-        return vision.grasp_check(H, d["poly"], d["center"], d["angle"])
+        return vision.tool_grasp_check(H, det, **self.grasp_settings)
+
+    def grasp_problem(self, name):
+        """Griffprüfung am angelernten Greifpunkt der für den Auftrag gemessenen Kontur."""
+        with self._detect_lock:
+            picked = getattr(self, "_alignment_snapshot", {}).get(name)
+            if picked is not None:
+                return picked.problem
+            dets = [d for d in self.table_dets if d["name"] == name]
+            if not dets or not self._table or self._table[0].H is None:
+                return None
+            return self._check_detection(self._table[0].H, max(dets, key=lambda d: d["conf"]))
 
     def pick_ok(self):
         """Hat das Greifen geklappt? Greifer nicht ganz zu UND das Werkzeug liegt nicht mehr an seiner Stelle
@@ -583,13 +797,16 @@ class RealRobot:
         except Exception as e:
             log(f"Lernen aus Griff fehlgeschlagen: {e}")
 
-    def hand_target(self):
+    def hand_target(self, *, measured=False):
         """Hingehaltene Hand -> Übergabepunkt (x, y, z) in mm im Arm-System, oder None.
         Waagerecht: nächster LiDAR-Punkt am Körper in Richtung der Hand (Kamera) bzw. der Person - liegt er
         deutlich vor dem Körper, ist es die Hand (genauer als die Kamera allein). Sonst Körper minus HAND_AHEAD.
         Höhe: aus dem Kamerabild der Hand (der LiDAR sieht nur eine Ebene), ohne Hand im Bild HAND_Z_DEFAULT.
         Ergebnis in die Reichweite des Arms geklemmt."""
-        cam = self._hand if self._hand and time.monotonic() - self._hand[2] <= HAND_STALE else None
+        seen = self._gesture_hand if measured else self._hand
+        cam = seen if seen and 0 <= time.monotonic() - seen[2] <= HAND_STALE else None
+        if measured and cam is None:
+            return None
         p = self.person()
         if not cam and not p:
             return None
@@ -605,7 +822,7 @@ class RealRobot:
         if near and near[2] - near[1] >= HAND_LIDAR_AHEAD:
             bearing, d = near[0], near[1]  # LiDAR sieht die Hand vor dem Körper: sie ist in seiner Ebene
             cz = LIDAR_Z
-        elif cam:
+        elif cam and (not measured or near or p):
             d = max((near[2] if near else p[1] if p else 0.8) - HAND_AHEAD, 0.2)
             cz = CAM_IN_ARM[2] + d * math.tan(elev)
         else:
@@ -614,6 +831,9 @@ class RealRobot:
         yaw = math.radians(CAM_YAW) + bearing
         x = CAM_IN_ARM[0] + d * math.cos(yaw)
         y = CAM_IN_ARM[1] + d * math.sin(yaw)
+        if measured:
+            point = (1000 * x, 1000 * y, 1000 * cz)  # ungeklemmte Hand, ohne Übergabe-Versatz
+            return point if all(math.isfinite(v) for v in point) else None
         r = math.hypot(x, y)
         k = min(max(r, REACH[0]), REACH[1]) / r if r else 0
         return x * k * 1000, y * k * 1000, min(max(cz + HAND_ABOVE, HAND_Z[0]), HAND_Z[1]) * 1000
@@ -626,7 +846,7 @@ class RealRobot:
 
     def arm_handover(self):
         selection = self._follow_mode
-        if selection.lock_target and not self._recipient_ready(selection):
+        if self.arm == "blocked" or (selection.lock_target and not self._recipient_ready(selection)):
             return
         log("Arm reicht rüber")
         if not self.arm_dev:
@@ -660,7 +880,7 @@ class RealRobot:
         Endet, sobald losgelassen wird (arm_release setzt arm um; der Arm-Lock lässt die laufende Fahrt fertig)."""
         import roarm
         smooth = last
-        while self.arm == "handover" and self.arm_dev:
+        while self.arm == "handover" and self.arm_dev and getattr(self, "vision_mode", "auto") != "off":
             if selection is not None and not self._recipient_ready(selection):
                 break
             t = self.hand_target()
@@ -668,14 +888,21 @@ class RealRobot:
                 smooth = t if smooth is None else tuple(HAND_SMOOTH * a + (1 - HAND_SMOOTH) * b for a, b in zip(t, smooth))
                 t = smooth
             if t and (last is None or math.dist(t, last) > HAND_FOLLOW_MM):
-                with self._arm_lock:
-                    if self.arm != "handover" or (selection is not None and not self._recipient_ready(selection)):
-                        break
-                    self.arm_dev.move(*t, spd=roarm.SPEED_CARRY)
+                try:
+                    with self._arm_lock:
+                        if (self.arm != "handover" or getattr(self, "vision_mode", "auto") == "off"
+                                or (selection is not None and not self._recipient_ready(selection))):
+                            break
+                        self.arm_dev.move(*t, spd=roarm.SPEED_CARRY)
+                except Exception as exc:
+                    self._arm_failed(exc)
+                    return
                 last = t
             time.sleep(0.15)
 
     def arm_release(self, *, require_recipient=False):
+        if self.arm == "blocked":
+            return
         selection = self._follow_mode if require_recipient else None
         if require_recipient and (not selection.lock_target or not self._recipient_ready(selection)):
             return
@@ -685,12 +912,125 @@ class RealRobot:
             if selection is not None and not self._recipient_ready(selection):
                 return
             self.holding, self.arm = None, "home"
+            self.manual_grip = False
             log("Greifer auf, Arm in Ruhepose")
             a.release()
 
         if not self.arm_dev or not require_recipient:
             self.holding, self.arm = None, "home"
+            self.manual_grip = False
         self._arm_job(release, 1.5)
+
+    def _lock_empty_arm(self, *, recover=False):
+        import calibration_web as cal
+        with cal.LOCK:
+            if self.arm_dev is None:
+                raise ValueError("Kein RoArm angeschlossen.")
+            if not callable(getattr(self.arm_dev, "check_stationary", None)):
+                raise ValueError("Die Arbeitsraumprüfung des RoArm ist nicht verfügbar.")
+            if self.holding is not None or self.busy() or self.v or self.w or (self.arm == "blocked" and not recover):
+                raise ValueError("Arm oder Fahrbasis ist belegt.")
+            if not self._arm_lock.acquire(blocking=False):
+                raise ValueError("Der Arm führt gerade einen anderen Befehl aus.")
+
+    def arm_light_state(self):
+        arm = self.arm_dev
+        return {"available": arm is not None, "enabled": arm.arm_light_enabled if arm is not None else None}
+
+    def set_arm_light(self, enabled: bool):
+        if self.arm_dev is None:
+            raise RuntimeError("Kein RoArm angeschlossen.")
+        self.arm_dev.set_arm_light(enabled)
+
+    def operator_grip(self, closed):
+        """Nur die Greiferbacke bewegen. Erfolg erfordert die Winkelrückmeldung des Arms."""
+        import roarm
+        self._lock_empty_arm(recover=not closed)
+        try:
+            self.arm_dev.check_stationary()
+            try:
+                self.arm_dev.grip(closed, opening=roarm.GRIP_OPEN)
+            except OSError as exc:
+                self._arm_failed(exc)  # Übertragung kann nach dem Stellbefehl abgebrochen sein.
+                raise
+            # Auch nach einer unbestätigten Schließung muss Loslassen wieder öffnen können.
+            if closed:
+                self.manual_grip = True
+            try:
+                fb = self.arm_dev.feedback() or {}
+            except OSError as exc:
+                self._arm_failed(exc)
+                raise
+            t = fb.get("t")
+            if not isinstance(t, (int, float)) or not math.isfinite(t):
+                self.arm = "blocked"
+                raise ValueError("Greiferstellung nicht bestätigt. Position prüfen und Loslassen wählen.")
+            if closed and not roarm.GRIP_OPEN + 0.03 < t <= roarm.GRIP_CLOSED + 0.12:
+                self.arm = "blocked"
+                raise ValueError("Schließweg nicht bestätigt. Backen prüfen und Loslassen wählen.")
+            if not closed and abs(t - roarm.GRIP_OPEN) > 0.12:
+                self.arm = "blocked"
+                raise ValueError("Öffnen nicht bestätigt. Greiferposition prüfen.")
+            self.manual_grip = closed
+            if not closed and self.arm == "blocked":
+                self.arm, self.arm_error = "home", None
+            if closed and t < roarm.EMPTY_T:
+                return "Backen an Ort und Stelle geschlossen. Gegenstand oder Anschlag möglich."
+            return "Greifer an Ort und Stelle geschlossen." if closed else "Greifer an Ort und Stelle geöffnet."
+        finally:
+            self._arm_lock.release()
+
+    def offer_fistbump(self):
+        """Stationäres Angebot. Die Firmware garantiert keinen abbrechbaren, kraftbegrenzten Annäherungshub."""
+        from brain import VISION_OFF_MESSAGE
+        if getattr(self, "vision_mode", "auto") == "off":
+            raise ValueError(VISION_OFF_MESSAGE)
+        import roarm
+        self._lock_empty_arm()
+        try:
+            if self.hand_target(measured=True) is None:
+                raise ValueError("Keine aktuelle Hand im Bild. Bitte die Hand vor der Kamera zeigen.")
+            pose = self.arm_dev.check_stationary()
+            _, elapsed = self.arm_dev.settle(target=pose, still_mm=1, near_mm=2, timeout=1.0)
+            if elapsed is None:
+                raise ValueError("Der Arm ist noch nicht sicher zum Stillstand gekommen.")
+            feedback = self.arm_dev.feedback() or {}
+            jaw = feedback.get("t")
+            if not isinstance(jaw, (float, int)) or not roarm.EMPTY_T <= jaw <= roarm.GRIP_CLOSED + 0.12:
+                raise ValueError("Der Greifer muss leer geschlossen sein. Bei Bedarf mit Loslassen öffnen, Gegenstand "
+                                 "entnehmen, Hände wegnehmen, Greifen drücken und dann Fistbump anbieten.")
+            measured = tuple(feedback.get(k) for k in ("x", "y", "z"))
+            if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in measured) or math.dist(pose, measured) > 2:
+                raise ValueError("Ruhende Armposition nicht bestätigt.")
+            hand = self.hand_target(measured=True)
+            if hand is None or math.dist(measured, hand) > FIST_OFFER_RANGE_MM:
+                raise ValueError("Die Hand näher an den ruhenden Greifer halten und erneut anbieten.")
+            self.manual_grip = True
+            self._fist_pose = measured
+            self._fist_check_at = time.monotonic() + 0.5
+            self.arm = "fistbump"
+        except BaseException:
+            self._arm_lock.release()
+            raise
+
+    def fistbump_ready(self):
+        hand = self.hand_target(measured=True)
+        if hand is None or self.v or self.w or math.dist(hand, self._fist_pose) > FIST_OFFER_RANGE_MM:
+            raise ValueError("Hand verloren oder Basis bewegt.")
+        if time.monotonic() >= self._fist_check_at:
+            feedback = self.arm_dev.feedback() or {}
+            coords = [feedback.get(k) for k in ("x", "y", "z")]
+            if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in coords) or math.dist(coords, self._fist_pose) > 6:
+                raise ValueError("Ruhende Armposition nicht mehr bestätigt.")
+            self._fist_check_at = time.monotonic() + 0.5
+        return True
+
+    def end_fistbump(self):
+        if self._fist_pose is not None:
+            self._fist_pose = None
+            if self.arm == "fistbump":
+                self.arm = "home"
+            self._arm_lock.release()
 
     def _arm_job(self, job, fake_seconds):
         """Echter Arm: Bewegung im Hintergrund, busy() bis fertig. Ohne Arm: so tun als ob."""
@@ -702,15 +1042,30 @@ class RealRobot:
         def run():
             try:
                 with self._arm_lock:  # nie zwei Befehlsfolgen gleichzeitig am Arm (Hand folgen vs. loslassen)
-                    job(self.arm_dev)
+                    if self.arm != "blocked":
+                        job(self.arm_dev)
             except Exception as e:
-                log(f"Arm-Fehler: {e}")
+                self._arm_failed(e)
             finally:
                 self._busy_until = 0.0
-        threading.Thread(target=run, daemon=True).start()
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except RuntimeError as exc:
+            self._busy_until = 0.0
+            self._arm_failed(exc)
+
+    def _arm_failed(self, error):
+        # Eine mehrteilige Bewegung kann vor oder nach dem Schließen abgebrochen sein.
+        # Erst ein ausdrücklich ausgelöstes Öffnen stellt wieder einen bekannten Greifzustand her.
+        self.holding, self.arm, self._grip_ok = None, "blocked", False
+        self.manual_grip = True  # mögliche Last bleibt bis zum bestätigten Öffnen reserviert
+        self.dropped = False
+        self.arm_error = str(error)
+        log(f"Armauftrag abgebrochen: {error}")
 
     def busy(self):
-        return time.monotonic() < self._busy_until
+        return (time.monotonic() < self._busy_until or ARMCAL["loose"] or
+                bool(ARMCAL.get("auto") or ARMCAL.get("teach_running")) or ARMTEST["running"])
 
     def _hold(self, s):
         self._busy_until = time.monotonic() + s
@@ -746,14 +1101,19 @@ def compose(robot):
     import numpy as np
     import vision
     p, scan = robot.person(), robot.scan()
-    if robot.front_view:
-        frame, dets, v = robot.front_view
+    view = robot.front_view
+    if view:
+        frame, dets, v = view
         img = frame.copy()
         main = robot.front_person if any(d is robot.front_person for d in dets) else None
-        vision.draw(img, dets, v, main)
+        if v is not None:
+            vision.draw(img, dets, v, main)
     else:
         img = np.zeros((480, 640, 3), np.uint8)
-    who = f"Person {math.degrees(p[0]):+4.0f} Grad in {p[1]:.2f} m" if p else "keine Person"
+    if p:
+        who = f"Person {math.degrees(p[0]):+4.0f} Grad in {p[1]:.2f} m"
+    else:
+        who = "keine Person" if robot.front_active else "Personenerkennung pausiert"
     cv2.putText(img, who, (10, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 220, 255), 2)
     if CAL_STATUS["text"]:
         cv2.putText(img, CAL_STATUS["text"], (10, 90), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 120, 255), 2)
@@ -810,14 +1170,17 @@ def compose_table(robot):
     import numpy as np
     import vision
     try:
-        v, grab = robot.table_source()
-        img = grab().copy()
+        img = robot.table_view_frame().copy()
     except Exception as e:
         img = np.zeros((480, 640, 3), np.uint8)
         cv2.putText(img, f"Tischkamera: {e}"[:60], (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
         return img
-    vision.draw(img, robot.table_dets, v)
-    names = ", ".join(d["name"] for d in robot.table_dets) or "keine Werkzeuge"
+    dets, model = robot.table_dets, robot._table
+    if robot.vision_mode != "off" and time.monotonic() - robot._table_stamp <= TABLE_REFRESH + 1 and model:
+        vision.draw(img, dets, model[0])
+        names = ", ".join(d["name"] for d in dets) or "keine Werkzeuge"
+    else:
+        names = "Werkzeugerkennung pausiert"
     cv2.putText(img, names, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (80, 220, 80), 2)
     return img
 
@@ -829,7 +1192,7 @@ ARMCAL = {"pairs": [], "arm": None, "loose": False, "msg": ""}  # Arm einmessen:
 def armcal_image(robot):
     """Aktuelles Tischbild mit den schon geklickten Kreuzen."""
     import cv2
-    img = robot.table_source()[1]().copy()
+    img = robot.table_raw_frame().copy()
     for i, ((px, py), _) in enumerate(ARMCAL["pairs"]):
         cv2.drawMarker(img, (int(px), int(py)), (0, 0, 255), cv2.MARKER_CROSS, 30, 3)
         cv2.putText(img, str(i + 1), (int(px) + 10, int(py) - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 255), 2)
@@ -838,10 +1201,7 @@ def armcal_image(robot):
 
 def armcal_action(robot, action, query):
     """Ein Schritt der Einmessung; -> Meldung. Reihenfolge je Kreuz: Arm drauf, übernehmen, im Bild klicken."""
-    import json
-    import cv2
-    import numpy as np
-    import roarm
+    import calibration_web as cal
     import vision
     arm = robot.arm_dev
     if arm is None:
@@ -849,7 +1209,11 @@ def armcal_action(robot, action, query):
     if action == "loose":
         arm.torque(False)
         ARMCAL["loose"] = True
-        return "Motoren locker. Greiferspitze auf Kreuz %d führen." % (len(ARMCAL["pairs"]) + 1)
+        position = getattr(arm, "teach_return_xyz", None)
+        message = "Motoren locker. Den Arm von Hand zum gewünschten Punkt führen."
+        if position is not None:
+            message += " Freigabeposition (X / Y / Z): " + " / ".join(f"{n:.1f}" for n in position) + " mm."
+        return message
     if action == "arm":
         p = arm.position()
         if not p:
@@ -863,35 +1227,35 @@ def armcal_action(robot, action, query):
         ARMCAL["arm"] = None
         if len(ARMCAL["pairs"]) < 4:
             return f"Kreuz {len(ARMCAL['pairs'])} gespeichert. Weiter mit Kreuz {len(ARMCAL['pairs']) + 1}."
-        pix = [p for p, _ in ARMCAL["pairs"]]
-        arm_xy = [(a[0] / 1000, a[1] / 1000) for _, a in ARMCAL["pairs"]]  # Robot-Vertrag: Meter
-        H, _ = cv2.findHomography(np.float32(pix), np.float32(arm_xy))
-        if H is None:
-            ARMCAL["pairs"] = []
-            return "Rechnung ging nicht (Kreuze auf einer Linie?). Bitte neu, Kreuze weit auseinander."
-        z_table = float(np.mean([a[2] for _, a in ARMCAL["pairs"]]))
-        # Rückprobe: wie weit liegen die 4 Kreuze nach der Umrechnung daneben?
-        err = max(math.dist(vision.to_table(H, p), a) for p, a in zip(pix, arm_xy)) * 1000
-        old = json.load(open(vision.CALIB)) if os.path.exists(vision.CALIB) else {}
-        # Feinjustierung aus dem Greiftest (Versatz, Greifhöhe) behalten, nur die Einmessung ersetzen
-        old.update({"H": H.tolist(), "pixels": pix, "arm_mm": [a for _, a in ARMCAL["pairs"]], "z_table_mm": z_table})
-        json.dump(old, open(vision.CALIB, "w"), indent=1)
-        v = robot.table_source()[0]
-        v.H, v.roi = vision.load_calib()
-        roarm.set_table_height(z_table)
+        from table_calibration import corner_order
+        pairs = ARMCAL["pairs"]
+        ordered = [pairs[i] for i in corner_order([a for _, a in pairs])]
+        size = table_image_size(robot)
+        with cal.LOCK:
+            old, rev = cal.read_record(vision.CALIB)
+            draft = calibration_state(old, rev, size)["draft"]
+            draft.update(raw_pixels=[list(p) for p, _ in ordered], arm_mm=[list(a) for _, a in ordered])
+            try:
+                new = cal.build_record(old, draft, size)
+            except ValueError as exc:
+                ARMCAL["pairs"] = []
+                return f"Einmessung prüfen: {exc}"
+            apply_calibration(robot, new)
         arm.torque(True)
         ARMCAL.update(pairs=[], loose=False)
-        return (f"Fertig: Tischhöhe {z_table:.0f} mm, Abweichung an den Kreuzen höchstens {err:.1f} mm. "
-                "Motoren wieder fest. Gespeichert in calib.json.")
+        return f"Vier Kreuze gespeichert, Tischhöhe {new['z_table_mm']:.0f} mm. Motoren wieder fest."
     if action == "auto":
         if ARMCAL.get("auto"):
             return "Läuft schon."
+        if ARMCAL["loose"] or ARMTEST["running"]:
+            return "Zum automatischen Einmessen Motoren festsetzen und Greiftest beenden."
+        ARMCAL["auto"] = True
         threading.Thread(target=autocal, args=(robot,), daemon=True).start()
         return "Automatisch einmessen startet. Arm fährt gleich los, Bereich frei halten."
     if action == "reset":
         arm.torque(True)
         ARMCAL.update(pairs=[], arm=None, loose=False)
-        return "Abgebrochen, Motoren wieder fest."
+        return "Motoren wieder fest."
     return ""
 
 
@@ -906,15 +1270,15 @@ def autocal(robot):
     bewegt sich nur die Backe, so findet die Kamera den Greifer (Arm, Schatten, Ruhepose stören nicht). Daraus
     Ausgleichs-Homographie samt festem Versatz Backe -> Greifermitte. Tischhöhe bleibt aus der letzten Einmessung
     (sieht die Kamera nicht). Speichert nur, wenn genau genug. Läuft im Hintergrund; Fortschritt in ARMCAL["msg"]."""
-    import json
-    import cv2
+    import calibration_web as cal
+    from table_calibration import record_from_auto
     import numpy as np
     import vision
     import roarm
     a = robot.arm_dev
     ARMCAL["auto"] = True
     try:
-        c = json.load(open(vision.CALIB)) if os.path.exists(vision.CALIB) else {}
+        c, revision = cal.read_record(vision.CALIB)
         z_table = c.get("z_table_mm")
         if z_table is None:
             ARMCAL["msg"] = "Erst einmal von Hand einmessen: die Tischhöhe kann die Kamera nicht messen."
@@ -927,7 +1291,7 @@ def autocal(robot):
             lo, hi = np.array([150.0, -150.0]), np.array([350.0, 150.0])
         targets = [(x, y) for x in np.linspace(lo[0], hi[0], 3) for y in np.linspace(lo[1], hi[1], 3)
                    if AUTOCAL_REACH[0] <= math.hypot(x, y) <= AUTOCAL_REACH[1]]
-        v, grab = robot.table_source()
+        grab = robot.table_raw_frame
         pix, used = [], []
         with robot._arm_lock:
             for k, (x, y) in enumerate(targets):
@@ -964,9 +1328,12 @@ def autocal(robot):
             return
         # Ablagezone: keine feste - die Erkennung sucht die helle Platte selbst (table.find_zone). Aus dem Raster
         # wurde sie zu klein bzw. lief über falsch erkannte Punkte auf den Boden
-        c.update({"H": H.tolist(), "pixels": None, "arm_mm": used, "auto": True})
-        json.dump(c, open(vision.CALIB, "w"), indent=1)
-        v.H, v.roi = vision.load_calib()
+        with cal.LOCK:
+            if cal.read_record(vision.CALIB)[1] != revision:
+                raise ValueError("Einmessung wurde inzwischen geändert. Bitte neu starten.")
+            # H gehört zur Auflösung des entzerrten Bildes, die Backe lag über der Platte.
+            new = record_from_auto(c, H, used, closed.shape[1::-1], observation_height_m=AUTOCAL_Z / 1000)
+            apply_calibration(robot, new)
         ARMCAL["msg"] = (f"Fertig: {len(pix)} Punkte, Abweichung im Mittel {np.mean(good):.1f} mm "
                          f"(höchstens {max(err):.0f} mm, Ausreißer zählen nicht). Backe sitzt {off_a} mm vor und "
                          f"{off_b} mm links der Greifermitte. Gespeichert in calib.json.")
@@ -979,10 +1346,78 @@ def autocal(robot):
 ARMTEST = {"msg": "", "running": False}
 
 WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+MISSION_STATUS = {
+    "FIND_PERSON": "Sucht eine Person",
+    "DRIVE": "Fahrt zum Ziel",
+    "FOLLOW": "Folgemodus aktiv",
+    "ALIGN": "Prüft die Werkzeugausrichtung",
+    "FIST_WAIT": "Wartet auf eine Hand",
+    "FISTBUMP": "Bietet Fistbump an",
+    "PICK": "Holt ein Werkzeug",
+    "HANDOVER": "Übergabe läuft",
+    "RELEASE": "Legt das Werkzeug ab",
+}
+IDLE_STATUS = {
+    "listening": "Hört zu",
+    "speaking": "Spricht",
+    "sleepy": "Ruht",
+    "stopped": "Fahrt gestoppt",
+}
+
+
+def status_text(robot, brain):
+    """Aktivität für die Kopfzeile aus vorhandenen Zuständen, ohne Geräteabfragen."""
+    if ARMCAL.get("auto"):
+        return "Arm wird eingemessen"
+    if ARMCAL["loose"]:
+        return "Arm entriegelt"
+    if ARMTEST["running"]:
+        return "Greiftest läuft"
+    if brain is not None and (status := MISSION_STATUS.get(brain.state)):
+        return status
+    if robot.base and robot.base.moving:
+        return "Fährt"
+    if robot.arm == "handover":
+        return "Arm in Übergabe"
+    if robot.busy():
+        return "Bewegungsablauf läuft"
+    if brain is not None:
+        return IDLE_STATUS.get(brain.face, "Bereit")
+    return "Diagnose aktiv"
+
+
+def pi_temperature():
+    """CPU-Temperatur als Grad Celsius oder None, falls kein Messwert verfügbar ist."""
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp", encoding="ascii") as sensor:
+            return round(int(sensor.read()) / 1000, 1)
+    except (OSError, ValueError):
+        return None
+
+
+WEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 CSS = """
-nav{padding-inline:1rem;border-bottom:1px solid var(--pico-muted-border-color);flex-wrap:wrap}
+nav{position:sticky;top:0;z-index:5;background-color:var(--pico-background-color);padding-inline:1rem;
+    border-bottom:1px solid var(--pico-muted-border-color);flex-wrap:wrap}
+.clanki-brand{display:flex;align-items:center;gap:.45rem}
+.clanki-status{display:inline-flex;align-items:center;gap:.3rem;color:var(--pico-muted-color);
+    font-size:.8rem;line-height:1.2}
+.clanki-status::before{content:"";flex:none;width:.45rem;height:.45rem;border-radius:50%;background:#c0a463}
+.clanki-status[data-connection=live]::before{background:#65bd9d}
+.clanki-status[data-connection=offline]{color:#ffb5ab}
+.clanki-status[data-connection=offline]::before{background:#ff8c80}
+.pi-temperature{display:inline-flex;align-items:center;padding:.15rem .4rem;border:1px solid
+    var(--pico-muted-border-color);border-radius:.35rem;color:var(--pico-color);font-size:.77rem;
+    line-height:1.2;font-variant-numeric:tabular-nums;white-space:nowrap;cursor:help}
+.pi-temperature-info{display:none;position:absolute;inset-block-start:100%;inset-inline-start:.5rem;
+    max-inline-size:calc(100vw - 1rem);padding:.5rem .65rem;border:1px solid var(--pico-muted-border-color);
+    border-radius:.35rem;background:var(--pico-background-color);color:var(--pico-color);
+    font-size:.8rem;line-height:1.45;box-shadow:0 .25rem .75rem #0005}
+.pi-temperature:is(:hover,:focus) > .pi-temperature-info{display:block;white-space:normal}
 nav ul{flex-wrap:wrap}
 nav a{white-space:nowrap}
+.grasp-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.35rem}
+.grasp-actions>button{margin:0;padding-inline:.35rem;min-inline-size:0;font-size:.86rem}
 .stop{background:#c62828;border-color:#c62828;color:#fff;font-weight:700;padding:.35rem 1.1rem;margin:0}
 nav strong{font-size:1.2rem}
 main{padding-block:1rem}
@@ -1001,18 +1436,69 @@ img.shot{width:100%;border-radius:var(--pico-border-radius)}
 """
 
 
+STATUS_SCRIPT = """<script>
+(() => {
+    const status = document.getElementById("clanki-status");
+    const temperature = document.getElementById("pi-temperature");
+    const temperatureDetail = document.getElementById("pi-temperature-detail");
+    const decimal = new Intl.NumberFormat("de-DE", {maximumFractionDigits: 1});
+
+    function show(connection, text) {
+        status.dataset.connection = connection;
+        if (status.textContent !== text) status.textContent = text;
+    }
+
+    function showTemperature(celsius) {
+        const available = Number.isFinite(celsius);
+        temperature.textContent = available ? `${Math.round(celsius)} °C` : "— °C";
+        temperatureDetail.textContent = available ? `Aktuell ${decimal.format(celsius)} °C` : "Keine aktuelle Messung";
+    }
+
+    async function refresh() {
+        try {
+            const response = await fetch("/status", {
+                cache: "no-store",
+                signal: AbortSignal.timeout(2500),
+            });
+            if (!response.ok) throw new Error("Status nicht erreichbar");
+            const {text, cpu_celsius} = await response.json();
+            if (typeof text !== "string" || !text) throw new Error("Status fehlt");
+            show("live", text);
+            showTemperature(cpu_celsius);
+        } catch {
+            show("offline", "Verbindung verloren");
+            showTemperature(null);
+        } finally {
+            setTimeout(refresh, 1000);
+        }
+    }
+
+    refresh();
+})();
+</script>"""
+
+
 def html(title, body, here=""):
     """Seitenrahmen für alle Browser-Seiten: Pico.css (liegt in web/, geht ohne Internet) + Navigation."""
-    links = [("/", "Stream"), ("/drive", "Fahren"), ("/teach", "Anlernen"), ("/armcal", "Einmessen"),
-             ("/armtest", "Greiftest")]
+    links = [("/", "Stream"), ("/drive", "Fahren"), ("/teach", "Anlernen"),
+             ("/armcal", "Einmessen & Feinjustierung"), ("/system", "Taskmanager")]
     nav = "".join(f'<li><a href="{u}"{" aria-current=page" if u == here else ""}>{t}</a></li>' for u, t in links)
     return f"""<!doctype html><html lang=de data-theme=dark><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>{title} · Clanki</title>
-<link rel=stylesheet href="/pico.css"><style>{CSS}</style>
-<nav class=container-fluid><ul><li><strong>Clanki</strong></li></ul><ul>{nav}
+<link rel=stylesheet href="/pico.css?v=2"><style>{CSS}{VOLUME_CSS}</style>
+<nav class=container-fluid aria-label="Clanki-Navigation">
+<ul><li class=clanki-brand><strong>Clanki</strong>
+<span id=clanki-status class=clanki-status role=status aria-atomic=true data-connection=pending>Verbinde …</span>
+</li><li><span class=pi-temperature tabindex=0 aria-describedby=pi-temperature-info>
+<span id=pi-temperature>— °C</span>
+<span id=pi-temperature-info class=pi-temperature-info role=tooltip>
+<strong>Raspberry Pi · CPU-Temperatur</strong><br>
+<span id=pi-temperature-detail>Keine aktuelle Messung</span><br>
+Drosselung ab 80 °C · Standardlimit 85 °C
+</span></span></li><li>{VOLUME_CONTROL}</li></ul><ul>{nav}
 <li><button class=stop onclick="fetch('/stop',{{method:'POST'}}).then(r=>r.text()).then(t=>this.textContent=t)"
 >Stopp</button></li></ul></nav>
-<main class=container-fluid>{body}</main>"""
+<main class=container-fluid>{body}</main>{STATUS_SCRIPT}{VOLUME_SCRIPT}"""
 
 
 def note(text, warn=False):
@@ -1024,76 +1510,269 @@ def _grab_table():
     return roarm.GRAB_TABLE
 
 
-def armtest_page(robot):
-    tools = robot.tools() if robot.arm_dev else {}
-    links = "".join(f'<a role=button href="/armtest/{n}">{n}</a>' for n in tools) or \
-        "<small class=hint>Keine Werkzeuge erkannt (liegen sie im Bereich der 4 Kreuze?)</small>"
-    busy = " aria-busy=true" if ARMTEST["running"] else ""
-    return html("Greiftest", f"""<hgroup><h2{busy}>Greiftest</h2>
-<p>Clanki greift das Werkzeug, hebt es an, legt es an derselben Stelle ab und fährt in die Grundstellung.</p></hgroup>
-{note("<b>Neben dem Arm bleiben</b>, notfalls Strom am Arm trennen.", warn=True)}{note(ARMTEST["msg"])}
-<div class=actions>{links}<a role=button class="secondary outline" href="/armtest">neu erkennen</a></div>
-<div class=cams><article><img src="/table" alt="Tischkamera"></article>
-<article class=pad><form action="/armtest/offset"><h4>Feinjustierung</h4>
-<div class=grid><label>vom Arm weg (mm)<input name=dx type=number value="{PICK_OFFSET[0]:.0f}"></label>
-<label>nach links (mm)<input name=dy type=number value="{PICK_OFFSET[1]:.0f}"></label>
-<label>seitlich zum Arm (mm)<input name=ds type=number value="{GRIP_SIDE[0]:.0f}"></label>
-<label>Greifhöhe (mm)<input name=dz type=number value="{_grab_table():.0f}"></label></div>
-<small class=hint>Zu weit links: „nach links“ verkleinern (z. B. -20). Zu weit vorn: „vom Arm weg“ verkleinern.
-Zu hoch: Greifhöhe (über dem Tisch) verkleinern. Schiebt die feste Backe das Werkzeug weg: „seitlich zum Arm“
-ändern (links von der Armrichtung positiv) - gilt in jeder Armstellung, auch schräg.</small><button style="margin-top:1rem">Speichern</button></form>
-</article></div>""", here="/armtest")
 
 
 def armtest_run(robot, name):
+    from brain import VISION_OFF_MESSAGE
+    if robot.vision_mode == "off":
+        return VISION_OFF_MESSAGE
     if robot.arm_dev is None:
         return "Kein Arm gefunden."
     if ARMTEST["running"]:
         return "Läuft schon."
-    pos = robot.tools().get(name)
-    if pos is None:
-        return f"{name} gerade nicht erkannt."
+    with robot._detect_lock:
+        observation = robot._observe_table()
+        if observation is None or observation[0].H is None:
+            return "Für den Greiftest die Tischkamera einmessen und ein aktuelles Bild aufnehmen."
+        v, _, dets = observation
+        candidates = [d for d in dets if d["name"] == name]
+        if not candidates:
+            return f"{name} gerade nicht erkannt."
+        det = max(candidates, key=lambda d: d["conf"])
+        pos = v.tools([det]).get(name)
+        problem = robot._check_detection(v.H, det)
+    if pos is None or problem == "unmeasured":
+        return f"{name}: Greifpunkt nicht sicher messbar."
+    if problem:
+        return f"{name}: " + ("zu breit für die eingestellte Öffnung." if problem == "wide"
+                               else "außerhalb der eingestellten Schräglage.")
     x, y = pick_mm(*pos)
 
-    def run():
+    with robot._vision_lock:
+        if robot.vision_mode == "off":
+            return VISION_OFF_MESSAGE
+        if ARMTEST["running"]:
+            return "Läuft schon."
         ARMTEST["running"] = True
+
+    def run():
         try:
-            a = robot.arm_dev
-            ok = a.pick(x, y)
-            time.sleep(1.0)
-            a.place(x, y)
-            a.rest()
+            with robot._arm_lock:
+                a = robot.arm_dev
+                ok = a.pick(x, y)
+                time.sleep(1.0)
+                a.place(x, y)
+                a.rest()
             held = "Greifer hielt es" if ok else "Greifer war leer (ganz zu), also daneben gegriffen"
             ARMTEST["msg"] = f"Fertig: {name} bei x {x:.0f}, y {y:.0f} mm gegriffen und abgelegt. {held}."
         except Exception as e:
             ARMTEST["msg"] = f"Arm-Fehler: {e}"
+            robot._arm_failed(e)
         finally:
             ARMTEST["running"] = False
-    threading.Thread(target=run, daemon=True).start()
+    try:
+        threading.Thread(target=run, daemon=True).start()
+    except RuntimeError:
+        ARMTEST["running"] = False
+        raise
     return f"Greife {name} bei x {x:.0f}, y {y:.0f} mm …"
 
 
 def armcal_page():
-    n = len(ARMCAL["pairs"]) + 1
-    k = min(n, 4)
-    loose = "" if ARMCAL["loose"] else (
-        note("<b>Vorher den Arm festhalten</b>, er fällt sonst herunter!", warn=True)
-        + '<div class=actions><a role=button class=contrast href="/armcal/loose">Motoren locker</a></div>')
-    auto = (f"""<meta http-equiv=refresh content=2><article class=pad aria-busy=true>{ARMCAL["msg"]}</article>"""
-            if ARMCAL.get("auto") else "")
-    return html("Arm einmessen", f"""{auto}<hgroup><h2>Arm einmessen</h2><p>Automatisch: der Arm fährt selbst 9 Punkte ab,
-die Kamera findet jeweils den Greifer (ca. 1 Minute, keine Kreuze nötig; Tischhöhe bleibt aus der letzten
-Einmessung). Oder von Hand mit 4 Kreuzen.</p></hgroup>
-<div class=actions><a role=button href="/armcal/auto">Automatisch einmessen</a></div>
-<h4>Von Hand: Kreuz {k} von 4</h4>
-<progress value="{n - 1}" max=4></progress>{note(ARMCAL["msg"])}{loose}
-<ol><li>Greiferspitze genau auf Kreuz {k} führen</li>
-<li><a role=button href="/armcal/arm">Arm-Position übernehmen</a></li>
-<li>Im Bild auf dasselbe Kreuz klicken</li></ol>
-<img class=shot src="/armcal.jpg?{n}" alt="Tischbild" style="cursor:crosshair" onclick="var r=this.getBoundingClientRect();
-location='/armcal/click?x='+Math.round((event.clientX-r.left)*this.naturalWidth/r.width)+'&y='+Math.round((event.clientY-r.top)*this.naturalHeight/r.height)">
-<div class=actions><a role=button class="secondary outline" href="/armcal/reset">Abbrechen / neu anfangen</a></div>""",
-                here="/armcal")
+    manual = """<p>Zum Führen den Arm festhalten und die Motoren lösen. Je Ecke die Spitze auf die Marke setzen und die Armposition übernehmen. Danach die Motoren wieder festsetzen.</p>
+<div class=actions><button type=button data-cal-action=loose>Motoren lösen</button>
+<button type=button data-cal-action=reset>Motoren festsetzen</button>
+<button type=button data-cal-action=auto>Automatisch einmessen</button></div>
+<small>Beim automatischen Einmessen fährt der Arm neun Messpunkte an. Dafür den Bereich freihalten.</small>
+<p role=status id=cal-arm-status></p>"""
+    grip = """<p>Beim Test greift der Arm mit den gespeicherten Werten,
+hebt das Werkzeug an und legt es wieder ab. Neben dem Arm bleiben.</p>
+<button type=button data-cal-action=tools>Werkzeuge erkennen</button>
+<div class=actions id=cal-grip-tools></div><p role=status id=cal-grip-status></p>"""
+    with open(os.path.join(WEB, "calibration.html"), encoding="utf-8") as f:
+        body = f.read().replace("{{MANUAL}}", manual).replace("{{GREIFTEST}}", grip)
+    return html("Einmessen & Feinjustierung", body, here="/armcal")
+
+
+def table_image_size(robot):
+    frame = robot.table_raw_frame()
+    if frame is None:
+        raise RuntimeError("Die Tischkamera liefert noch kein Bild.")
+    return list(frame.shape[1::-1])
+
+
+def calibration_state(record, revision, size):
+    from calibration_web import state
+    mechanics = {"pick_offset_mm": list(PICK_OFFSET), "grip_side_mm": GRIP_SIDE[0], "grab_table_mm": _grab_table()}
+    return state(record, revision, size, mechanics)
+
+
+def apply_calibration(robot, record):
+    import vision
+    from calibration_web import grasp_settings, write_record
+    with robot._detect_lock, robot._table_lock:
+        write_record(vision.CALIB, record)
+        if robot._table is not None:
+            robot._table[0].reload_calib()
+        if (table_view := getattr(robot, "_table_view", None)) is not None:
+            table_view.reload_calib()
+        load_table_height()
+        robot.grasp_settings = grasp_settings(record)
+        robot.table_dets, robot.table_frame = [], None
+        robot._tools_cache = robot._corr = robot._attempt = None
+        robot._alignment_snapshot = {}
+
+
+def calibration_status(robot):
+    return {"message": ARMCAL["msg"], "loose": ARMCAL["loose"], "auto": bool(ARMCAL.get("auto")),
+            "grip_running": ARMTEST["running"], "grip_message": ARMTEST["msg"],
+            "teach_running": bool(ARMCAL.get("teach_running")),
+            "arm_available": robot.arm_dev is not None,
+            "tools": sorted({d["name"] for d in robot.table_dets if d["name"] in TOOLS})}
+
+
+def check_calibration_idle(robot, allow_blocked=False, workspace_edit=False):
+    from calibration_web import CalibrationConflict
+    if (ARMCAL.get("auto") or ARMCAL.get("teach_running") or ARMTEST["running"] or robot._arm_lock.locked()
+            or time.monotonic() < robot._busy_until or robot.holding is not None
+            or (getattr(robot, "manual_grip", False) and not (workspace_edit and robot.arm == "blocked"))
+            or (robot.arm != "home" and not (allow_blocked and robot.arm == "blocked"))):
+        raise CalibrationConflict("Der Arm ist beschäftigt. Einmessung nach dem Auftrag fortsetzen.")
+
+
+def workspace_api(robot, payload):
+    import calibration_web as cal
+    import vision
+    from arm_workspace import Workspace
+    with cal.LOCK:
+        record, _ = cal.read_record(vision.CALIB)
+        current = cal.workspace_state(record)
+        if payload is None:
+            return current
+        if payload.get("revision") != current["revision"]:
+            raise cal.CalibrationConflict("Sperrbereiche wurden inzwischen geändert. Bitte neu laden.")
+        if any(not isinstance(payload.get(key), dict) for key in cal.WORKSPACE_FIELDS):
+            raise ValueError("Sperrbereiche und Greifereinstellungen fehlen.")
+        for key in cal.WORKSPACE_FIELDS:
+            if not current[key].keys() <= payload[key].keys():
+                raise ValueError("Unvollständige Einstellungen für den Arbeitsraum.")
+        updated = {**record, **{key: payload[key] for key in cal.WORKSPACE_FIELDS}}
+        geometry = Workspace.from_record(updated)
+        limits = cal.grasp_settings(updated)
+        updated.update(arm_workspace=geometry.as_dict(), grasp_settings=limits)
+        # Konfiguration auch nach einem unbestätigten Griff korrigieren können.
+        # Sie schickt keinen Stellbefehl und hebt die Sperre am Arm nicht auf.
+        check_calibration_idle(robot, allow_blocked=True, workspace_edit=True)
+        if not robot._arm_lock.acquire(blocking=False):
+            raise cal.CalibrationConflict("Arbeitsraum nach Ende der Bewegung speichern.")
+        try:
+            cal.write_record(vision.CALIB, updated)
+            if robot.arm_dev is not None:
+                robot.arm_dev.set_workspace(geometry)
+            with robot._detect_lock:
+                robot.grasp_settings = limits
+                robot._alignment_snapshot = {}
+                robot._tools_cache = robot._corr = robot._attempt = None
+        finally:
+            robot._arm_lock.release()
+        return cal.workspace_state(updated)
+
+
+def move_teach_point(robot, point):
+    import calibration_web as cal
+    from arm_workspace import Workspace
+    import roarm
+    import vision
+    if robot.arm_dev is None or ARMCAL["loose"]:
+        raise cal.CalibrationConflict("Zum Anfahren den Arm anschließen und die Motoren festsetzen.")
+    if not isinstance(point, list) or len(point) != 3:
+        raise ValueError("X, Y und Z des Zielpunkts in mm eingeben.")
+    target = tuple(cal.finite(v) for v in point)
+    workspace = Workspace.from_record(cal.read_record(vision.CALIB)[0])
+    workspace.check_target(target)
+    if roarm.Z_FLOOR is not None and target[2] < roarm.Z_FLOOR:
+        raise ValueError("Der Punkt liegt unter der eingemessenen Mindesthöhe.")
+    if not robot._arm_lock.acquire(blocking=False):
+        raise cal.CalibrationConflict("Der Arm ist beschäftigt.")
+    ARMCAL.update(teach_running=True, msg="Der Arm fährt den ausgewählten Punkt an.")
+
+    def run():
+        try:
+            arm = robot.arm_dev
+            start = arm.check_stationary()
+            workspace.check_path(start, target)
+            if not arm.move(*target, spd=roarm.SPEED_LIFT, exact=True):
+                raise RuntimeError("Keine Fahrtbestätigung.")
+            actual, settled = arm.settle(target, near_mm=3.)
+            if settled is None or actual is None:
+                raise RuntimeError("Zielposition nicht bestätigt.")
+            ARMCAL["msg"] = "Punkt angefahren. Gemessen: " + " / ".join(f"{n:.1f}" for n in actual) + " mm."
+        except Exception as exc:
+            ARMCAL["msg"] = f"Punktfahrt abgebrochen: {exc}"
+        finally:
+            ARMCAL["teach_running"] = False
+            robot._arm_lock.release()
+    try:
+        threading.Thread(target=run, daemon=True).start()
+    except RuntimeError:
+        ARMCAL["teach_running"] = False
+        robot._arm_lock.release()
+        raise
+
+
+def calibration_api(robot, path, payload=None):
+    import calibration_web as cal
+    import vision
+    if path == "/armcal/workspace":
+        return workspace_api(robot, payload)
+    if path == "/armcal/status":
+        return calibration_status(robot)
+    if path == "/armcal/position":
+        if robot.arm_dev is None or not robot._arm_lock.acquire(blocking=False):
+            raise cal.CalibrationConflict("Arm fehlt oder führt gerade eine Bewegung aus.")
+        try:
+            p = robot.arm_dev.position()
+        finally:
+            robot._arm_lock.release()
+        if p is None:
+            raise RuntimeError("Der Arm liefert keine Position.")
+        return {"arm_mm": list(p[:3])}
+    if path == "/armcal/control":
+        action = payload.get("action")
+        with cal.LOCK:
+            check_calibration_idle(robot, allow_blocked=action in ("loose", "reset"))
+            if action == "tools":
+                robot.tools()
+            elif action == "move_point":
+                move_teach_point(robot, payload.get("point_mm"))
+            elif action == "grip" and payload.get("name") in TOOLS:
+                if ARMCAL["loose"]:
+                    raise cal.CalibrationConflict("Für den Greiftest die Motoren festsetzen.")
+                ARMTEST["msg"] = armtest_run(robot, payload["name"])
+            elif action in ("loose", "reset", "auto"):
+                ARMCAL["msg"] = armcal_action(robot, action, {})
+            else:
+                raise ValueError("Unbekannte Aktion.")
+            return calibration_status(robot)
+
+    old, _ = cal.read_record(vision.CALIB)
+    rev = cal.camera_revision(old)
+    if path == "/armcal/state":
+        try:
+            size = table_image_size(robot)
+        except (RuntimeError, OSError, SystemExit):
+            size = old.get("table_camera", {}).get("image_size")
+            if not size:
+                raise RuntimeError("Tischkamera nicht erreichbar. Zum Einmessen ein Kamerabild laden.")
+        return calibration_state(old, rev, size)
+    if payload.get("revision") != rev:
+        raise cal.CalibrationConflict("Die gespeicherte Einmessung hat sich geändert. Bitte neu laden.")
+    size = table_image_size(robot)
+    draft = payload.get("draft")
+    if path == "/armcal/preview":
+        new = cal.build_record(old, draft, size)
+        position = robot.arm_dev.pos if robot.arm_dev else None
+        return cal.preview(new, draft, size, payload, position)
+    if path != "/armcal/save":
+        raise ValueError("Unbekannte Aktion.")
+    with cal.LOCK:
+        check_calibration_idle(robot)
+        latest, _ = cal.read_record(vision.CALIB)
+        if cal.camera_revision(latest) != rev:
+            raise cal.CalibrationConflict("Einmessung wurde parallel geändert. Bitte neu laden.")
+        new = cal.build_record(latest, draft, size)
+        apply_calibration(robot, new)
+        return calibration_state(new, cal.camera_revision(new), size)
 
 
 def teach_snapshot(robot):
@@ -1101,6 +1780,8 @@ def teach_snapshot(robot):
     import cv2
     robot.tools()  # frische Erkennung
     frame, dets = robot.table_frame, robot.table_dets
+    if robot.vision_mode == "off" or frame is None:
+        return False
     TEACH.update(frame=frame, dets=dets)
     img = frame.copy()
     for i, d in enumerate(dets):
@@ -1108,6 +1789,7 @@ def teach_snapshot(robot):
         x, y = map(int, d["center"])
         cv2.putText(img, str(i + 1), (x - 8, y + 8), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 0, 255), 3)
     TEACH["jpg"] = cv2.imencode(".jpg", img)[1].tobytes()
+    return True
 
 
 def teach_page():
@@ -1146,6 +1828,9 @@ snap.addEventListener("click", e => {{
 
 def teach_save(robot, form):
     """Formular -> neue Vorlagen; die Erkennung nutzt sie sofort. -> Text fürs Ergebnis."""
+    from brain import VISION_OFF_MESSAGE
+    if robot.vision_mode == "off":
+        return VISION_OFF_MESSAGE
     import table
     import cv2
     dets = TEACH.get("dets", [])
@@ -1170,6 +1855,8 @@ def teach_save(robot, form):
         counts = table.save_refs(items, embed=finder.embed)
         gcounts = table.save_grasps(grasps, embed=finder.embed) if grasps else {}
         finder.reload()
+        robot._alignment_snapshot = {}
+        robot._tools_cache = None
     msg = f"Gespeichert: {len(items)} Vorlagen. Bestand: " + ", ".join(
         f"{'kein Werkzeug' if n == table.NONE else n} {c}x" for n, c in counts.items())
     if grasps:
@@ -1184,13 +1871,14 @@ PAGE = html("Stream", """<div class=cams>
 <img class=pixel src="/map" alt="Karte"></article></div>
 <div class=actions><a role=button href="/wake">Clanki ansprechen</a>
 <a role=button class=secondary href="/calibrate">Kalibrierung starten</a>
-<small class=hint>25 s in 1,5–3 m Abstand quer vor dem Roboter gehen, sonst niemand im Bild</small></div>""", here="/")
+<small class=hint>25 s in 1,5–3 m Abstand quer vor dem Roboter gehen, sonst niemand im Bild</small></div>""" + VISION_CONTROLS, here="/")
 
 
 def drive_page(settings=None):
     """Handsteuerung: Steuerkreuz (gedrückt halten = fahren, loslassen = stehen) + Aufträge per Knopf."""
     from brain import FOLLOW_LIMITS
-    tools = "".join(f'<button class=secondary data-cmd="bring {t}">{t}</button>' for t in TOOLS)
+    from brain import NAMES
+    tools = "".join(f'<option value="{t}">{NAMES.get(t, t).split(" ", 1)[-1]}</option>' for t in TOOLS)
     target_options = "".join(
         f'<option value="{key}"{" selected" if settings and settings["target"] == key else ""}>{name}</option>'
         for key, name in (("white_cap", "Weiße Kappe"), ("person", "Alle Personen"), ("red_hair", "Rote Haare (Test)"))
@@ -1220,11 +1908,21 @@ loslassen hält an. Ein Fahrbefehl bricht einen laufenden Auftrag ab.</p></hgrou
 <small class=hint><output id="still-range" for="stop_distance distance_tolerance"></output></small>
 <label>Zielperson <select id=target data-setting>{target_options}</select></label>
 <div class=actions><button data-cmd="come">Komm her</button><button data-cmd="follow">Folgen</button></div>
-<h4>Aufträge</h4><div class=actions>{tools}</div>
-<div class=actions><button data-cmd="release">Loslassen</button>
-<button class=secondary data-cmd="table handover">Tisch hoch</button>
-<button class=secondary data-cmd="table low">Tisch runter</button></div>
-<p id=msg class=msg></p></article></div>
+<fieldset id="arm-light"><legend>Armbeleuchtung</legend>
+<div class=actions><button type="button" data-light=on disabled>Licht ein</button>
+<button type="button" data-light=off class=secondary disabled>Licht aus</button>
+<button type="button" id="light-refresh" class="secondary outline">Status aktualisieren</button></div>
+<small id="light-status" role=status>Lichtstatus wird geladen …</small></fieldset>
+<h4>Aufträge</h4><form id=grasp-order>
+<label>Werkzeugauftrag <select name=tool required><option value="" selected disabled>Werkzeug auswählen</option>{tools}</select></label>
+<button type=submit>Werkzeug holen</button></form>
+<div class=grasp-actions><button type=button data-cmd="grip">Greifen</button>
+<button type=button data-cmd="release">Loslassen</button></div>
+<div class=actions><button type=button data-cmd="fistbump">Fistbump anbieten</button>
+</div>
+<p>Fistbump am echten Arm: Leeren Greifer mit freien Backen schließen, Hand zeigen und das Angebot starten.
+Nach „Fistbump bereit“ kannst du den stillstehenden Greifer antippen.</p>
+<p id=msg class=msg></p><p id=arm-status role=status></p></article></div>
 <style>.pad3{{display:grid;grid-template-columns:repeat(3,4.5rem);gap:.5rem;justify-content:center;margin-bottom:1rem}}
 .pad3 button{{height:4.5rem;font-size:1.6rem;margin:0;touch-action:none}}</style>
 <script>
@@ -1305,25 +2003,80 @@ addEventListener("keydown", e => {{
 }});
 addEventListener("keyup", e => {{ if (byKey[e.key]) stopDrive(); }});
 addEventListener("blur", stopDrive);
-document.querySelectorAll("[data-cmd]").forEach(b => b.addEventListener("click", async () => {{
+async function submitCommand(command) {{
   const ticket = ++commandTicket;
   if ((request || Object.keys(pending).length) && !await syncSettings()) return;
   if (ticket !== commandTicket) return;
-  const response = await fetch("/cmd", {{method: "POST", body: b.dataset.cmd}});
+  const response = await fetch("/cmd", {{method: "POST", body: command}});
   msg.textContent = await response.text();
-}}));
+}}
+document.querySelectorAll("[data-cmd]").forEach(b => b.addEventListener("click", () => submitCommand(b.dataset.cmd)));
+const graspOrder = document.getElementById("grasp-order");
+graspOrder.addEventListener("submit", e => {{
+  e.preventDefault();
+  const tool = graspOrder.elements.tool.value;
+  if (tool) submitCommand("bring " + tool);
+}});
+const lightButtons = document.querySelectorAll("#arm-light [data-light]");
+const lightRefresh = document.getElementById("light-refresh");
+const lightStatus = document.getElementById("light-status");
+async function armLight(enabled) {{
+  if (lightRefresh.disabled) return;
+  const write = typeof enabled === "boolean";
+  lightRefresh.disabled = true;
+  lightButtons.forEach(b => b.disabled = true);
+  lightStatus.textContent = write ? "Lichtbefehl wird gesendet …" : "Lichtstatus wird geladen …";
+  try {{
+    const options = {{cache: "no-store", signal: AbortSignal.timeout(10000)}};
+    if (write) Object.assign(options, {{method: "POST", headers: {{"Content-Type": "application/json"}},
+                                      body: JSON.stringify({{enabled}})}});
+    const response = await fetch("/arm/light", options);
+    const state = await response.json();
+    if (!response.ok) throw new Error(state.error || "Serverfehler " + response.status);
+    if (typeof state.available !== "boolean" || (state.enabled !== null && typeof state.enabled !== "boolean"))
+      throw new Error("Ungültige Antwort vom Roboter.");
+    lightButtons.forEach(b => b.disabled = !state.available);
+    if (!state.available) lightStatus.textContent = "Armbeleuchtung nicht verfügbar.";
+    else if (state.enabled === null) lightStatus.textContent = "Lichtstatus unbekannt.";
+    else lightStatus.textContent = state.enabled ? "Zuletzt wurde „Licht ein“ gesendet." : "Zuletzt wurde „Licht aus“ gesendet.";
+  }} catch (error) {{
+    lightStatus.textContent = (write ? "Lichtbefehl nicht bestätigt. " : "Lichtstatus nicht verfügbar. ") + error.message;
+  }} finally {{ lightRefresh.disabled = false; }}
+}}
+lightButtons.forEach(b => b.addEventListener("click", () => armLight(b.dataset.light === "on")));
+lightRefresh.addEventListener("click", () => armLight());
+armLight();
+
+const armStatus = document.getElementById("arm-status");
+async function showArmStatus() {{
+  try {{
+    const r = await fetch("/operator-status", {{cache: "no-store"}});
+    if (r.ok) {{
+      const text = await r.text();
+      if (armStatus.textContent !== text) armStatus.textContent = text;
+    }}
+  }} catch {{ armStatus.textContent = "Armstatus momentan nicht erreichbar."; }}
+  finally {{ setTimeout(showArmStatus, 750); }}
+}}
+showArmStatus();
 </script>""", here="/drive")
 
 
-def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=None):
+def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=None, *, host="::", manual_drive=None):
     """MJPEG-Stream von compose() unter http://<pi>:port/ (im Browser öffnen)."""
+    import cv2
     import json
+    import calibration_web as cal
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     if brain is None:  # standalone real_robot.py --http: dieselben Reglereinstellungen für die Handsteuerung
         from brain import Brain
         brain = Brain(robot)
 
+    if hasattr(robot, "vision_brain"):
+        robot.vision_brain = brain
+    monitor = ProcessMonitor()
+    output_volume = OutputVolume()
     streams = {path: JpegStream(view, robot) for path, view in
                (("/front", compose), ("/table", compose_table), ("/map", compose_map))}
 
@@ -1337,11 +2090,117 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
             self.end_headers()
             self.wfile.write(body)
 
+        def _body(self, data, kind, status=200):
+            self.send_response(status)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _json_object(self, limit):
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= limit:
+                raise ValueError("Größe der Anfrage ungültig.")
+            payload = json.loads(self.rfile.read(size))
+            if not isinstance(payload, dict):
+                raise ValueError("Ein JSON-Objekt wird erwartet.")
+            return payload
+
+        def _volume(self, post=False):
+            if post and self.headers.get_content_type() != "application/json":
+                self._json({"error": "Die Lautstärke als JSON senden."}, 415)
+                return
+            try:
+                if post:
+                    payload = self._json_object(64)
+                    percent = payload.get("percent")
+                    if set(payload) != {"percent"} or type(percent) is not int or not 0 <= percent <= 100:
+                        raise ValueError("Die Lautstärke muss eine ganze Zahl zwischen 0 und 100 sein.")
+                    result = output_volume.set_percent(percent)
+                else:
+                    result = output_volume.snapshot()
+            except ValueError as exc:
+                self._json({"error": str(exc)}, 400)
+            except RuntimeError as exc:
+                self._json({"error": str(exc)}, 503)
+            else:
+                self._json(result)
+
+        def _arm_light(self, post=False):
+            try:
+                if post:
+                    payload = self._json_object(1024)
+                    if set(payload) != {"enabled"} or type(payload["enabled"]) is not bool:
+                        raise ValueError("Für enabled wird true oder false erwartet.")
+                    robot.set_arm_light(payload["enabled"])
+                result, status = robot.arm_light_state(), 200
+            except ValueError as exc:
+                result, status = {"error": str(exc)}, 400
+            except (OSError, RuntimeError) as exc:
+                result, status = {"error": str(exc)}, 503
+            self._json(result, status)
+
+        def _calibration(self, path, post=False):
+            try:
+                payload = None
+                if post:
+                    limit = 1024 * 1024 if path == "/armcal/workspace" else 65536
+                    payload = self._json_object(limit)
+                if path == "/armcal/raw.jpg":
+                    frame = robot.table_raw_frame()
+                    if frame is None:
+                        raise RuntimeError("Die Tischkamera liefert noch kein Bild.")
+                    self._body(cv2.imencode(".jpg", frame)[1].tobytes(), "image/jpeg")
+                    return
+                result = calibration_api(robot, path, payload)
+                data = json.dumps(result, allow_nan=False).encode()
+            except cal.CalibrationConflict as exc:
+                data, status = json.dumps({"error": str(exc)}).encode(), 409
+            except (KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
+                data, status = json.dumps({"error": str(exc)}).encode(), 400
+            except (RuntimeError, OSError, SystemExit, cv2.error, ImportError) as exc:
+                data, status = json.dumps({"error": str(exc)}).encode(), 503
+            else:
+                status = 200
+            self._body(data, "application/json; charset=utf-8", status)
+
         def do_GET(self):
             from urllib.parse import parse_qs, urlparse
             url = urlparse(self.path)
+            if url.path == "/volume":
+                self._volume()
+                return
+            if url.path == "/status":
+                self._json({"text": status_text(robot, brain), "cpu_celsius": pi_temperature()})
+                return
+            if url.path == "/vision":
+                self._json(robot.vision_status())
+                return
+            if url.path == "/system/status":
+                self._json(monitor.snapshot())
+                return
+            if url.path == "/system":
+                self._body(html("Taskmanager", SYSTEM_BODY, here="/system").encode(),
+                           "text/html; charset=utf-8")
+                return
             if url.path == "/follow-settings":
                 self._json(brain.follow_settings)
+                return
+            if url.path == "/arm/light":
+                self._arm_light()
+                return
+            if url.path == "/operator-status":
+                status = command("armstatus") if command else "Ablaufsteuerung nicht verbunden."
+                self._body(status.encode(), "text/plain; charset=utf-8")
+                return
+            if url.path in ("/armcal/state", "/armcal/status", "/armcal/raw.jpg", "/armcal/position", "/armcal/workspace"):
+                self._calibration(url.path)
+                return
+            if url.path in ("/calibration.css", "/calibration.js", "/workspace.js"):
+                kind = "text/css" if url.path.endswith(".css") else "text/javascript"
+                with open(os.path.join(WEB, url.path[1:]), "rb") as f:
+                    self._body(f.read(), kind + "; charset=utf-8")
                 return
             if url.path.startswith("/armcal"):
                 if url.path == "/armcal.jpg":
@@ -1349,8 +2208,13 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
                 elif url.path == "/armcal":
                     body, kind = armcal_page().encode(), "text/html; charset=utf-8"
                 else:  # /armcal/<schritt>: ausführen, dann zurück zur Seite
-                    ARMCAL["msg"] = armcal_action(robot, url.path.split("/")[-1],
-                                                  {k: v[0] for k, v in parse_qs(url.query).items()})
+                    try:
+                        with cal.LOCK:
+                            check_calibration_idle(robot)
+                            ARMCAL["msg"] = armcal_action(robot, url.path.split("/")[-1],
+                                                          {k: v[0] for k, v in parse_qs(url.query).items()})
+                    except (ValueError, RuntimeError) as exc:
+                        ARMCAL["msg"] = str(exc)
                     self.send_response(303)
                     self.send_header("Location", "/armcal")
                     self.end_headers()
@@ -1360,45 +2224,30 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if url.path == "/armtest/offset":  # Versatz speichern (calib.json) und sofort nutzen
-                import json
-                import vision
-                q = {k: v[0] for k, v in parse_qs(url.query).items()}
-                try:
-                    import roarm
-                    PICK_OFFSET[:] = [float(q.get("dx", 0)), float(q.get("dy", 0))]
-                    c = json.load(open(vision.CALIB)) if os.path.exists(vision.CALIB) else {}
-                    c["pick_offset_mm"] = PICK_OFFSET
-                    if "ds" in q:
-                        GRIP_SIDE[0] = c["grip_side_mm"] = float(q["ds"])
-                    if "dz" in q:
-                        roarm.GRAB_TABLE = c["grab_table_mm"] = float(q["dz"])
-                        if "z_table_mm" in c:
-                            roarm.set_table_height(c["z_table_mm"])
-                    json.dump(c, open(vision.CALIB, "w"), indent=1)
-                    ARMTEST["msg"] = (f"Gespeichert: {PICK_OFFSET[0]:+.0f} mm weg, {PICK_OFFSET[1]:+.0f} mm links, "
-                                      f"{GRIP_SIDE[0]:+.0f} mm seitlich zum Arm, "
-                                      f"Greifhöhe {roarm.GRAB_TABLE:.0f} mm über dem Tisch (z {roarm.Z_GRAB:.0f}).")
-                except ValueError:
-                    ARMTEST["msg"] = "Versatz: bitte Zahlen in mm."
-                self.send_response(303)
-                self.send_header("Location", "/armtest")
-                self.end_headers()
-                return
             if url.path.startswith("/armtest"):
-                name = url.path[len("/armtest/"):]
-                if name:
-                    ARMTEST["msg"] = armtest_run(robot, name)
-                    self.send_response(303)
-                    self.send_header("Location", "/armtest")
-                    self.end_headers()
-                    return
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
+                try:
+                    if url.path == "/armtest/offset":
+                        params = {k: v[0] for k, v in parse_qs(url.query).items()}
+                        with cal.LOCK:
+                            check_calibration_idle(robot)
+                            import vision
+                            record, _ = cal.read_record(vision.CALIB)
+                            record["pick_offset_mm"] = [cal.finite(params.get(k, 0)) for k in ("dx", "dy")]
+                            if "ds" in params:
+                                record["grip_side_mm"] = cal.finite(params["ds"])
+                            if "dz" in params:
+                                record["grab_table_mm"] = cal.finite(params["dz"])
+                            apply_calibration(robot, record)
+                            ARMTEST["msg"] = "Greiferwerte gespeichert."
+                    elif url.path[len("/armtest/"):] in TOOLS:
+                        calibration_api(robot, "/armcal/control", {"action": "grip", "name": url.path.rsplit("/", 1)[1]})
+                except (ValueError, RuntimeError) as exc:
+                    ARMTEST["msg"] = str(exc)
+                self.send_response(303)
+                self.send_header("Location", "/armcal#greiftest")
                 self.end_headers()
-                self.wfile.write(armtest_page(robot).encode())
                 return
-            if self.path == "/pico.css":  # Pico liegt im Repo: Seiten sehen auch ohne Internet gut aus
+            if url.path == "/pico.css":  # Pico liegt im Repo: Seiten sehen auch ohne Internet gut aus
                 self.send_response(200)
                 self.send_header("Content-Type", "text/css")
                 self.send_header("Cache-Control", "max-age=86400")
@@ -1434,8 +2283,13 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
                 if self.path == "/teach.jpg":  # das beim Seitenaufruf eingefrorene Bild
                     body, kind = TEACH.get("jpg", b""), "image/jpeg"
                 else:  # Seite und Bild aus demselben eingefrorenen Moment
-                    teach_snapshot(robot)
-                    body, kind = teach_page().encode(), "text/html; charset=utf-8"
+                    if teach_snapshot(robot):
+                        body = teach_page().encode()
+                    else:
+                        from brain import VISION_OFF_MESSAGE
+                        message = VISION_OFF_MESSAGE if robot.vision_mode == "off" else "Kein Tischbild verfügbar."
+                        body = html("Anlernen", note(message), here="/teach").encode()
+                    kind = "text/html; charset=utf-8"
                 self.send_response(200)
                 self.send_header("Content-Type", kind)
                 self.end_headers()
@@ -1482,6 +2336,25 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
         def do_POST(self):
             from urllib.parse import parse_qs, urlparse
             url = urlparse(self.path)
+            if url.path == "/volume":
+                self._volume(post=True)
+                return
+            if url.path == "/arm/light":
+                self._arm_light(post=True)
+                return
+            if self.path == "/vision":
+                try:
+                    length = int(self.headers.get("Content-Length", 0))
+                    if not 1 <= length <= 16:
+                        raise ValueError("Ungültige Modusangabe.")
+                    robot.set_vision_mode(self.rfile.read(length).decode("ascii").strip())
+                except ValueError as e:
+                    self._json({"error": str(e)}, 400)
+                except RuntimeError as e:
+                    self._json({"error": str(e)}, 409)
+                else:
+                    self._json(robot.vision_status())
+                return
             if url.path == "/follow-settings":
                 try:
                     size = int(self.headers.get("Content-Length", 0))
@@ -1495,6 +2368,9 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
                     self._json({"error": str(exc)}, 400)
                     return
                 self._json(settings)
+                return
+            if self.path in ("/armcal/preview", "/armcal/save", "/armcal/control", "/armcal/workspace"):
+                self._calibration(self.path, post=True)
                 return
             if self.path == "/stop":
                 self._stop()
@@ -1515,9 +2391,12 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
                 except ValueError as exc:
                     self._json({"error": str(exc)}, 400)
                     return
-                if (v or w) and abort:
-                    abort()  # laufenden Auftrag abbrechen, sonst steuern zwei gleichzeitig
-                robot.drive(v, w)
+                if manual_drive is not None:
+                    manual_drive(v, w)
+                else:
+                    if (v or w) and abort:
+                        abort()  # laufenden Auftrag abbrechen, sonst steuern zwei gleichzeitig
+                    robot.drive(v, w)
                 self.send_response(204)
                 self.end_headers()
                 return
@@ -1544,21 +2423,24 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
     class DualStack(ThreadingHTTPServer):
         address_family = socket.AF_INET6  # "::" nimmt unter Linux IPv6 und IPv4; NetBird-Namen lösen auch auf IPv6 auf
 
-    threading.Thread(target=DualStack(("::", port), Stream).serve_forever, daemon=True).start()
+    server = DualStack((host, port), Stream)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
 
     def refresh_tools():
-        while True:
-            if robot.table_watchers > 0:
-                robot.tools()
+        while server.fileno() >= 0:
+            if getattr(robot, "vision_mode", "auto") == "on" and robot.table_watchers > 0:
+                robot.tools(max_age=TABLE_REFRESH)
             time.sleep(TABLE_REFRESH)
     threading.Thread(target=refresh_tools, daemon=True).start()
-    log(f"Stream: http://<pi>:{port}/")
+    log(f"Stream: http://<pi>:{server.server_port}/")
+    return server
 
 
 def live(args):
     """Konsole: Person + Freiraum vorn. --show/--full: Fenster am Pi, --http [PORT]: Stream fürs Netz."""
     from lidar import sector
     robot = RealRobot()
+    robot.set_vision_mode("on")
     if "--http" in args:
         i = args.index("--http")
         serve(robot, int(args[i + 1]) if i + 1 < len(args) and args[i + 1].isdigit() else 8080)
@@ -1642,16 +2524,34 @@ CHAT = collections.deque(maxlen=4)  # letzte Gesprächszeilen (Du/Clanki) für d
 
 
 def calibrate(robot=None, seconds=25):
-    """Person läuft in 1,5–3 m quer vor dem Roboter: misst Sichtfeld, Verdrehung Kamera/LiDAR und Abstandsfaktor.
-    Mit robot läuft es im laufenden Stream (Ergebnis gilt sofort), sonst eigenständig."""
+    from brain import VISION_OFF_MESSAGE
+    own = robot is None
+    robot = robot or RealRobot()
+    with robot._vision_lock:
+        if robot.vision_mode == "off":
+            CAL_STATUS["text"] = VISION_OFF_MESSAGE
+            return
+        if robot.front_calibrating:
+            return
+        robot.front_calibrating = True
+    try:
+        _calibrate_front(robot, seconds)
+    finally:
+        with robot._vision_lock:
+            robot.front_calibrating = False
+        if own:
+            robot.stop()
+
+
+def _calibrate_front(robot, seconds):
     global FRONT_HFOV, FRONT_OFFSET
     import json
     import vision
-    own = robot is None
-    robot, raw, samples, end = robot or RealRobot(), [], [], time.monotonic() + seconds
+    raw, samples, end = [], [], time.monotonic() + seconds
+    generation = robot._vision_generation
     print(f"{seconds} s: in 1,5–3 m Abstand langsam von ganz links nach ganz rechts gehen (gern auch zurück), "
           "sonst niemand im Bild.", flush=True)
-    while time.monotonic() < end:
+    while time.monotonic() < end and robot._vision_generation == generation:
         time.sleep(0.15)
         view = robot.front_view
         if not view:
@@ -1674,8 +2574,9 @@ def calibrate(robot=None, seconds=25):
         if m:
             samples.append((x, hf, *m))
             print(f"  Bild {x:+.2f}  LiDAR {math.degrees(m[0]):+5.1f}° {m[1]:.2f} m", flush=True)
-    if own:
-        robot.stop()
+    if robot._vision_generation != generation:
+        CAL_STATUS["text"] = "Kalibrierung abgebrochen: Erkennungsmodus geändert."
+        return
     fit = fit_front(samples)
     if not fit:
         CAL_STATUS["text"] = f"Kalibrierung: zu wenig Messungen ({len(samples)}), nochmal"
@@ -1708,17 +2609,17 @@ elif __name__ == "__main__":
     assert track((0.0, 0.8), room + [(math.radians(5), 0.7)]) == (math.radians(5), 0.7)
     assert track((0.0, 0.8), room) is None
     assert track((0.0, 2.5), room + [(0.0, 2.5)]) is None  # weit weg: das kann die Kamera
-    # Hand -> Übergabepunkt. Kamera vor dem Arm, gleiche Blickrichtung: Hand mittig im Bild, 0,6 m vor der Kamera
-    # -> geradeaus vor dem Arm, in die Reichweite geklemmt; Hand rechts im Bild -> Arm nach rechts (y < 0)
+    # Die Kamera blickt zur Übergabeseite: Eine Hand mittig im Bild liegt hinter der Armbasis.
     from types import SimpleNamespace
     fake = SimpleNamespace(_hand=((640, 480), (960, 1280), time.monotonic()), person=lambda: (0.0, 0.6 + HAND_AHEAD),
                            lidar=SimpleNamespace(points=[]))
     x, y, z = RealRobot.hand_target(fake)
     off = math.radians(FRONT_OFFSET)  # kalibrierte Verdrehung der Kamera verschiebt die Mitte etwas
-    assert abs(math.hypot(x, y) - REACH[1] * 1000) < 1 and abs(math.atan2(y, x)) < abs(off) + 0.05, (x, y, z)
+    want = CAM_IN_ARM[0] - 0.6
+    assert x < 0 and abs(x - want * 1000) < 30 and abs(math.atan2(y, -x)) < abs(off) + 0.12, (x, y, z)
     fake._hand = ((1100, 300), (960, 1280), time.monotonic())  # Hand rechts oben im Bild
     x2, y2, z2 = RealRobot.hand_target(fake)
-    assert y2 < y and z2 >= z, (x2, y2, z2)
+    assert y2 > y and z2 >= z, (x2, y2, z2)
     fake._hand = ((640, 480), (960, 1280), time.monotonic() - 5)
     fake.person = lambda: None
     assert RealRobot.hand_target(fake) is None  # alte Sichtung, keine Person: nichts

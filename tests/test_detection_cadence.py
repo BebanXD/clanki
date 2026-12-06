@@ -32,6 +32,9 @@ class DetectionCadenceTest(unittest.TestCase):
         self.robot = real_robot.RealRobot.__new__(real_robot.RealRobot)
         self.robot._follow_mode = SimpleNamespace(appearance="white_cap")
         self.robot.detection_fps = DETECTION_FPS_DEFAULT
+        self.robot.vision_mode = "on"
+        self.robot._vision_lock = threading.Lock()
+        self.robot._vision_generation = 0
         self.robot._update_front = Mock()
         self.starts = []
 
@@ -105,6 +108,21 @@ class DetectionCadenceTest(unittest.TestCase):
     def test_late_inference_result_is_not_published(self):
         self.replay(1, infer=lambda _: self.clock.sleep(0.81))
         self.robot._update_front.assert_not_called()
+
+
+    def test_idle_vision_modes_keep_the_raw_frame_and_skip_detection(self):
+        for mode in ("auto", "off"):
+            with self.subTest(mode=mode):
+                self.robot.vision_mode = mode
+                self.robot.vision_brain = None
+                self.robot.front_calibrating = False
+                grab = Mock(side_effect=[("raw", self.clock.now), EndOfReplay])
+                with patch.object(real_robot, "time", self.clock), patch.object(vision, "Vision") as model, \
+                        patch.object(vision, "open_source", return_value=grab), self.assertRaises(EndOfReplay):
+                    self.robot._watch_front()
+                model.assert_not_called()
+                self.assertEqual(self.robot.front_view, ("raw", [], None))
+                self.assertFalse(self.robot.front_active)
 
 
 class CameraCaptureTest(unittest.TestCase):

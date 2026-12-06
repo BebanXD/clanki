@@ -216,3 +216,136 @@ SYSTEM_BODY = """\
     refresh();
 })();
 </script>"""
+
+
+VOLUME_CONTROL = """\
+<div id="clanki-volume" class="clanki-volume">
+  <label for="clanki-volume-slider">Lautstärke</label>
+  <input id="clanki-volume-slider" type="range" min="0" max="100" step="1" value="0"
+         aria-describedby="clanki-volume-status" disabled>
+  <output id="clanki-volume-value" for="clanki-volume-slider" aria-hidden="true">—</output>
+  <small id="clanki-volume-status" role="status">Lädt …</small>
+</div>"""
+
+
+VOLUME_CSS = """\
+.clanki-volume{display:grid;grid-template-columns:max-content clamp(3.75rem,11vw,6rem) 5ch;
+  align-items:center;gap:0 .4rem;color:var(--pico-muted-color);font-size:.77rem;line-height:1.2}
+.clanki-volume label{margin:0;color:inherit}
+.clanki-volume input[type=range]{inline-size:100%;min-block-size:1.75rem;margin:0}
+.clanki-volume output{text-align:end;font-variant-numeric:tabular-nums;white-space:nowrap}
+.clanki-volume small{grid-column:1/-1;font-size:.72rem;max-inline-size:15rem;overflow-wrap:anywhere}
+.clanki-volume small:empty{display:none}
+"""
+
+
+VOLUME_SCRIPT = """<script>
+(() => {
+    const slider = document.getElementById("clanki-volume-slider");
+    if (!slider) return;
+    const value = document.getElementById("clanki-volume-value");
+    const status = document.getElementById("clanki-volume-status");
+    let confirmed = null, queued = null, revision = 0;
+    let sending = false, reading = false, changed = false, pointer = null;
+
+    function display(state) {
+        slider.disabled = !state;
+        if (state) slider.value = state.percent;
+        value.textContent = state ? state.percent + " %" : "—";
+    }
+
+    function showStatus(text) {
+        if (status.textContent !== text) status.textContent = text;
+    }
+
+    async function request(options) {
+        const response = await fetch("/volume", {
+            cache: "no-store",
+            signal: AbortSignal.timeout(2500),
+            ...options,
+        });
+        const state = await response.json().catch(() => null);
+        if (!response.ok) throw new Error(state?.error || "Lautstärke nicht verfügbar.");
+        if (!state || !Number.isInteger(state.percent) || state.percent < 0 || state.percent > 100
+            || typeof state.muted !== "boolean") {
+            throw new Error("Ungültiger Lautstärkestatus.");
+        }
+        return state;
+    }
+
+    function canRefresh() {
+        return !document.hidden && !sending && !changed && pointer === null && document.activeElement !== slider;
+    }
+
+    async function refresh() {
+        if (reading || !canRefresh()) return;
+        reading = true;
+        const current = revision;
+        try {
+            const state = await request();
+            if (current !== revision || !canRefresh()) return;
+            confirmed = state;
+            display(confirmed);
+            showStatus(confirmed.muted ? "Stumm" : "");
+        } catch (error) {
+            if (current === revision && canRefresh()) showStatus(error.message);
+        } finally {
+            reading = false;
+        }
+    }
+
+    async function sendChanges() {
+        if (sending) return;
+        sending = true;
+        let error = null;
+        while (queued !== null) {
+            const percent = queued;
+            queued = null;
+            try {
+                confirmed = await request({
+                    method: "POST",
+                    headers: {"Content-Type": "application/json"},
+                    body: JSON.stringify({percent}),
+                });
+                error = null;
+            } catch (failure) {
+                error = failure;
+            }
+        }
+        sending = false;
+        if (!changed && pointer === null) display(confirmed);
+        showStatus(error ? "Nicht gespeichert. " + error.message : confirmed?.muted ? "Stumm" : "");
+    }
+
+    slider.addEventListener("pointerdown", event => {
+        if (event.isPrimary) pointer = event.pointerId;
+    });
+    function releasePointer(event) {
+        if (event.pointerId === pointer) pointer = null;
+    }
+    window.addEventListener("pointerup", releasePointer);
+    window.addEventListener("pointercancel", releasePointer);
+    window.addEventListener("blur", () => { pointer = null; });
+    slider.addEventListener("input", () => {
+        changed = true;
+        value.textContent = slider.value + " %";
+    });
+    slider.addEventListener("change", () => {
+        changed = false;
+        revision += 1;
+        queued = slider.valueAsNumber;
+        showStatus("Speichert …");
+        sendChanges();
+    });
+    slider.addEventListener("blur", () => {
+        if (changed) {
+            changed = false;
+            display(confirmed);
+        }
+        refresh();
+    });
+    document.addEventListener("visibilitychange", refresh);
+    setInterval(refresh, 5000);
+    refresh();
+})();
+</script>"""

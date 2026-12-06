@@ -18,6 +18,15 @@
 .cal-views article footer {margin-top: auto; font-size: .8rem}
 .cal-views canvas {display: block; width: 100%; aspect-ratio: 4 / 3; background: #10191e}
 #cal-camera {cursor: crosshair; touch-action: manipulation}
+#cal-3d-toggle, .cal-orbit-controls button {width: auto; margin: 0; padding: .2rem .55rem; font-size: .78rem}
+#cal-3d-toggle[aria-expanded=true] {border-color: #8bd1ff; color: #8bd1ff}
+#cal-map[hidden], #cal-setup-panel[hidden] {display: none}
+#cal-setup-3d {cursor: grab; touch-action: none}
+#cal-setup-3d:active {cursor: grabbing}
+#cal-setup-3d:focus-visible {outline-offset: -3px}
+.cal-orbit-controls {display: flex; flex-wrap: wrap; gap: .35rem; padding: .45rem .7rem .2rem}
+#cal-setup-panel small {display: block; padding: .15rem .7rem .35rem; font-size: .74rem; color: var(--pico-muted-color)}
+#cal-3d-status:empty {display: none}
 .cal-settings h3 {font-size: 1.25rem}
 .cal-settings h4 {font-size: 1rem; margin-block: 1rem .5rem}
 .cal-settings article > :last-child {margin-bottom: 0}

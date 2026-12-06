@@ -1368,7 +1368,7 @@ def autocal(robot):
     Ausgleichs-Homographie samt festem Versatz Backe -> Greifermitte. Tischhöhe bleibt aus der letzten Einmessung
     (sieht die Kamera nicht). Speichert nur, wenn genau genug. Läuft im Hintergrund; Fortschritt in ARMCAL["msg"]."""
     import calibration_web as cal
-    from table_calibration import record_from_auto
+    from table_calibration import RadialLens, record_from_auto
     import numpy as np
     import vision
     import roarm
@@ -1385,7 +1385,7 @@ def autocal(robot):
             c, revision = cal.read_record(vision.CALIB)
         z_table = c.get("z_table_mm")
         if z_table is None:
-            ARMCAL["msg"] = "Erst einmal von Hand einmessen: die Tischhöhe kann die Kamera nicht messen."
+            ARMCAL["msg"] = "Für die automatische Messfahrt zuerst Arm-Z an den vier Tischmarken übernehmen und speichern."
             return
         if c.get("arm_mm"):  # Raster im Bereich der letzten Einmessung, etwas nach innen
             xy = np.array([p[:2] for p in c["arm_mm"]])
@@ -1396,7 +1396,7 @@ def autocal(robot):
         targets = [(x, y) for x in np.linspace(lo[0], hi[0], 3) for y in np.linspace(lo[1], hi[1], 3)
                    if AUTOCAL_REACH[0] <= math.hypot(x, y) <= AUTOCAL_REACH[1]]
         grab = robot.table_raw_frame
-        pix, used = [], []
+        pix, used, image_size = [], [], None
         with robot._arm_lock:
             for k, (x, y) in enumerate(targets):
                 checkpoint()
@@ -1420,6 +1420,9 @@ def autocal(robot):
                     continue  # nicht zur Ruhe gekommen oder nicht angekommen: Punkt auslassen
                 checkpoint(0.3)  # Kamera: ein frisches Bild nach dem Stillstand
                 closed = grab().copy()
+                if image_size is not None and closed.shape[1::-1] != image_size:
+                    raise ValueError("Bildgröße hat sich während der Einmessung geändert.")
+                image_size = closed.shape[1::-1]
                 checkpoint()
                 a.grip(False)
                 robot.manual_grip = False
@@ -1436,7 +1439,8 @@ def autocal(robot):
         if len(pix) < 6:
             ARMCAL["msg"] = f"Greifer nur an {len(pix)} von {len(targets)} Punkten im Bild gefunden. Sieht die Kamera den Tisch?"
             return
-        H, err, (off_a, off_b) = vision.fit_table_jaw(pix, [u[:2] for u in used])
+        lens = RadialLens(image_size, c.get("table_camera", {}).get("curvature", 0.0))
+        H, err, (off_a, off_b) = vision.fit_table_jaw(lens.corrected(pix), [u[:2] for u in used])
         good = sorted(err)[:max(3, len(err) - 2)]
         if H is None or np.mean(good) > AUTOCAL_MAX_MM:
             ARMCAL["msg"] = (f"Nicht genau genug (im Mittel {np.mean(good):.0f} mm), alte Einmessung bleibt. "
@@ -1449,7 +1453,7 @@ def autocal(robot):
             if cal.read_record(vision.CALIB)[1] != revision:
                 raise ValueError("Einmessung wurde inzwischen geändert. Bitte neu starten.")
             # H gehört zur Auflösung des entzerrten Bildes, die Backe lag über der Platte.
-            new = record_from_auto(c, H, used, closed.shape[1::-1], observation_height_m=AUTOCAL_Z / 1000)
+            new = record_from_auto(c, H, used, image_size, observation_height_m=AUTOCAL_Z / 1000)
             apply_calibration(robot, new)
         ARMCAL["msg"] = (f"Fertig: {len(pix)} Punkte, Abweichung im Mittel {np.mean(good):.1f} mm "
                          f"(höchstens {max(err):.0f} mm, Ausreißer zählen nicht). Backe sitzt {off_a} mm vor und "
@@ -2023,7 +2027,7 @@ def calibration_api(robot, path, payload=None):
     if path == "/armcal/preview":
         new = cal.build_record(old, draft, size)
         position = robot.arm_dev.pos if robot.arm_dev else None
-        return cal.preview(new, draft, size, payload, position)
+        return cal.preview(new, size, payload, position)
     if path != "/armcal/save":
         raise ValueError("Unbekannte Aktion.")
     with calibration_access(robot, "save"):
@@ -2544,7 +2548,7 @@ def serve(robot, port, wake=None, stop=None, command=None, abort=None, brain=Non
             if url.path in ("/armcal/state", "/armcal/status", "/armcal/raw.jpg", "/armcal/position", "/armcal/workspace"):
                 self._calibration(url.path)
                 return
-            if url.path in ("/calibration.css", "/calibration.js", "/workspace.js"):
+            if url.path in ("/calibration.css", "/calibration.js", "/workspace.js", "/setup3d.js"):
                 kind = "text/css" if url.path.endswith(".css") else "text/javascript"
                 with open(os.path.join(WEB, url.path[1:]), "rb") as f:
                     self._body(f.read(), kind + "; charset=utf-8")

@@ -1201,6 +1201,7 @@ def drive_page(settings=None):
         ("detection_fps", "Erkennungsrate", "Bilder/s", 1),
         ("search_angle", "Maximaler Suchwinkel", "°", 1),
         ("stop_distance", "Stoppabstand beim Folgen", "m", 0.1),
+        ("distance_tolerance", "Abstandstoleranz ±", "m", 0.05),
     ):
         low, high = FOLLOW_LIMITS[key]
         value = f"{settings[key]:g}" if settings is not None else ""
@@ -1216,6 +1217,7 @@ loslassen hält an. Ein Fahrbefehl bricht einen laufenden Auftrag ab.</p></hgrou
 <button data-v=0 data-w=-1 aria-label="rechts drehen">▶</button>
 <span></span><button data-v=-1 data-w=0 aria-label="rückwärts">▼</button><span></span></div>
 {"".join(sliders)}
+<small class=hint><output id="still-range" for="stop_distance distance_tolerance"></output></small>
 <label>Zielperson <select id=target data-setting>{target_options}</select></label>
 <div class=actions><button data-cmd="come">Komm her</button><button data-cmd="follow">Folgen</button></div>
 <h4>Aufträge</h4><div class=actions>{tools}</div>
@@ -1228,7 +1230,17 @@ loslassen hält an. Ein Fahrbefehl bricht einen laufenden Auftrag ab.</p></hgrou
 <script>
 const controls = document.querySelectorAll("[data-setting]");
 const msg = document.getElementById("msg");
+const standoff = document.getElementById("stop_distance");
+const tolerance = document.getElementById("distance_tolerance");
+const stillRange = document.getElementById("still-range");
+const metres = new Intl.NumberFormat("de-DE", {{minimumFractionDigits: 2, maximumFractionDigits: 2}});
 let pending = {{}}, request = null;
+function showStillRange() {{
+  const center = standoff.valueAsNumber, radius = tolerance.valueAsNumber;
+  const text = `Stillstand von ${{metres.format(center - radius)}} bis ${{metres.format(center + radius)}} m`;
+  if (stillRange.value !== text) stillRange.value = text;
+}}
+showStillRange();
 function showValue(control, value = control.value) {{
   const output = control.parentElement.querySelector("output");
   if (output) output.value = value;
@@ -1251,6 +1263,7 @@ async function exchangeSettings() {{
           showValue(control, values[control.id]);
         }}
       }});
+      showStillRange();
     }} while (Object.keys(pending).length);
     return true;
   }} catch (error) {{
@@ -1265,6 +1278,7 @@ function syncSettings() {{
 }}
 controls.forEach(control => control.addEventListener("input", () => {{
   showValue(control);
+  if (control === standoff || control === tolerance) showStillRange();
   pending[control.id] = control.type === "range" ? control.valueAsNumber : control.value;
   syncSettings();
 }}));

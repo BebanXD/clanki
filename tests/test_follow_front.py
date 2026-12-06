@@ -33,6 +33,7 @@ class FrontCameraFollowTest(unittest.TestCase):
 
     @patch("real_robot.time.monotonic")
     def test_change_target_and_stop_on_ambiguity_or_loss(self, clock):
+        self.brain.set_follow_settings(stop_distance=1.0)  # Testpersonen außerhalb des Ruhebereichs
         clock.return_value = 10
         command(self.brain, "follow red_hair")
         self.brain.tick(0.05)

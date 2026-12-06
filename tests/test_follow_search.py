@@ -18,7 +18,7 @@ class CapSearchTest(unittest.TestCase):
                                  self.robot.y + distance * math.sin(angle)]
 
     def test_right_exit_then_turn_in_place_and_reacquire(self):
-        self.person_at(-22, distance=1.5)
+        self.person_at(-22, distance=2.0)
         self.brain.follow()
         self.brain.tick(0)
         self.assertIsNotNone(self.robot.follow_person())
@@ -69,7 +69,7 @@ class CapSearchTest(unittest.TestCase):
         self.assertGreater(self.robot.w, 0)
 
     def test_edge_turn_requires_fresh_image_and_clearance_behind(self):
-        self.person_at(25, distance=1.5)
+        self.person_at(25, distance=2.0)
         self.brain.follow()
         self.brain.tick(0)
         self.assertEqual(self.robot.v, 0)
@@ -89,17 +89,35 @@ class CapSearchTest(unittest.TestCase):
         self.brain.tick(0.05)
         self.assertEqual(self.brain.cmd, (0, 0))  # mittig am Sollabstand
 
-    def test_keep_a_walking_person_in_view_at_the_standoff(self):
+    def test_entering_the_distance_band_ends_an_edge_turn(self):
+        self.brain.follow()
+        self.person_at(25, distance=2.0)
+        self.brain.tick(.05)
+        self.assertEqual(self.robot.v, 0)
+        self.assertGreater(self.robot.w, 0)
+        self.person_at(25, distance=1.5)
+        self.brain.tick(.05)
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.person_at(12, distance=2.0)  # außerhalb des Bands und wieder im mittleren Bildbereich
+        self.brain.tick(.05)
+        self.assertGreater(self.robot.v, 0)
+
+    def test_a_person_walking_across_the_band_does_not_move_the_base(self):
         self.brain.set_follow_settings(speed=0.20, stop_distance=1.1)
         self.brain.follow()
-        for i in range(120):
-            angle = i * 0.05 * 0.55  # Person läuft seitlich mit ca. 0,6 m/s im Abstand von 1,1 m
-            self.robot.person_pos = [3 + 1.1 * math.cos(angle), 3 + 1.1 * math.sin(angle)]
+        for degrees in range(-30, 31):
+            self.person_at(degrees, distance=1.1)
             self.brain.tick(0.05)
             self.assertIsNotNone(self.robot.follow_person())
-            self.assertEqual(self.robot.v, 0)
+            self.assertEqual(self.brain.cmd, (0, 0))
             self.robot.step(0.05)
-        self.assertGreater(self.robot.th, 2)
+        self.assertEqual(self.robot.pose(), (3.0, 3.0, 0.0))
+        self.person_at(40, distance=1.1)  # aus dem Bild links, zuletzt im Ruhebereich
+        self.brain.tick(CAP_SEARCH_DELAY - .01)
+        self.assertEqual(self.brain.cmd, (0, 0))
+        self.brain.tick(.01)
+        self.assertEqual(self.robot.v, 0)
+        self.assertGreater(self.robot.w, 0)
 
     def test_last_motion_near_center(self):
         self.person_at(3.2)

@@ -20,11 +20,10 @@ STOP_AT = 0.4      # harte Stoppzone (m)
 ARRIVE_AT = 0.75   # Abstand zur Person bei Ankunft (m)
 FOLLOW_SPEED = 0.15  # m/s, Startwert des Temporeglers
 FOLLOW_LIMITS = {"speed": (0.05, 0.30), "detection_fps": (2, 8), "search_angle": (0.0, 180.0),
-                 "stop_distance": (0.6, 3.0)}
+                 "stop_distance": (0.6, 3.0), "distance_tolerance": (0.05, 0.50)}
 FOLLOW_BRAKE_RANGE = 0.6  # Kalibrierknopf: ab diesem Abstand vor dem Haltepunkt linear verlangsamen (m)
-FOLLOW_STOP_MARGIN = 0.02  # Kalibrierknopf: innerhalb von 2 cm vor dem Haltepunkt stehen bleiben
-FOLLOW_REVERSE_TRIGGER = 0.10  # m unter dem Sollabstand, bevor ein neuer Rückzug beginnt
 REAR_STOP = 0.60  # m vom LiDAR bis zum Mindestabstand hinter der Basis
+REAR_STOP_MARGIN = 0.02  # m vor der hinteren Stoppzone die Räder ganz anhalten
 LIDAR_HALF_BIN = math.pi / BINS
 # Rückraum bis zu beiden Seitenkanten, einschließlich Sektoren, die 90° berühren.
 REAR_SECTORS = tuple((i, bin_angle(i)) for i in range(BINS)
@@ -93,7 +92,8 @@ class Brain:
         self.cmd = (0.0, 0.0)
         self._control_lock = threading.RLock()
         self._follow_settings = dict(speed=FOLLOW_SPEED, detection_fps=DETECTION_FPS_DEFAULT,
-                                     search_angle=180.0, stop_distance=1.5, target=DEFAULT_FOLLOW)
+                                     search_angle=180.0, stop_distance=1.5, distance_tolerance=0.20,
+                                     target=DEFAULT_FOLLOW)
         self._target_revision = self._active_revision = 0
         self._stop_pending = False
 
@@ -359,21 +359,20 @@ class Brain:
         self.search_complete = False
         self._remember_follow_side(offset)
         if self.goal == "follow":
-            gap = dist - settings["stop_distance"]
-            margin = FOLLOW_STOP_MARGIN if self.cmd[0] < 0 else FOLLOW_REVERSE_TRIGGER
-            if dist < settings["stop_distance"] - margin:
-                # Erst Abstand schaffen, auch wenn die nahe Person am Bildrand steht.
-                self._back_away(-gap, speed)
+            standoff, tolerance = settings["stop_distance"], settings["distance_tolerance"]
+            if dist <= standoff + tolerance:
+                self.recentering = False
+                if dist < standoff - tolerance:
+                    self._back_away(standoff - dist, speed)
+                else:
+                    self._drive(0, 0)
                 return
             threshold = CAP_RECENTERED if self.recentering else CAP_EDGE
             self.recentering = abs(offset) >= threshold
             if self.recentering:
                 self._follow_turn(CAP_EDGE_W * turn_scale * offset, scan)
                 return
-            if gap <= FOLLOW_STOP_MARGIN:
-                self._drive(0, 0)
-                return
-            approach_speed = speed * min(1.0, gap / FOLLOW_BRAKE_RANGE)
+            approach_speed = speed * min(1.0, (dist - standoff) / FOLLOW_BRAKE_RANGE)
         else:
             if self.goal == "come":
                 x, y, yaw = r.pose()
@@ -394,7 +393,8 @@ class Brain:
             approach_speed = speed
         if hasattr(r, "route"):
             bearing = r.route(bearing, dist)
-        v, w = self._steer(bearing, dist, scan)
+        centered = self.goal == "follow" and abs(offset) <= CAP_CENTER
+        v, w = self._steer(bearing, dist, scan, prefer_straight=centered)
         v = min(v, approach_speed)
         w = max(-FOLLOW_W_MAX, min(FOLLOW_W_MAX, w * turn_scale))
         if v == 0:
@@ -419,7 +419,7 @@ class Brain:
             if lateral <= HALF_WIDTH:
                 behind = distance * math.cos(min(math.pi / 2, off_axis + LIDAR_HALF_BIN))
                 room = min(room, behind - REAR_STOP)
-                if room <= FOLLOW_STOP_MARGIN:
+                if room <= REAR_STOP_MARGIN:
                     room = 0  # Auch vor einem Hindernis vollständig zum Stillstand kommen.
                     break
         self._drive(-0.5 * speed * max(0.0, min(1.0, room / FOLLOW_BRAKE_RANGE)), 0)
@@ -457,7 +457,7 @@ class Brain:
         if direction:
             self.search_direction = direction
 
-    def _steer(self, bearing, dist, scan):
+    def _steer(self, bearing, dist, scan, *, prefer_straight=False):
         # Lokal reaktiv (freier Korridor Richtung bearing); den groben Weg plant robot.route() auf der Karte
         need = min(dist - 0.3, SLOW_FROM)
 
@@ -476,13 +476,16 @@ class Brain:
                         break
             return nearest
 
-        # Stabile Sortierung: bei gleichem Winkelfehler gilt wie bisher die Scanreihenfolge.
-        for target, echo_dist in sorted(scan, key=lambda ray: abs(ray[0] - bearing)):
-            if echo_dist >= need and clearance(target, need) >= need:
-                break
-        else:
-            return 0.0, SEARCH_W
         ahead = clearance(0.0, STOP_AT)
+        if prefer_straight and abs(bearing) <= 2 * LIDAR_HALF_BIN and ahead >= need:
+            target = 0.0  # Zwischen den realen LiDAR-Sektormitten bei ±2,5° liegt die Geradeausfahrt.
+        else:
+            # Bei gleichem Winkelfehler entscheidet die Scanreihenfolge.
+            for target, echo_dist in sorted(scan, key=lambda ray: abs(ray[0] - bearing)):
+                if echo_dist >= need and clearance(target, need) >= need:
+                    break
+            else:
+                return 0.0, SEARCH_W
         v = V_MAX * max(0.0, min(1.0, (ahead - STOP_AT) / (SLOW_FROM - STOP_AT)))
         v *= max(0.0, math.cos(target))  # erst drehen, dann fahren
         return v, max(-1.5, min(1.5, 1.5 * target))
@@ -669,7 +672,7 @@ if __name__ == "__main__":
         assert 0 < robot.v <= brain.follow_settings["speed"]
         run(30)
         assert brain.state == "FOLLOW" and brain.cmd == (0, 0)
-        assert abs(robot.person()[1] - brain.follow_settings["stop_distance"]) <= FOLLOW_STOP_MARGIN
+        assert abs(robot.person()[1] - brain.follow_settings["stop_distance"]) <= brain.follow_settings["distance_tolerance"]
         robot.person_pos[0] += 1
         run(0.1)
         assert robot.v > 0

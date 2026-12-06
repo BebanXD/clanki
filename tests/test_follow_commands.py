@@ -134,13 +134,15 @@ class DriveSettingsHTTPTest(unittest.TestCase):
         status, raw = self.request("GET", "/follow-settings")
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(raw), {"speed": .15, "detection_fps": 3, "search_angle": 180, "stop_distance": 1.5,
-                                           "target": "white_cap"})
-        settings = {"speed": .25, "detection_fps": 6, "search_angle": 30, "stop_distance": 2.2, "target": "person"}
+                                           "distance_tolerance": .20, "target": "white_cap"})
+        settings = {"speed": .25, "detection_fps": 6, "search_angle": 30, "stop_distance": 2.2,
+                    "distance_tolerance": .35, "target": "person"}
         status, raw = self.request("POST", "/follow-settings", settings)
         self.assertEqual((status, json.loads(raw)), (200, settings))
         self.assertEqual(self.brain.follow_settings, settings)
         self.assertEqual(self.robot.detection_fps, 6)
         self.assertEqual(self.request("POST", "/follow-settings", {"detection_fps": 2.5})[0], 400)
+        self.assertEqual(self.request("POST", "/follow-settings", {"distance_tolerance": .55})[0], 400)
         self.assertEqual(self.request("POST", "/follow-settings", {"speed": .05, "search_angle": 181})[0], 400)
         self.assertEqual(self.brain.follow_settings, settings)
         self.abort.assert_not_called()
@@ -151,12 +153,17 @@ class DriveSettingsHTTPTest(unittest.TestCase):
         form = DrivePageControls()
         form.feed(raw.decode())
         self.assertIn("Erkennungsrate", raw.decode())
-        self.assertEqual(list(form.sliders)[:2], ["speed", "detection_fps"])
+        self.assertIn("Abstandstoleranz ±", raw.decode())
+        self.assertIn('for="stop_distance distance_tolerance"', raw.decode())
+        self.assertEqual(list(form.sliders), ["speed", "detection_fps", "search_angle", "stop_distance",
+                                              "distance_tolerance"])
         self.assertEqual(form.sliders["detection_fps"], (2, 8, 6))
         self.assertEqual(form.steps["detection_fps"], 1)
         self.assertEqual(form.sliders["speed"], (.05, .30, .25))
         self.assertEqual(form.sliders["search_angle"], (0, 180, 30))
         self.assertEqual(form.sliders["stop_distance"], (.6, 3.0, 2.2))
+        self.assertEqual(form.sliders["distance_tolerance"], (.05, .50, .35))
+        self.assertEqual(form.steps["distance_tolerance"], .05)
         self.assertEqual(form.target_options, {"white_cap": False, "person": True, "red_hair": False})
 
     def test_manual_pad_uses_updated_speed_and_accepts_existing_velocity_commands(self):
